@@ -1,0 +1,2415 @@
+package com.fish.lumixhub;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import com.fish.BeautyPage;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * 专业编辑器（对齐 Pixelshop 编辑工作台）：
+ *   1. 基础光影色彩：曝光、对比度、高光、阴影、色温、色调、自然饱和度、饱和度
+ *   2. 四通道曲线：RGB 主曲线 + 红/绿/蓝独立控制点曲线
+ *   3. 八通道 HSL：红、橙、黄、绿、青、蓝、紫、洋红（色相 / 饱和度 / 明度）
+ *   4. 三种局部蒙版：径向、线性渐变、手绘画笔 + 红色遮罩预览开关
+ *   5. 几何裁剪变换：自由比例（原比例 / 1:1 / 3:2 / 4:3 / 16:9）、旋转 90°、微调拉直、水平/垂直翻转
+ *   6. 调整图层栈：新建图层、切换图层、删除图层，每层独立参数与蒙版
+ *   7. LUT 风格库：导入 .cube/.3dl/Hald PNG LUT、持久化 LUT 库与无损预设保存、无损 .lhx 侧车自动读写
+ *   8. 实时 RGB 直方图、长按前后对比、完整撤销/重做栈
+ */
+public final class EditorPage {
+
+    private static EditorPage I;
+    private static final int REQ_LUT = 9911;
+    private static final String PREF_PRESETS = "lumix_editor_presets";
+
+    /** 工作区标签：横竖屏共用同一份，旋转重排时按同一顺序重建。 */
+    private static final String[] TAB_NAMES = new String[]{"光影", "曲线", "HSL", "蒙版", "裁剪", "图层", "LUT"};
+    /** 画布右侧工具槽宽度（dp）：给悬浮缩放控件留位，画面不再被压住。 */
+    private static final int ZOOM_RAIL = 76;
+    /** 标签行要全部展开所需的最小栏宽（dp）：不够就走横向滚动。 */
+    private static final int TAB_ROW_MIN = 380;
+
+    /** 曲线四个通道的名字（面板芯片与状态行共用）。 */
+    private static final String[] CH_CURVE_NAMES = new String[]{"RGB 主", "红 R", "绿 G", "蓝 B"};
+    private static final String[] HSL_NAMES = new String[]{
+            "红", "橙", "黄", "绿", "青", "蓝", "紫", "洋红"
+    };
+    private static final float[] HSL_CENTERS = new float[]{
+            0f, 30f, 60f, 120f, 180f, 225f, 275f, 315f
+    };
+
+    static final class LayerState {
+        String name = "底层";
+        boolean enabled = true;
+        int exposure, contrast, highlights, shadows, temperature, tint, vibrance, saturation;
+        int[][] curves; // 4x256, null = identity
+        /** 4 通道曲线控制点（扁平 [x,y,...]；x=输入亮度，y=输出亮度），null = 恒等。
+         *  curves 只是由它派生出来的 LUT，真正决定曲线形状的是它 —— 少了它，
+         *  重新打开曲线编辑器就会退回默认形状，之前调好的曲线等于丢了。 */
+        float[][] curvePts;
+        int[][] hsl = new int[8][3]; // [band][hue,sat,lum] -100..100
+        int maskMode = 0; // 0=全图, 1=径向, 2=线性, 3=画笔
+        int smooth, skin, glow;       // 人像：磨皮 / 亮肤 / 红润
+        int hdr, clarity;             // HDR 风格：局部对比 / 清晰度
+        int maskEv = 0, maskRadius = 40, maskFeather = 30, maskAngle = 0;
+        float maskCx = 0.5f, maskCy = 0.5f;
+        byte[] brushMask; // 128x128 0..255
+        String lutPath = "";
+        String lutName = "";
+        transient LutData lutObj;
+
+        LayerState copy() {
+            LayerState c = new LayerState();
+            c.name = name;
+            c.enabled = enabled;
+            c.exposure = exposure; c.contrast = contrast;
+            c.highlights = highlights; c.shadows = shadows;
+            c.temperature = temperature; c.tint = tint;
+            c.vibrance = vibrance; c.saturation = saturation;
+            if (curves != null) {
+                c.curves = new int[4][];
+                for (int i = 0; i < 4; i++) if (curves[i] != null) c.curves[i] = curves[i].clone();
+            }
+            if (curvePts != null) {
+                c.curvePts = new float[4][];
+                for (int i = 0; i < 4; i++) if (curvePts[i] != null) c.curvePts[i] = curvePts[i].clone();
+            }
+            for (int i = 0; i < 8; i++) c.hsl[i] = hsl[i].clone();
+            c.smooth = smooth; c.skin = skin; c.glow = glow;
+            c.hdr = hdr; c.clarity = clarity;
+            c.maskMode = maskMode;
+            c.maskEv = maskEv; c.maskRadius = maskRadius;
+            c.maskFeather = maskFeather; c.maskAngle = maskAngle;
+            c.maskCx = maskCx; c.maskCy = maskCy;
+            if (brushMask != null) c.brushMask = brushMask.clone();
+            c.lutPath = lutPath;
+            c.lutName = lutName;
+            c.lutObj = lutObj;
+            return c;
+        }
+    }
+
+    static final class DocState {
+        List<LayerState> layers = new ArrayList<LayerState>();
+        int activeLayer = 0;
+        int rotate90 = 0; // 0,1,2,3
+        int straighten = 0; // -20..20 deg
+        boolean flipH, flipV;
+        int cropAspect = 0; // 0=原图,1=1:1,2=3:2,3=4:3,4=16:9
+
+        DocState copy() {
+            DocState d = new DocState();
+            for (LayerState l : layers) d.layers.add(l.copy());
+            d.activeLayer = activeLayer;
+            d.rotate90 = rotate90;
+            d.straighten = straighten;
+            d.flipH = flipH;
+            d.flipV = flipV;
+            d.cropAspect = cropAspect;
+            return d;
+        }
+    }
+
+    private final Activity a;
+    private final String path;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final FrameLayout root;
+    private Bitmap src;
+    private Bitmap lastRendered;
+    private ZoomImageView preview;
+    private HistogramView histogram;
+    private TextView status;
+    private LinearLayout dynamicPanel;
+    private Ui.Chip[] tabViews;
+    private int currentTab = 0; // 0光影 1曲线 2HSL 3蒙版 4裁剪 5图层 6LUT
+    private int activeHslBand = 0;
+    private boolean showMaskOverlay = false;
+    private boolean showOriginal = false;
+    private int gen;
+    /** 预览渲染的单任务闸门：忙时只记 pending，跑完补跑最后一帧。 */
+    private boolean renderBusy = false;
+    private boolean renderPending = false;
+    /** pending 的那一帧要不要全分辨率：拖曲线时的快速预览可以被后来的全分辨率顶掉。 */
+    private boolean renderPendingFull = false;
+    /** 实时预览底图（降采样 + 已套几何）的缓存：拖动曲线时每帧都要重画，别每帧重新缩放。 */
+    private Bitmap liveGeo;
+    private Bitmap liveGeoSrc;
+    private int liveGeoKey = Integer.MIN_VALUE;
+    /** 实时预览底图的最长边（px）：够看清变化，又不至于每帧重算到卡。 */
+    private static final int LIVE_MAX = 800;
+    /** 曲线面板：当前通道 / 视图引用 / 状态行。 */
+    private int activeCurveChannel = 0;
+    private CurveView curveView;
+    private TextView curveState;
+    /** 一次拖动只记一步撤销：第一个变化时归档，松手时清零。 */
+    private boolean curveUndoPushed = false;
+
+    // ---------------- 界面层引用（本次重构新增） ----------------
+    private FrameLayout stage;
+    private LinearLayout bottomBar;
+    /** 工作区纵向列（顶栏 + 精修行 + 画布 / 右栏）。 */
+    private LinearLayout workCol;
+    /** 横屏双栏用的横向行。 */
+    private LinearLayout workRow;
+    /** 右栏（标签 + 参数 + 动作条）：横竖屏都住这里，重排时整体搬。 */
+    private LinearLayout sideCol;
+    /** 标签芯片：标签行容器换排布时复用它们（芯片本身不重建）。 */
+    private View[] tabChipViews;
+    /** 标签行容器。 */
+    private View tabRow;
+    /** 参数滚动区。 */
+    private ScrollView paramScroll;
+    private LinearLayout stateOverlay;
+    private TextView stateTitle;
+    private TextView stateMsg;
+    private TextView stateRetry;
+    private ProgressBar stateProgress;
+
+    /** 旋转就地重排回调：屏幕方向变了由 MainActivity 统一派发。 */
+    private final M3.Rotatable rotatable = new M3.Rotatable() {
+        @Override public void onRotated() { relayoutForRotation(); }
+    };
+
+    private DocState doc = new DocState();
+    private final List<DocState> undoStack = new ArrayList<DocState>();
+    private final List<DocState> redoStack = new ArrayList<DocState>();
+
+    private EditorPage(Activity act, String p) {
+        a = act;
+        path = p;
+        root = new FrameLayout(act);
+        root.setBackgroundColor(M3.BG);
+        // 系统栏（手势区）变化时重新量一次底部安全区
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override public android.view.WindowInsets onApplyWindowInsets(View v, android.view.WindowInsets insets) {
+                applySafeInsets();
+                return insets;
+            }
+        });
+        LayerState base = new LayerState();
+        base.name = "主调整层";
+        doc.layers.add(base);
+    }
+
+    public static void open(Activity act, String path) {
+        if (act == null || path == null) return;
+        try {
+            if (I != null && I.a == act) I.close();
+            EditorPage p = new EditorPage(act, path);
+            p.loadSidecarIfPresent();
+            p.build();
+            I = p;
+            ((ViewGroup) act.findViewById(android.R.id.content))
+                    .addView(p.root, new FrameLayout.LayoutParams(-1, -1));
+            M3.enter(p.root);
+            p.load();
+        } catch (Throwable t) {
+            android.util.Log.e("EditorPage", "open failed", t);
+            UiDialog.snack(act, "打开编辑器失败：" + t);
+        }
+    }
+
+    public static boolean isOpen() { return I != null && I.root.getParent() != null; }
+    public static void closePage() { if (I != null) { I.saveSidecarQuiet(); I.close(); } }
+
+    public static void onActivityResult(int req, int res, Intent data) {
+        if (I == null || req != REQ_LUT || res != Activity.RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        if (uri == null) return;
+        I.importLutUri(uri);
+    }
+
+    private LayerState cur() {
+        if (doc.layers.isEmpty()) doc.layers.add(new LayerState());
+        doc.activeLayer = Math.max(0, Math.min(doc.layers.size() - 1, doc.activeLayer));
+        return doc.layers.get(doc.activeLayer);
+    }
+
+    private void pushUndo() {
+        undoStack.add(doc.copy());
+        if (undoStack.size() > 25) undoStack.remove(0);
+        redoStack.clear();
+    }
+
+    private void undo() {
+        if (undoStack.isEmpty()) { toast("没有可撤销步骤"); return; }
+        redoStack.add(doc.copy());
+        doc = undoStack.remove(undoStack.size() - 1);
+        rebuildTabPanel();
+        render();
+    }
+
+    private void redo() {
+        if (redoStack.isEmpty()) { toast("没有可重做步骤"); return; }
+        undoStack.add(doc.copy());
+        doc = redoStack.remove(redoStack.size() - 1);
+        rebuildTabPanel();
+        render();
+    }
+
+    private void build() {
+        root.setClickable(true);
+        root.setFocusable(true);
+        root.addView(buildWorkbench(), new FrameLayout.LayoutParams(-1, -1));
+        refreshTabs();
+        rebuildTabPanel();
+        // 旋转不重建 Activity：登记就地重排回调
+        M3.setRotatable(root, rotatable);
+        root.post(new Runnable() {
+            @Override public void run() { applySafeInsets(); }
+        });
+    }
+
+    /**
+     * 搭建工作台骨架（旋转时按新方向就地重排，不重建）：
+     *   横屏宽屏 → 双栏：左画布（自适应高度）/ 右 标签 + 参数（可滚动）+ 动作条；
+     *   竖屏或窄屏 → 单栏：画布在上 / 标签 + 参数在下 / 动作条在最底。
+     *
+     * <p>★ 视图只建一次：旋转时由 {@link #applyWorkbenchLayout()} 搬位置 + 改 LayoutParams，
+     * 预览（正在编辑的画布）和直方图都不重建，缩放状态与直方图数据都保住。</p>
+     */
+    private LinearLayout buildWorkbench() {
+        LinearLayout col = new LinearLayout(a);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setBackgroundColor(M3.BG);
+        col.setClickable(true);
+        workCol = col;
+
+        // ---------------- 顶栏：返回 + 标题 + 按住对比原图 ----------------
+        Ui.AppBar bar = Ui.appBar(a, "专业编辑", new Runnable() {
+            @Override public void run() { saveSidecarQuiet(); close(); }
+        });
+        TextView cmp = Ui.textAction(a, "对比", null);
+        cmp.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    showOriginal = true;
+                    if (src != null) preview.setImageBitmap(src);
+                    return true;
+                } else if (ev.getActionMasked() == MotionEvent.ACTION_UP
+                        || ev.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                    showOriginal = false;
+                    if (lastRendered != null) preview.setImageBitmap(lastRendered);
+                    return true;
+                }
+                return false;
+            }
+        });
+        bar.actions.addView(cmp, new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));
+        col.addView(bar.view, new LinearLayout.LayoutParams(-1, -2));
+
+        // ---------------- 精修引擎入口 ----------------
+        LinearLayout refine = Ui.hbox(a);
+        refine.setBackgroundColor(M3.SURFACE);
+        refine.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S1));
+        refine.addView(Ui.label(a, "精修引擎"), new LinearLayout.LayoutParams(-2, -2));
+        View refineSp = new View(a);
+        refine.addView(refineSp, new LinearLayout.LayoutParams(0, 1, 1f));
+        refine.addView(pill("人像精修", new Runnable() {
+            @Override public void run() { openBeautyModule(); }
+        }));
+        refine.addView(pill("HDR 合成", new Runnable() {
+            @Override public void run() { openHdrModule(); }
+        }));
+        col.addView(refine, new LinearLayout.LayoutParams(-1, -2));
+
+        // ---------------- 预览画布：纯黑，占据尽可能大的区域 ----------------
+        stage = new FrameLayout(a);
+        stage.setBackgroundColor(M3.SURFACE_CONTAINER_LOWEST);
+        stage.setClickable(true);
+        preview = new ZoomImageView(a);
+        preview.setTapListener(new ZoomImageView.TapListener() {
+            @Override public void onDown(float nx, float ny) { handleMaskPoint(nx, ny, true); }
+            @Override public void onTap(float nx, float ny) { handleMaskPoint(nx, ny, false); }
+            @Override public void onDrag(float nx, float ny) { handleMaskPoint(nx, ny, false); }
+        });
+        // 画面右侧留出工具槽：悬浮缩放控件（＋ / － / 适应）不再压住照片内容
+        FrameLayout previewHolder = new FrameLayout(a);
+        previewHolder.setPadding(0, 0, Ui.dp(a, ZOOM_RAIL), 0);
+        previewHolder.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+        stage.addView(previewHolder, new FrameLayout.LayoutParams(-1, -1));
+
+        // 缩放控制
+        LinearLayout zoomBox = Ui.vbox(a);
+        zoomBox.setPadding(Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S1));
+        zoomBox.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGHEST, Ui.R_M));
+        zoomBox.addView(zoomBtn("＋", new Runnable() { public void run() { preview.zoomBy(1.35f); } }));
+        zoomBox.addView(zoomBtn("－", new Runnable() { public void run() { preview.zoomBy(1f / 1.35f); } }));
+        zoomBox.addView(zoomBtn("适应", new Runnable() { public void run() { preview.resetZoom(); } }));
+        FrameLayout.LayoutParams zlp = new FrameLayout.LayoutParams(Ui.dp(a, 56), -2,
+                Gravity.CENTER_VERTICAL | Gravity.END);
+        zlp.rightMargin = Ui.dp(a, Ui.S3);
+        stage.addView(zoomBox, zlp);
+
+        // 直方图（自绘控件：逻辑不动，只换承载样式）
+        histogram = new HistogramView(a);
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(Ui.dp(a, 124), Ui.dp(a, 58),
+                Gravity.TOP | Gravity.END);
+        hlp.topMargin = Ui.dp(a, Ui.S3);
+        hlp.rightMargin = Ui.dp(a, Ui.S3);
+        stage.addView(histogram, hlp);
+
+        // 状态条：图层 / 参数摘要
+        status = Ui.text(a, "", 12, M3.ON_SURFACE_VARIANT, false);
+        status.setSingleLine(true);
+        status.setEllipsize(TextUtils.TruncateAt.END);
+        // 360dp 宽屏上 300dp 会伸到右侧缩放按钮（56dp）底下，压到 220dp
+        status.setMaxWidth(Ui.dp(a, 220));
+        status.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S1));
+        status.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGHEST, Ui.R_M));
+        status.setVisibility(View.GONE);
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(-2, -2,
+                Gravity.BOTTOM | Gravity.START);
+        slp.leftMargin = Ui.dp(a, Ui.S3);
+        slp.bottomMargin = Ui.dp(a, Ui.S3);
+        stage.addView(status, slp);
+
+        // 画布尺寸变了（旋转）：状态条按新宽度重算，照片重新按新画布尺寸适配。
+        // ★ 只在尺寸真的变了时才重置缩放，普通布局变化不碰用户的缩放状态。
+        stage.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b,
+                                                  int ol, int ot, int or, int ob) {
+                boolean sizeChanged = (r - l) != (or - ob) || (b - t) != (ob - ot);
+                updateStatusMaxWidth();
+                if (sizeChanged && preview != null) {
+                    try { preview.resetZoom(); } catch (Throwable ignored) { }
+                }
+            }
+        });
+
+        // 载入 / 失败遮罩：给加载态与失败态明确的出口
+        buildStateOverlay();
+        stage.addView(stateOverlay, new FrameLayout.LayoutParams(-1, -1));
+
+        // ---------------- 工作区切换条 ----------------
+        String[] tabNames = TAB_NAMES;
+        tabViews = new Ui.Chip[tabNames.length];
+        tabChipViews = new View[tabNames.length];
+        for (int i = 0; i < tabNames.length; i++) {
+            final int idx = i;
+            Ui.Chip tab = Ui.chip(a, tabNames[i], i == currentTab);
+            tabViews[i] = tab;
+            tabChipViews[i] = tab;
+            tab.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    currentTab = idx;
+                    refreshTabs();
+                    rebuildTabPanel();
+                }
+            });
+        }
+        // 标签行容器由 applyWorkbenchLayout() 统一摆（芯片只建一次，换排布时复用）
+
+        // ---------------- 参数区 ----------------
+        ScrollView vs = new ScrollView(a);
+        vs.setBackgroundColor(M3.BG);
+        vs.setClipToPadding(false);
+        vs.setVerticalScrollBarEnabled(false);
+        dynamicPanel = Ui.vbox(a);
+        vs.addView(dynamicPanel, new ScrollView.LayoutParams(-1, -2));
+        paramScroll = vs;
+
+        // ---------------- 底部操作条：撤销 / 重做 / 重置 / 导出 ----------------
+        bottomBar = Ui.hbox(a);
+        bottomBar.setBackgroundColor(M3.SURFACE);
+        bottomBar.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S3));
+        bottomBar.addView(barButton("撤销", Ui.BTN_GHOST, new Runnable() { public void run() { undo(); } }));
+        bottomBar.addView(barButton("重做", Ui.BTN_GHOST, new Runnable() { public void run() { redo(); } }));
+        View bottomSp = new View(a);
+        bottomBar.addView(bottomSp, new LinearLayout.LayoutParams(0, 1, 1f));
+        bottomBar.addView(barButton("重置", Ui.BTN_TEXT, new Runnable() { public void run() { confirmReset(); } }));
+        TextView exportBtn = barButton("导出 JPEG", Ui.BTN_PRIMARY, new Runnable() { public void run() { save(); } });
+        exportBtn.setMinWidth(Ui.dp(a, 112));
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH));
+        elp.leftMargin = Ui.dp(a, Ui.S2);
+        bottomBar.addView(exportBtn, elp);
+
+        // 横屏双栏用的横向行；右栏（标签 + 参数 + 动作条）横竖屏都住在这里，重排时整体搬
+        workRow = new LinearLayout(a);
+        workRow.setOrientation(LinearLayout.HORIZONTAL);
+        workRow.setGravity(Gravity.TOP);
+        sideCol = Ui.vbox(a);
+
+        applyWorkbenchLayout();
+
+        return col;
+    }
+
+    /**
+     * 按当前方向摆工作区：横屏双栏（左画布 / 右标签+参数+动作条），竖屏单栏（画布在上）。
+     *
+     * <p>★ 只搬子视图 + 改 LayoutParams，不重建任何视图：预览（正在编辑的画布）、
+     * 直方图、标签芯片、参数面板全部原地复用，缩放状态与直方图数据都不会丢。</p>
+     */
+    private void applyWorkbenchLayout() {
+        if (workCol == null) return;
+        final boolean side = Ui.sideMode(a);
+
+        // 标签行：横屏且右栏够宽 → 7 个标签等宽全展开；否则横向滚动，不被右边缘切掉
+        if (tabChipViews != null) {
+            for (View c : tabChipViews) detach(c);
+        }
+        detach(tabRow);
+        View row;
+        if (side && rightColumnWidth() >= Ui.dp(a, TAB_ROW_MIN)) {
+            row = wideTabRow(tabChipViews);
+        } else {
+            row = Ui.chipScroll(a, tabChipViews);
+            row.setBackgroundColor(M3.BG);
+            row.setPadding(Ui.dp(a, Ui.S3), 0, Ui.dp(a, Ui.S3), 0);
+        }
+        tabRow = row;
+
+        // 右栏内容：标签 + 参数 + 动作条（两种排布一样，只是参数区高度不同）
+        detach(tabRow);
+        detach(paramScroll);
+        detach(bottomBar);
+        sideCol.removeAllViews();
+        sideCol.addView(tabRow, new LinearLayout.LayoutParams(-1, -2));
+        sideCol.addView(paramScroll, side
+                ? new LinearLayout.LayoutParams(-1, 0, 1f)
+                : new LinearLayout.LayoutParams(-1, paramsHeightPx()));
+        sideCol.addView(bottomBar, new LinearLayout.LayoutParams(-1, -2));
+
+        // 画布与右栏：横屏并排、竖屏上下
+        detach(stage);
+        detach(sideCol);
+        detach(workRow);
+        workRow.removeAllViews();
+        if (side) {
+            float rf = rightFraction();
+            workRow.addView(stage, new LinearLayout.LayoutParams(0, -1, 1f - rf));
+            workRow.addView(sideCol, new LinearLayout.LayoutParams(0, -1, rf));
+            workCol.addView(workRow, new LinearLayout.LayoutParams(-1, 0, 1f));
+        } else {
+            workCol.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1f));
+            workCol.addView(sideCol, new LinearLayout.LayoutParams(-1, -2));
+        }
+    }
+
+    /** 竖屏时参数区的高度（px）：按当前方向的高度算，夹在 200–360dp。 */
+    private int paramsHeightPx() {
+        int px = (int) (Ui.screenHeightPx(a) * 0.42f);
+        return Math.max(Ui.dp(a, 200), Math.min(Ui.dp(a, 360), px));
+    }
+
+    /** 把视图从旧父容器摘下来（重排只是搬视图，不重建）。 */
+    private static void detach(View v) {
+        try {
+            if (v == null) return;
+            ViewGroup p = (ViewGroup) v.getParent();
+            if (p != null) p.removeView(v);
+        } catch (Throwable ignored) { }
+    }
+
+    // ---------------- 方向 / 分栏尺寸 ----------------
+
+    /**
+     * 横屏右栏宽度（px）：约占 34%，并夹在 320–480dp，保证标签行与滑杆都放得下。
+     *
+     * <p>宽度取窗口像素宽（旋转回调那一刻已经是新方向的宽度），不自己读 DisplayMetrics。</p>
+     */
+    private int rightColumnWidth() {
+        try {
+            int total = Ui.screenWidthPx(a);
+            if (total <= 0) return Ui.dp(a, 340);
+            int w = (int) (total * 0.34f);
+            w = Math.max(Ui.dp(a, 320), Math.min(Ui.dp(a, 480), w));
+            if (w > total - Ui.dp(a, 280)) w = Math.max(Ui.dp(a, 240), total - Ui.dp(a, 280));
+            return w;
+        } catch (Throwable t) { return Ui.dp(a, 340); }
+    }
+
+    /** 右栏占整行宽的比例（作为 LinearLayout 权重）。 */
+    private float rightFraction() {
+        try {
+            int total = Ui.screenWidthPx(a);
+            if (total <= 0) return 0.34f;
+            float f = rightColumnWidth() / (float) total;
+            return Math.max(0.22f, Math.min(0.46f, f));
+        } catch (Throwable t) { return 0.34f; }
+    }
+
+    /** 当前窗口高度（dp）：弹窗尺寸按它算，别写死。 */
+    private int screenHeightDp() {
+        try {
+            int h = a.getResources().getConfiguration().screenHeightDp;
+            if (h > 0) return h;
+        } catch (Throwable ignored) { }
+        float d = a.getResources().getDisplayMetrics().density;
+        if (d <= 0f) d = 2f;
+        return (int) (Ui.screenHeightPx(a) / d);
+    }
+
+    /** 宽屏标签行：等宽铺满，7 个标签全部可见（不会出现「裁切被切一半」）。 */
+    private View wideTabRow(View[] chips) {
+        LinearLayout row = Ui.hbox(a);
+        row.setBackgroundColor(M3.BG);
+        row.setPadding(Ui.dp(a, Ui.S3), 0, Ui.dp(a, Ui.S3), 0);
+        for (int i = 0; i < chips.length; i++) {
+            View c = chips[i];
+            if (c == null) continue;
+            if (c instanceof Ui.Chip) c.setPadding(Ui.dp(a, Ui.S2), 0, Ui.dp(a, Ui.S2), 0);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Ui.dp(a, Ui.TOUCH), 1f);
+            if (i > 0) lp.leftMargin = Ui.dp(a, Ui.S1);
+            row.addView(c, lp);
+        }
+        return row;
+    }
+
+    // ---------------- 底部安全区 ----------------
+
+    /**
+     * 底部动作条让开系统手势区：手势导航时窗口不会为导航栏缩高，
+     * 不自己留白，最后一排按钮就会被手势条压住。
+     */
+    private void applySafeInsets() {
+        try {
+            if (bottomBar == null) return;
+            int inset = 0;
+            View decor = a.getWindow() != null ? a.getWindow().getDecorView() : null;
+            android.view.WindowInsets wi = decor != null ? decor.getRootWindowInsets() : null;
+            if (wi != null) {
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    inset = wi.getInsets(android.view.WindowInsets.Type.navigationBars()).bottom;
+                } else {
+                    inset = wi.getSystemWindowInsetBottom();
+                }
+            }
+            if (inset > 0 && windowShrunkForNavBar()) inset = 0;
+            bottomBar.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S3),
+                    Ui.dp(a, Ui.S3) + inset);
+        } catch (Throwable ignored) { }
+    }
+
+    /** 系统是否已经为导航栏把窗口缩矮了（缩过了就不用再留手势区空白）。 */
+    private boolean windowShrunkForNavBar() {
+        try {
+            android.util.DisplayMetrics dm = a.getResources().getDisplayMetrics();
+            View decor = a.getWindow() != null ? a.getWindow().getDecorView() : null;
+            if (decor == null || decor.getHeight() <= 0) return false;
+            int gap = dm.heightPixels - decor.getHeight();
+            return gap > rawStatusBarHeight() + Ui.dp(a, 8);
+        } catch (Throwable t) { return false; }
+    }
+
+    /** 原始状态栏高度（px）：用于判断窗口是不是被系统裁过。 */
+    private int rawStatusBarHeight() {
+        try {
+            int id = a.getResources().getIdentifier("status_bar_height", "dimen", "android");
+            if (id > 0) return a.getResources().getDimensionPixelSize(id);
+        } catch (Throwable ignored) { }
+        return Ui.dp(a, 24);
+    }
+
+    // ---------------- 旋转就地重排 ----------------
+
+    /**
+     * 屏幕方向变了：不重建 Activity，页面就地按新方向重排。
+     * 顺序：落盘侧车 → 用同一个 path 重建骨架 → 侧车状态读回 → 补回运行期状态 → 重绘。
+     * 照片、参数、图层与当前标签页都不会丢。
+     */
+    private void relayoutForRotation() {
+        try {
+            if (root.getParent() == null) return; // 页面已经关掉了
+
+            // 1) 落盘：侧车照旧写（持久化约定不能省）。但不必再读回来 ——
+            //    刚写出去的就是内存里这一份，读回 + 逐字段比对纯属白折腾。
+            saveSidecarQuiet();
+
+            // 2) 就地重排：只搬子视图 + 改 LayoutParams。预览（正在编辑的画布）、
+            //    直方图、标签、参数面板都不重建，所以缩放状态、直方图数据、当前标签
+            //    全部原地保住，也不用把整张图重渲染一遍（参数一个都没变）。
+            applyWorkbenchLayout();
+
+            // 3) 状态没动过：文档、当前标签、色带、蒙版显示都还是原来那份
+            refreshTabs();
+            if (src != null) hideStateOverlay();
+            updateStatusText();
+
+            root.post(new Runnable() {
+                @Override public void run() { applySafeInsets(); }
+            });
+            Diag.log("editor", "旋转就地重排：" + (Ui.sideMode(a) ? "横屏双栏" : "竖屏单栏")
+                    + " · 照片与调整已保留");
+        } catch (Throwable t) {
+            Diag.log("editor", "旋转重排失败：" + t);
+        }
+    }
+
+    /**
+     * 状态条的最大宽度：跟着画布宽度走。
+     *
+     * <p>固定 220dp 在 800dp 宽的平板上会把「图层 1/1 · 曝光+0 对比+0…」截断，
+     * 宽屏则可以让它占满右侧工具槽以外的空间。</p>
+     */
+    private void updateStatusMaxWidth() {
+        try {
+            if (status == null || stage == null) return;
+            int w = stage.getWidth();
+            if (w <= 0) return;
+            int max = w - Ui.dp(a, ZOOM_RAIL) - Ui.dp(a, Ui.S3) * 2;
+            if (max < Ui.dp(a, 120)) max = Ui.dp(a, 120);
+            status.setMaxWidth(max);
+        } catch (Throwable ignored) { }
+    }
+
+    /** 状态条文案：图层 / 参数摘要（渲染完成与旋转重排共用）。 */
+    private void updateStatusText() {
+        try {
+            if (status == null) return;
+            LayerState L = cur();
+            status.setTextColor(M3.ON_SURFACE_VARIANT);
+            status.setText(String.format(Locale.US,
+                    "图层 %d/%d · %s · 曝光%+d 对比%+d · %s",
+                    doc.activeLayer + 1, doc.layers.size(), L.name,
+                    L.exposure, L.contrast,
+                    L.lutName.isEmpty() ? "无 LUT" : L.lutName));
+        } catch (Throwable ignored) { }
+    }
+
+    /** 选中态：主容器色 + 粗字；未选中：描边 + 次文字。 */
+    private void refreshTabs() {
+        if (tabViews == null) return;
+        for (int i = 0; i < tabViews.length; i++) {
+            Ui.Chip t = tabViews[i];
+            if (t == null) continue;
+            t.setOn(i == currentTab);
+        }
+    }
+
+    /** 小号动作胶囊（精修入口）。 */
+    private TextView pill(String s, final Runnable r) {
+        TextView t = Ui.button(a, s, Ui.BTN_SECONDARY, Ui.TOUCH, new View.OnClickListener() {
+            @Override public void onClick(View v) { if (r != null) r.run(); }
+        });
+        t.setPadding(Ui.dp(a, Ui.S3), 0, Ui.dp(a, Ui.S3), 0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH));
+        lp.leftMargin = Ui.dp(a, Ui.S2);
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    private void openBeautyModule() {
+        if (path.toLowerCase(Locale.US).endsWith(".rw2")) {
+            toast("RAW 请先用 HDR 或调色导出 JPG");
+            return;
+        }
+        saveSidecarQuiet();
+        try { BeautyPage.open(a, path); }
+        catch (Throwable t) { toast("打不开人像精修：" + t); }
+    }
+
+    /** 静默保存侧车后，打开完整的 HDR 多帧合成模块。 */
+    private void openHdrModule() {
+        saveSidecarQuiet();
+        try { com.fish.HdrPage.openManual(a, path); }
+        catch (Throwable t) { toast("打不开 HDR 合成：" + t); }
+    }
+
+    /** 底部操作条按钮：统一走 Ui 按钮样式。 */
+    private TextView barButton(String text, int style, final Runnable r) {
+        TextView t = Ui.button(a, text, style, Ui.TOUCH, new View.OnClickListener() {
+            @Override public void onClick(View v) { if (r != null) r.run(); }
+        });
+        t.setPadding(Ui.dp(a, Ui.S3), 0, Ui.dp(a, Ui.S3), 0);
+        return t;
+    }
+
+    private View hslSwatch(int idx, boolean selected, final Runnable r) {
+        LinearLayout col = Ui.vbox(a);
+        col.setGravity(Gravity.CENTER);
+        col.setPadding(Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S2));
+        View dot = new View(a);
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(Color.HSVToColor(new float[]{HSL_CENTERS[idx], 0.78f, 0.95f}));
+        if (selected) g.setStroke(Ui.dp(a, 3), M3.ON_SURFACE);
+        dot.setBackground(g);
+        col.addView(dot, new LinearLayout.LayoutParams(Ui.dp(a, 30), Ui.dp(a, 30)));
+        TextView label = Ui.text(a, HSL_NAMES[idx], 12,
+                selected ? M3.ON_SURFACE : M3.TEXT_3, selected);
+        label.setGravity(Gravity.CENTER);
+        col.addView(label);
+        col.setClickable(true);
+        col.setFocusable(true);
+        col.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { if (r != null) r.run(); }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.rightMargin = Ui.dp(a, Ui.S2);
+        col.setLayoutParams(lp);
+        return col;
+    }
+
+    /** 动作 / 状态芯片：on=true 走选中容器色。 */
+    private Ui.Chip actionChip(String s, boolean on, final Runnable r) {
+        Ui.Chip c = Ui.chip(a, s, on);
+        c.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { if (r != null) r.run(); }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH));
+        lp.rightMargin = Ui.dp(a, Ui.S2);
+        c.setLayoutParams(lp);
+        return c;
+    }
+
+    private void rebuildTabPanel() {
+        if (dynamicPanel == null) return;
+        dynamicPanel.removeAllViews();
+        // 面板重建：曲线视图与状态行换新的，旧引用不能留着（否则状态行会读到上一份）
+        curveView = null;
+        curveState = null;
+        curveUndoPushed = false;
+        final LayerState L = cur();
+        if (preview != null) preview.setPanEnabled(L.maskMode == 0);
+
+        if (currentTab == 0) {
+            addSlider(dynamicPanel, "曝光", -100, 100, L.exposure, new ValSet() { public void set(int v) { L.exposure = v; } });
+            addSlider(dynamicPanel, "对比度", -100, 100, L.contrast, new ValSet() { public void set(int v) { L.contrast = v; } });
+            addSlider(dynamicPanel, "高光", -100, 100, L.highlights, new ValSet() { public void set(int v) { L.highlights = v; } });
+            addSlider(dynamicPanel, "阴影", -100, 100, L.shadows, new ValSet() { public void set(int v) { L.shadows = v; } });
+            addSlider(dynamicPanel, "色温", -100, 100, L.temperature, new ValSet() { public void set(int v) { L.temperature = v; } });
+            addSlider(dynamicPanel, "色调", -100, 100, L.tint, new ValSet() { public void set(int v) { L.tint = v; } });
+            addSlider(dynamicPanel, "自然饱和度", -100, 100, L.vibrance, new ValSet() { public void set(int v) { L.vibrance = v; } });
+            addSlider(dynamicPanel, "饱和度", -100, 100, L.saturation, new ValSet() { public void set(int v) { L.saturation = v; } });
+        } else if (currentTab == 2) {
+            HorizontalScrollView bandSc = new HorizontalScrollView(a);
+            bandSc.setHorizontalScrollBarEnabled(false);
+            bandSc.setClipToPadding(false);
+            LinearLayout row = Ui.hbox(a);
+            row.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2));
+            for (int i = 0; i < 8; i++) {
+                final int bi = i;
+                row.addView(hslSwatch(bi, bi == activeHslBand, new Runnable() {
+                    @Override public void run() { activeHslBand = bi; rebuildTabPanel(); }
+                }));
+            }
+            bandSc.addView(row);
+            dynamicPanel.addView(bandSc, new LinearLayout.LayoutParams(-1, -2));
+            final int b = activeHslBand;
+            addSlider(dynamicPanel, HSL_NAMES[b] + " · 色相", -100, 100, L.hsl[b][0], new ValSet() { public void set(int v) { L.hsl[b][0] = v; } });
+            addSlider(dynamicPanel, HSL_NAMES[b] + " · 饱和度", -100, 100, L.hsl[b][1], new ValSet() { public void set(int v) { L.hsl[b][1] = v; } });
+            addSlider(dynamicPanel, HSL_NAMES[b] + " · 明度", -100, 100, L.hsl[b][2], new ValSet() { public void set(int v) { L.hsl[b][2] = v; } });
+        } else if (currentTab == 3) {
+            final String[] modes = new String[]{"全图", "径向蒙版", "线性渐变", "画笔涂抹"};
+            Ui.Chip[] modeChips = new Ui.Chip[modes.length];
+            for (int m = 0; m < modes.length; m++) {
+                final int mm = m;
+                modeChips[m] = actionChip(modes[m], L.maskMode == mm, new Runnable() {
+                    @Override public void run() {
+                        pushUndo();
+                        L.maskMode = mm;
+                        if (mm == 3 && L.brushMask == null) L.brushMask = new byte[128 * 128];
+                        rebuildTabPanel();
+                        render();
+                    }
+                });
+            }
+            dynamicPanel.addView(chipRow(modeChips));
+
+            Ui.Chip[] maskChips = new Ui.Chip[2];
+            maskChips[0] = actionChip("显示红遮罩", showMaskOverlay, new Runnable() {
+                @Override public void run() { showMaskOverlay = !showMaskOverlay; rebuildTabPanel(); render(); }
+            });
+            if (L.maskMode == 3) {
+                maskChips[1] = actionChip("清空画笔", false, new Runnable() {
+                    @Override public void run() {
+                        pushUndo();
+                        L.brushMask = new byte[128 * 128];
+                        render();
+                    }
+                });
+            }
+            dynamicPanel.addView(chipRow(maskChips));
+
+            TextView tip = Ui.caption(a, L.maskMode == 3 ? "在画面上直接涂抹即可建立画笔蒙版"
+                    : "点击或拖动画面可移动径向/线性蒙版中心");
+            tip.setPadding(Ui.dp(a, Ui.S4), 0, Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S2));
+            dynamicPanel.addView(tip, new LinearLayout.LayoutParams(-1, -2));
+
+            addSlider(dynamicPanel, "蒙版附加曝光", -100, 100, L.maskEv, new ValSet() { public void set(int v) { L.maskEv = v; } });
+            addSlider(dynamicPanel, "范围 / 笔刷半径", 10, 100, L.maskRadius, new ValSet() { public void set(int v) { L.maskRadius = v; } });
+            addSlider(dynamicPanel, "羽化过渡", 5, 100, L.maskFeather, new ValSet() { public void set(int v) { L.maskFeather = v; } });
+            if (L.maskMode == 2) {
+                addSlider(dynamicPanel, "渐变角度", -180, 180, L.maskAngle, new ValSet() { public void set(int v) { L.maskAngle = v; } });
+            }
+        } else if (currentTab == 4) {
+            Ui.Chip[] geoChips = new Ui.Chip[3];
+            geoChips[0] = actionChip("旋转 90°", false, new Runnable() {
+                @Override public void run() { pushUndo(); doc.rotate90 = (doc.rotate90 + 1) % 4; render(); }
+            });
+            geoChips[1] = actionChip("水平翻转", doc.flipH, new Runnable() {
+                @Override public void run() { pushUndo(); doc.flipH = !doc.flipH; rebuildTabPanel(); render(); }
+            });
+            geoChips[2] = actionChip("垂直翻转", doc.flipV, new Runnable() {
+                @Override public void run() { pushUndo(); doc.flipV = !doc.flipV; rebuildTabPanel(); render(); }
+            });
+            dynamicPanel.addView(chipRow(geoChips));
+
+            final String[] aspects = new String[]{"原比例", "1:1", "3:2", "4:3", "16:9"};
+            Ui.Chip[] aspectChips = new Ui.Chip[aspects.length];
+            for (int i = 0; i < aspects.length; i++) {
+                final int ai = i;
+                aspectChips[i] = actionChip(aspects[i], doc.cropAspect == ai, new Runnable() {
+                    @Override public void run() { pushUndo(); doc.cropAspect = ai; rebuildTabPanel(); render(); }
+                });
+            }
+            dynamicPanel.addView(chipRow(aspectChips));
+            addSlider(dynamicPanel, "拉直微调 (°)", -20, 20, doc.straighten, new ValSet() { public void set(int v) { doc.straighten = v; } });
+        } else if (currentTab == 5) {
+            Ui.Chip[] layerChips = new Ui.Chip[2];
+            layerChips[0] = actionChip("+ 新建调整图层", false, new Runnable() {
+                @Override public void run() {
+                    pushUndo();
+                    LayerState nl = new LayerState();
+                    nl.name = "图层 " + (doc.layers.size() + 1);
+                    doc.layers.add(nl);
+                    doc.activeLayer = doc.layers.size() - 1;
+                    rebuildTabPanel();
+                    render();
+                }
+            });
+            if (doc.layers.size() > 1) {
+                layerChips[1] = actionChip("删除当前层", false, new Runnable() {
+                    @Override public void run() {
+                        pushUndo();
+                        doc.layers.remove(doc.activeLayer);
+                        doc.activeLayer = Math.max(0, doc.layers.size() - 1);
+                        rebuildTabPanel();
+                        render();
+                    }
+                });
+            }
+            dynamicPanel.addView(chipRow(layerChips));
+
+            for (int i = 0; i < doc.layers.size(); i++) {
+                final int li = i;
+                final LayerState ls = doc.layers.get(i);
+                final boolean active = li == doc.activeLayer;
+                LinearLayout lr = Ui.hbox(a);
+                lr.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S1));
+                lr.setMinimumHeight(Ui.dp(a, 52));   // 列表行 ≥ 52dp
+                lr.setBackground(Ui.bg(a, active ? M3.PRIMARY_CONTAINER : M3.SURFACE_CONTAINER, Ui.R_M));
+                View marker = new View(a);
+                GradientDrawable mg = new GradientDrawable();
+                mg.setShape(GradientDrawable.OVAL);
+                mg.setColor(active ? M3.PRIMARY : M3.OUTLINE);
+                marker.setBackground(mg);
+                lr.addView(marker, new LinearLayout.LayoutParams(Ui.dp(a, 8), Ui.dp(a, 8)));
+                String name = ls.name
+                        + (ls.maskMode > 0 ? " [局部]" : "")
+                        + (!ls.lutName.isEmpty() ? " [LUT:" + ls.lutName + "]" : "");
+                TextView tv = Ui.text(a, name, 14,
+                        active ? M3.ON_SURFACE : M3.ON_SURFACE_VARIANT, active);
+                tv.setSingleLine(true);
+                tv.setEllipsize(TextUtils.TruncateAt.END);
+                tv.setPadding(Ui.dp(a, Ui.S3), 0, Ui.dp(a, Ui.S2), 0);
+                tv.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        doc.activeLayer = li;
+                        rebuildTabPanel();
+                    }
+                });
+                lr.addView(tv, new LinearLayout.LayoutParams(0, -2, 1f));
+                lr.addView(actionChip(ls.enabled ? "显示" : "隐藏", ls.enabled, new Runnable() {
+                    @Override public void run() {
+                        ls.enabled = !ls.enabled;
+                        rebuildTabPanel();
+                        render();
+                    }
+                }));
+                dynamicPanel.addView(lr, new LinearLayout.LayoutParams(-1, -2));
+            }
+        } else if (currentTab == 6) {
+            Ui.Chip[] lutChips = new Ui.Chip[3];
+            lutChips[0] = actionChip("导入 LUT (.cube/.3dl/PNG)", false, new Runnable() { public void run() { pickLut(); } });
+            if (!L.lutName.isEmpty()) {
+                lutChips[1] = actionChip("清除当前 LUT", false, new Runnable() {
+                    @Override public void run() {
+                        pushUndo();
+                        L.lutObj = null; L.lutName = ""; L.lutPath = "";
+                        rebuildTabPanel(); render();
+                    }
+                });
+            }
+            lutChips[2] = actionChip("保存为预设", false, new Runnable() { public void run() { promptSavePreset(); } });
+            dynamicPanel.addView(chipRow(lutChips));
+
+            // 内置 LUMIX / 胶片风格预设
+            Ui.Chip[] lookChips = new Ui.Chip[5];
+            lookChips[0] = actionChip("LUMIX 自然", false, new Runnable() { public void run() { applyBuiltinLook(1); } });
+            lookChips[1] = actionChip("经典正片", false, new Runnable() { public void run() { applyBuiltinLook(2); } });
+            lookChips[2] = actionChip("青橙电影", false, new Runnable() { public void run() { applyBuiltinLook(3); } });
+            lookChips[3] = actionChip("L.Monochrome D", false, new Runnable() { public void run() { applyBuiltinLook(4); } });
+            lookChips[4] = actionChip("日系清透", false, new Runnable() { public void run() { applyBuiltinLook(5); } });
+            dynamicPanel.addView(chipRow(lookChips));
+
+            // LUT 库目录
+            File lutDir = lutStoreDir();
+            File[] luts = lutDir.listFiles();
+            if (luts != null && luts.length > 0) {
+                TextView lt = Ui.caption(a, "已导入 LUT 库（点击套用，长按删除）");
+                lt.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S4), 0);
+                dynamicPanel.addView(lt, new LinearLayout.LayoutParams(-1, -2));
+                View[] lutViews = new View[luts.length];
+                for (int i = 0; i < luts.length; i++) {
+                    final File lf = luts[i];
+                    Ui.Chip b = actionChip(lf.getName(), false, new Runnable() {
+                        @Override public void run() { applyLutFile(lf); }
+                    });
+                    b.setOnLongClickListener(new View.OnLongClickListener() {
+                        @Override public boolean onLongClick(View v) {
+                            lf.delete();
+                            toast("已删除 LUT：" + lf.getName());
+                            rebuildTabPanel();
+                            return true;
+                        }
+                    });
+                    lutViews[i] = b;
+                }
+                dynamicPanel.addView(chipRow(lutViews));
+            }
+
+            // 用户自定义预设列表
+            List<String> presetNames = listUserPresets();
+            if (!presetNames.isEmpty()) {
+                TextView pt = Ui.caption(a, "我的无损预设（点击套用，长按删除）");
+                pt.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S4), 0);
+                dynamicPanel.addView(pt, new LinearLayout.LayoutParams(-1, -2));
+                View[] presetViews = new View[presetNames.size()];
+                for (int i = 0; i < presetNames.size(); i++) {
+                    final String pn = presetNames.get(i);
+                    Ui.Chip b = actionChip(pn, false, new Runnable() {
+                        @Override public void run() { loadUserPreset(pn); }
+                    });
+                    b.setOnLongClickListener(new View.OnLongClickListener() {
+                        @Override public boolean onLongClick(View v) {
+                            deleteUserPreset(pn);
+                            rebuildTabPanel();
+                            return true;
+                        }
+                    });
+                    presetViews[i] = b;
+                }
+                dynamicPanel.addView(chipRow(presetViews));
+            }
+        } else if (currentTab == 1) {
+            // ★ 曲线编辑器就放在面板里（不再弹模态框）：
+            //   原来弹窗时画面被遮罩盖住、还压住大半屏，用户根本没法一边拖曲线一边看画面，
+            //   「实时预览」无从谈起。放进右栏（横屏）/下方（竖屏）后，画面始终可见。
+            TextView tip = Ui.caption(a, "拖动控制点即时预览：空白处点击加点，双击中间点删除，两端点只可上下移动。");
+            tip.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S2));
+            dynamicPanel.addView(tip, new LinearLayout.LayoutParams(-1, -2));
+
+            final CurveView cv = new CurveView(a, new CurveView.OnCurve() {
+                @Override public void onCurve(int[][] luts) { onCurveChanged(luts, false); }
+            });
+            cv.setOnSettled(new CurveView.OnCurveSettled() {
+                @Override public void onCurveSettled(int[][] luts) { onCurveChanged(luts, true); }
+            });
+            // 恢复上次的曲线形状（撤销 / 重做 / 重新打开都要能看到原来的控制点）
+            if (L.curvePts != null) cv.setPoints(L.curvePts);
+            cv.setChannel(activeCurveChannel);
+            curveView = cv;
+
+            final Ui.Chip[] chChips = new Ui.Chip[4];
+            View[] chViews = new View[4];
+            for (int i = 0; i < 4; i++) {
+                final int ci = i;
+                final Ui.Chip c = Ui.chip(a, CH_CURVE_NAMES[i], i == activeCurveChannel);
+                c.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        activeCurveChannel = ci;
+                        cv.setChannel(ci);
+                        for (int k = 0; k < chChips.length; k++) {
+                            if (chChips[k] != null) chChips[k].setOn(k == ci);
+                        }
+                        updateCurveState();
+                    }
+                });
+                chChips[i] = c;
+                chViews[i] = c;
+            }
+            dynamicPanel.addView(chipRow(chViews), new LinearLayout.LayoutParams(-1, -2));
+
+            int curveH = Ui.landscape(a) ? Ui.dp(a, 260) : Ui.dp(a, 200);
+            dynamicPanel.addView(cv, Ui.lpMargin(a, -1, curveH, Ui.S4, Ui.S1, Ui.S4, Ui.S3));
+
+            LinearLayout curveActs = Ui.hbox(a);
+            curveActs.addView(Ui.button(a, "重置本通道", Ui.BTN_GHOST, new View.OnClickListener() {
+                @Override public void onClick(View v) { cv.resetCurrentChannel(); }
+            }), Ui.lpMargin(a, -2, Ui.dp(a, Ui.TOUCH), Ui.S4, 0, Ui.S2, 0));
+            curveActs.addView(Ui.button(a, "全部重置", Ui.BTN_TEXT, new View.OnClickListener() {
+                @Override public void onClick(View v) { cv.reset(); }
+            }), Ui.lpMargin(a, -2, Ui.dp(a, Ui.TOUCH), Ui.S4, 0, Ui.S4, 0));
+            View curveSp = new View(a);
+            curveActs.addView(curveSp, new LinearLayout.LayoutParams(0, 1, 1f));
+            dynamicPanel.addView(curveActs, new LinearLayout.LayoutParams(-1, -2));
+
+            curveState = Ui.num(a, "", 13, M3.ON_SURFACE_VARIANT);
+            curveState.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S2));
+            dynamicPanel.addView(curveState, new LinearLayout.LayoutParams(-1, -2));
+            updateCurveState();
+        }
+    }
+
+    private TextView zoomBtn(String s, final Runnable r) {
+        TextView t = Ui.text(a, s, 14, M3.ON_SURFACE, false);
+        t.setGravity(Gravity.CENTER);
+        t.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGHEST, Ui.R_S));
+        t.setClickable(true);
+        t.setFocusable(true);
+        t.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { if (r != null) r.run(); }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, Ui.dp(a, Ui.TOUCH));
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    private interface ValSet { void set(int v); }
+
+    /** 横向滚动的芯片行：窄屏不挤，宽屏也能横向浏览。 */
+    private View chipRow(View... chips) {
+        HorizontalScrollView hs = new HorizontalScrollView(a);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.setClipToPadding(false);
+        LinearLayout row = Ui.hbox(a);
+        row.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2));
+        for (int i = 0; i < chips.length; i++) {
+            if (chips[i] != null) row.addView(chips[i]);
+        }
+        hs.addView(row);
+        return hs;
+    }
+
+    /** 载入 / 失败遮罩：给加载态与失败态明确的出口。 */
+    private void buildStateOverlay() {
+        stateOverlay = Ui.vbox(a);
+        stateOverlay.setGravity(Gravity.CENTER);
+        stateOverlay.setBackgroundColor(M3.SURFACE_CONTAINER_LOWEST);
+        stateOverlay.setPadding(Ui.dp(a, Ui.S6), Ui.dp(a, Ui.S6), Ui.dp(a, Ui.S6), Ui.dp(a, Ui.S6));
+        stateOverlay.setClickable(true);
+        stateProgress = Ui.progress(a, true);
+        stateOverlay.addView(stateProgress, Ui.lpMargin(a, -1, Ui.dp(a, 4), 0, 0, 0, Ui.S4));
+        stateTitle = Ui.text(a, "载入中…", 16, M3.ON_SURFACE, false);
+        stateTitle.setGravity(Gravity.CENTER);
+        stateOverlay.addView(stateTitle, new LinearLayout.LayoutParams(-1, -2));
+        stateMsg = Ui.body(a, "");
+        stateMsg.setGravity(Gravity.CENTER);
+        stateMsg.setVisibility(View.GONE);
+        stateOverlay.addView(stateMsg, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        stateRetry = Ui.button(a, "重试", Ui.BTN_SECONDARY, new View.OnClickListener() {
+            @Override public void onClick(View v) { load(); }
+        });
+        stateRetry.setVisibility(View.GONE);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH));
+        rlp.topMargin = Ui.dp(a, Ui.S5);
+        stateOverlay.addView(stateRetry, rlp);
+    }
+
+    private void showLoadingState() {
+        if (stateOverlay == null) return;
+        stateOverlay.setVisibility(View.VISIBLE);
+        stateProgress.setVisibility(View.VISIBLE);
+        stateTitle.setTextColor(M3.ON_SURFACE);
+        stateTitle.setText("载入中…");
+        stateMsg.setVisibility(View.GONE);
+        stateRetry.setVisibility(View.GONE);
+        if (status != null) status.setVisibility(View.GONE);
+    }
+
+    private void showErrorState(String msg) {
+        if (stateOverlay == null) return;
+        stateOverlay.setVisibility(View.VISIBLE);
+        stateProgress.setVisibility(View.GONE);
+        stateTitle.setTextColor(M3.ERROR);
+        stateTitle.setText("载入失败");
+        stateMsg.setText(msg == null ? "" : msg);
+        stateMsg.setVisibility(View.VISIBLE);
+        stateRetry.setVisibility(View.VISIBLE);
+        if (status != null) {
+            status.setTextColor(M3.ERROR);
+            status.setText("载入失败");
+            status.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void hideStateOverlay() {
+        if (stateOverlay == null) return;
+        stateOverlay.setVisibility(View.GONE);
+        stateTitle.setTextColor(M3.ON_SURFACE);
+        if (status != null) {
+            status.setTextColor(M3.ON_SURFACE_VARIANT);
+            status.setVisibility(View.VISIBLE);
+        }
+    }
+
+    /** 重置全部调整：危险操作先确认。 */
+    private void confirmReset() {
+        UiDialog.confirm(a, "重置全部调整", "将清空当前所有图层与参数，可用「撤销」恢复。",
+                "重置", new Runnable() {
+                    @Override public void run() {
+                        pushUndo();
+                        doc = new DocState();
+                        LayerState b = new LayerState();
+                        b.name = "主调整层";
+                        doc.layers.add(b);
+                        rebuildTabPanel();
+                        render();
+                    }
+                }, "取消", null);
+    }
+
+    /** 参数滑杆：统一走 Ui.Slider（范围 / 步长 / 撤销归档 / 实时预览都保持原样）。 */
+    private void addSlider(LinearLayout p, String name, int lo, int hi, int value, final ValSet setter) {
+        final boolean[] pushed = new boolean[]{false};
+        Ui.Slider slider = new Ui.Slider(a, name, "", lo, hi, 1, value, new Ui.OnSlider() {
+            @Override public void onChanged(int v, boolean fromUser) {
+                if (fromUser && !pushed[0]) {
+                    pushUndo();
+                    pushed[0] = true;
+                }
+                setter.set(v);
+                render();
+            }
+        });
+        if (lo < 0) slider.setSigned(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.leftMargin = Ui.dp(a, Ui.S4);
+        lp.rightMargin = Ui.dp(a, Ui.S4);
+        lp.topMargin = Ui.dp(a, Ui.S1);
+        p.addView(slider.view, lp);
+    }
+
+    private void handleMaskPoint(float nx, float ny, boolean down) {
+        LayerState L = cur();
+        if (L.maskMode == 0 || src == null) return;
+        if (down) pushUndo();
+        if (L.maskMode == 1 || L.maskMode == 2) {
+            L.maskCx = nx;
+            L.maskCy = ny;
+            render();
+            return;
+        }
+        if (L.maskMode == 3) {
+            if (L.brushMask == null) L.brushMask = new byte[128 * 128];
+            paintBrush(L.brushMask, nx, ny, Math.max(0.03f, L.maskRadius / 400f));
+            render();
+        }
+    }
+
+    private static void paintBrush(byte[] mask, float nx, float ny, float radNorm) {
+        int cx = Math.round(nx * 127f), cy = Math.round(ny * 127f);
+        int r = Math.max(2, Math.round(radNorm * 128f));
+        for (int y = Math.max(0, cy - r); y <= Math.min(127, cy + r); y++) {
+            for (int x = Math.max(0, cx - r); x <= Math.min(127, cx + r); x++) {
+                float d = (float) Math.hypot(x - cx, y - cy) / r;
+                if (d > 1f) continue;
+                int add = Math.round((1f - d * d) * 180f);
+                int cur = mask[y * 128 + x] & 0xff;
+                mask[y * 128 + x] = (byte) Math.min(255, cur + add);
+            }
+        }
+    }
+
+    /**
+     * 曲线变化回调（拖动过程中每一帧都会来一次）。
+     *
+     * @param luts    四通道 LUT（0..255）
+     * @param settled true = 手指抬起（本次拖动结束）→ 再补一帧全分辨率的精确结果
+     */
+    private void onCurveChanged(int[][] luts, boolean settled) {
+        LayerState L = cur();
+        // 一次拖动只记一步撤销：第一个变化时归档，松手时清零
+        if (!curveUndoPushed) {
+            pushUndo();
+            curveUndoPushed = true;
+        }
+        L.curves = luts;
+        // 控制点形状一并存进图层状态：撤销 / 重做 / 侧车落盘 / 重新打开都要能还原
+        if (curveView != null) L.curvePts = curveView.pointsAll();
+        updateCurveState();
+        if (settled) {
+            curveUndoPushed = false;
+            render();
+        } else {
+            // 拖动中：降采样底图 + 同一条管线，每帧都能看到画面跟着变
+            renderLive();
+        }
+    }
+
+    /** 曲线状态行：当前通道 · 控制点数 · 还是不是恒等。 */
+    private void updateCurveState() {
+        if (curveState == null) return;
+        try {
+            LayerState L = cur();
+            int n = 0;
+            if (curveView != null) {
+                float[] pp = curveView.points(activeCurveChannel);
+                n = (pp == null) ? 0 : pp.length / 2;
+            }
+            boolean id = curvesIdentity(L.curves);
+            curveState.setTextColor(id ? M3.ON_SURFACE_VARIANT : M3.OK);
+            curveState.setText(String.format(Locale.US, "%s · %d 个控制点 · %s",
+                    CH_CURVE_NAMES[Math.max(0, Math.min(3, activeCurveChannel))], n,
+                    id ? "恒等（画面不变）" : "已调整"));
+        } catch (Throwable ignored) { }
+    }
+
+    /** 由控制点派生 4×256 LUT（控制点为 null 的通道按恒等处理）。 */
+    static int[][] deriveCurves(float[][] pts) {
+        if (pts == null) return null;
+        int[][] out = new int[4][];
+        for (int i = 0; i < 4; i++) {
+            out[i] = (pts[i] == null) ? CurveLut.identityLut() : CurveLut.build(pts[i]);
+        }
+        return out;
+    }
+
+    /** 四通道曲线是否都还是恒等（没改过画面）。 */
+    private static boolean curvesIdentity(int[][] curves) {
+        if (curves == null) return true;
+        for (int i = 0; i < curves.length; i++) {
+            if (!CurveLut.isIdentity(curves[i])) return false;
+        }
+        return true;
+    }
+
+    private void applyBuiltinLook(int id) {
+        pushUndo();
+        LayerState L = cur();
+        if (id == 1) { L.exposure = 4; L.contrast = 6; L.vibrance = 12; L.saturation = 4; }
+        else if (id == 2) { L.contrast = 18; L.highlights = -14; L.shadows = -8; L.vibrance = 16; }
+        else if (id == 3) {
+            L.contrast = 14; L.temperature = -8;
+            L.hsl[1][1] = 18; L.hsl[4][0] = -14; L.hsl[5][0] = -18; L.hsl[5][1] = 20;
+        } else if (id == 4) { L.saturation = -100; L.contrast = 22; L.shadows = -10; L.highlights = 8; }
+        else if (id == 5) { L.exposure = 12; L.contrast = -10; L.shadows = 22; L.temperature = -6; L.vibrance = 10; }
+        rebuildTabPanel();
+        render();
+    }
+
+    private void load() {
+        showLoadingState();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    File srcFile = new File(path);
+                    Bitmap b = path.toLowerCase(Locale.US).endsWith(".rw2")
+                            ? com.fish.lumixhdr.EmbeddedJpeg.extractBitmap(srcFile, 0, 1600)
+                            : BeautyPage.decodeUpright(srcFile, 1600);
+                    if (b == null) throw new Exception("解码失败");
+                    src = b;
+                    for (LayerState ls : doc.layers) {
+                        if (ls.lutObj == null && ls.lutPath != null && !ls.lutPath.isEmpty()) {
+                            File lf = new File(ls.lutPath);
+                            if (lf.exists()) ls.lutObj = LutData.loadFile(lf);
+                        }
+                    }
+                    ui.post(new Runnable() {
+                        @Override public void run() { render(); }
+                    });
+                } catch (Throwable t) {
+                    final String err = String.valueOf(t);
+                    ui.post(new Runnable() {
+                        @Override public void run() { showErrorState(err); }
+                    });
+                }
+            }
+        }, "editor-load").start();
+    }
+
+    private void render() { requestRender(false); }
+
+    /**
+     * 曲线拖动时的快速预览：走降采样底图，松手后再补一帧全分辨率。
+     */
+    private void renderLive() { requestRender(true); }
+
+    /**
+     * 预览渲染（单任务排队 + 只补最后一帧）。
+     *
+     * @param live true = 快速预览（降采样底图，同一条管线，只是分辨率低）；
+     *              false = 全预览分辨率
+     */
+    private void requestRender(boolean live) {
+        if (src == null) return;
+        // ★ 单任务排队 + 只补最后一帧（对齐 BeautyPage 的 previewBusy/previewPending）。
+        //   旧实现是每次滑块变化就 new Thread() 全量重算 1600px：拖动时一秒能触发几十次，
+        //   几十个线程同时抢 CPU，每个都算完再被 gen 丢弃 —— 表现就是「拖了没反应、
+        //   松手后半天才跳一下」，跟人像精修的跟手感差一个量级。
+        //   现在同一时刻只有一个渲染线程在跑，中途的变化只记一个 pending，
+        //   跑完立刻用「最新参数」补一帧，绝不会积压。
+        if (renderBusy) {
+            renderPending = true;
+            // 全分辨率的请求优先：快速预览不能把它顶掉
+            if (!live) renderPendingFull = true;
+            return;
+        }
+        renderBusy = true;
+        final int g = ++gen;
+        final DocState snap = doc.copy();
+        final boolean maskVis = showMaskOverlay;
+        final boolean fast = live;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                Bitmap out = null;
+                try {
+                    if (fast) {
+                        Bitmap base = liveBase(snap);
+                        out = (base == null) ? null : renderPixels(base, snap, maskVis);
+                    } else {
+                        out = renderDocument(src, snap, maskVis);
+                    }
+                } catch (Throwable t) {
+                    Diag.log("editor", "预览渲染失败：" + t);
+                }
+                if (histogram != null && out != null) histogram.updateFrom(out);
+                final Bitmap fo = out;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        renderBusy = false;
+                        // 页面已被关掉：结果直接丢弃，别再去碰已经不存在的 View
+                        if (root.getParent() == null) {
+                            if (fo != null) fo.recycle();
+                            return;
+                        }
+                        if (g != gen) {
+                            if (fo != null) fo.recycle();
+                        } else if (fo == null) {
+                            // 渲染抛异常（内存不足等）：遮罩必须撤掉。它是 clickable 的，
+                            // 留着会把整块 stage 盖住，用户再也点不动、也涂不了蒙版，状态条也一直藏着。
+                            hideStateOverlay();
+                            if (status != null) {
+                                status.setTextColor(M3.ERROR);
+                                status.setText("预览渲染失败 · 再动一下参数会自动重试");
+                            }
+                        } else {
+                            lastRendered = fo;
+                            hideStateOverlay();
+                            if (!showOriginal) preview.setImageBitmap(fo);
+                            updateStatusText();
+                        }
+                        if (renderPending) {
+                            renderPending = false;
+                            boolean full = renderPendingFull;
+                            renderPendingFull = false;
+                            requestRender(!full);
+                        }
+                    }
+                });
+            }
+        }, "editor-render").start();
+    }
+
+    /**
+     * 实时预览用的底图：降采样 + 已套几何（带缓存）。
+     *
+     * <p>曲线拖动时每一帧都要重画。拿全分辨率（1600px）整条管线每帧跑一遍太重，
+     * 表现就是「拖着不动」；这里用降采样底图跑<b>同一条管线</b>（数学完全一致，
+     * 只是分辨率低），松手后再补一帧全分辨率的精确结果。</p>
+     */
+    private Bitmap liveBase(DocState d) {
+        if (src == null) return null;
+        int key = d.rotate90 * 1000003 + d.straighten * 10007
+                + (d.flipH ? 3 : 0) + (d.flipV ? 5 : 0) + d.cropAspect * 17;
+        if (liveGeo != null && liveGeoKey == key && liveGeoSrc == src && !liveGeo.isRecycled()) {
+            return liveGeo;
+        }
+        Bitmap small = src;
+        int mw = src.getWidth(), mh = src.getHeight();
+        int m = Math.max(mw, mh);
+        if (m > LIVE_MAX) {
+            float sc = LIVE_MAX / (float) m;
+            small = Bitmap.createScaledBitmap(src,
+                    Math.max(1, Math.round(mw * sc)), Math.max(1, Math.round(mh * sc)), true);
+        }
+        Bitmap geo = applyGeometry(small, d);
+        if (geo != small) small.recycle();
+        if (liveGeo != null) {
+            try { liveGeo.recycle(); } catch (Throwable ignored) { }
+        }
+        liveGeo = geo;
+        liveGeoSrc = src;
+        liveGeoKey = key;
+        return liveGeo;
+    }
+
+    /** 已经套好几何的位图 → 跑完整调整管线（图层 / 曲线 / LUT / 蒙版）。 */
+    private static Bitmap renderPixels(Bitmap geo, DocState d, boolean showMaskOverlay) {
+        int w = geo.getWidth(), h = geo.getHeight();
+        int[] px = new int[w * h];
+        geo.getPixels(px, 0, w, 0, 0, w, h);
+
+        for (int li = 0; li < d.layers.size(); li++) {
+            LayerState L = d.layers.get(li);
+            if (!L.enabled) continue;
+            int[] blur = null;
+            if (L.smooth > 0 || L.skin != 0 || L.glow > 0 || L.hdr > 0) {
+                blur = boxBlur(px, w, h, 6);
+            }
+            applyLayer(px, w, h, L, showMaskOverlay && li == d.activeLayer, blur);
+        }
+        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        out.setPixels(px, 0, w, 0, 0, w, h);
+        return out;
+    }
+
+    private static Bitmap renderDocument(Bitmap baseBmp, DocState d, boolean showMaskOverlay) {
+        Bitmap geo = applyGeometry(baseBmp, d);
+        Bitmap out = renderPixels(geo, d, showMaskOverlay);
+        if (geo != baseBmp) geo.recycle();
+        return out;
+    }
+
+    private static Bitmap applyGeometry(Bitmap src, DocState d) {
+        Matrix m = new Matrix();
+        int deg = d.rotate90 * 90 + d.straighten;
+        if (deg != 0) m.postRotate(deg);
+        if (d.flipH || d.flipV) m.postScale(d.flipH ? -1f : 1f, d.flipV ? -1f : 1f);
+        Bitmap rot = (deg != 0 || d.flipH || d.flipV)
+                ? Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true)
+                : src;
+        if (d.cropAspect == 0) return rot;
+        float target = d.cropAspect == 1 ? 1f : d.cropAspect == 2 ? 1.5f
+                : d.cropAspect == 3 ? (4f / 3f) : (16f / 9f);
+        int rw = rot.getWidth(), rh = rot.getHeight();
+        if (rh > rw) target = 1f / target;
+        float cur = rw / (float) rh;
+        int cw = rw, ch = rh;
+        if (cur > target) cw = Math.max(16, Math.round(rh * target));
+        else ch = Math.max(16, Math.round(rw / target));
+        int x0 = (rw - cw) / 2, y0 = (rh - ch) / 2;
+        Bitmap cropped = Bitmap.createBitmap(rot, x0, y0, cw, ch);
+        if (rot != src && rot != cropped) rot.recycle();
+        return cropped;
+    }
+
+    private static void applyLayer(int[] px, int w, int h, LayerState L, boolean drawOverlay, int[] blur) {
+        float ev = (float) Math.pow(2.0, L.exposure / 100.0);
+        float c = 1f + L.contrast / 100f;
+        float hi = L.highlights / 100f;
+        float sh = L.shadows / 100f;
+        float tw = L.temperature / 100f;
+        float tn = L.tint / 100f;
+        float vib = L.vibrance / 100f;
+        float sat = 1f + L.saturation / 100f;
+        float maskEvF = (float) Math.pow(2.0, L.maskEv / 100.0);
+
+        boolean hasHsl = false;
+        for (int i = 0; i < 8; i++) {
+            if (L.hsl[i][0] != 0 || L.hsl[i][1] != 0 || L.hsl[i][2] != 0) { hasHsl = true; break; }
+        }
+        int[] cM = L.curves != null ? L.curves[0] : null;
+        int[] cR = L.curves != null ? L.curves[1] : null;
+        int[] cG = L.curves != null ? L.curves[2] : null;
+        int[] cB = L.curves != null ? L.curves[3] : null;
+
+        float rad = Math.max(0.06f, L.maskRadius / 100f) * Math.min(w, h) * 0.75f;
+        float feather = Math.max(0.03f, L.maskFeather / 100f);
+        double ang = Math.toRadians(L.maskAngle);
+        float cosA = (float) Math.cos(ang), sinA = (float) Math.sin(ang);
+        float[] hsv = new float[3];
+
+        for (int y = 0; y < h; y++) {
+            float ny = y / (float) Math.max(1, h - 1);
+            for (int x = 0; x < w; x++) {
+                int idx = y * w + x;
+                int argb = px[idx];
+                float r0 = ((argb >> 16) & 0xff) / 255f;
+                float g0 = ((argb >> 8) & 0xff) / 255f;
+                float b0 = (argb & 0xff) / 255f;
+
+                float mask = 1f;
+                if (L.maskMode == 1) {
+                    float dx = (x - L.maskCx * w) / rad;
+                    float dy = (y - L.maskCy * h) / rad;
+                    float d = (float) Math.sqrt(dx * dx + dy * dy);
+                    mask = 1f - smoothstep(1f - feather, 1f + feather * 0.4f, d);
+                } else if (L.maskMode == 2) {
+                    float nx = x / (float) Math.max(1, w - 1);
+                    float proj = (nx - L.maskCx) * cosA + (ny - L.maskCy) * sinA;
+                    mask = 1f - smoothstep(-feather * 0.5f, feather * 0.5f, proj);
+                } else if (L.maskMode == 3) {
+                    if (L.brushMask == null) mask = 0f;
+                    else {
+                        int bx = Math.min(127, Math.round((x / (float) Math.max(1, w - 1)) * 127f));
+                        int by = Math.min(127, Math.round(ny * 127f));
+                        mask = (L.brushMask[by * 128 + bx] & 0xff) / 255f;
+                    }
+                }
+                if (mask <= 0.001f && !drawOverlay) continue;
+
+                float br = 0f, bg = 0f, bb = 0f, bl = 0f;
+                if (blur != null) {
+                    int bp = blur[idx];
+                    br = ((bp >> 16) & 0xff) / 255f;
+                    bg = ((bp >> 8) & 0xff) / 255f;
+                    bb = (bp & 0xff) / 255f;
+                }
+
+                float r = r0 * ev, gg = g0 * ev, b = b0 * ev;
+                if (blur != null) {
+                    float skin = skinWeight(r0, g0, b0);
+                    if (L.smooth > 0 && skin > 0f) {
+                        float wgt = (L.smooth / 100f) * skin * 0.85f;
+                        r = r * (1f - wgt) + br * ev * wgt;
+                        gg = gg * (1f - wgt) + bg * ev * wgt;
+                        b = b * (1f - wgt) + bb * ev * wgt;
+                    }
+                    if (L.skin != 0 && skin > 0f) {
+                        float amt = (L.skin / 100f) * skin * 0.45f;
+                        r += amt * 0.09f; gg += amt * 0.05f; b += amt * 0.02f;
+                    }
+                    if (L.glow > 0 && skin > 0f) {
+                        float gAmt = (L.glow / 100f) * skin * 0.10f;
+                        r += gAmt; gg += gAmt * 0.25f;
+                    }
+                }
+                if (L.maskMode > 0 && L.maskEv != 0) {
+                    r *= maskEvF; gg *= maskEvF; b *= maskEvF;
+                }
+                float lum = 0.299f * r + 0.587f * gg + 0.114f * b;
+                if (blur != null && (L.hdr > 0 || L.clarity != 0)) {
+                    bl = 0.299f * br + 0.587f * bg + 0.114f * bb;
+                    float detail = lum - bl * ev;
+                    if (L.hdr > 0) {
+                        float amt = (L.hdr / 100f) * 1.35f;
+                        r += detail * amt; gg += detail * amt; b += detail * amt;
+                    }
+                    if (L.clarity != 0) {
+                        float amt = (L.clarity / 100f) * 0.8f;
+                        r += detail * amt; gg += detail * amt; b += detail * amt;
+                    }
+                }
+                if (sh != 0f) {
+                    float sw = (1f - lum) * (1f - lum);
+                    float gain = 1f + sh * 0.65f * sw;
+                    r *= gain; gg *= gain; b *= gain;
+                }
+                if (hi != 0f) {
+                    float hw = lum * lum;
+                    float delta = hi * 0.45f * hw;
+                    r += delta; gg += delta; b += delta;
+                }
+                r = (r - 0.5f) * c + 0.5f;
+                gg = (gg - 0.5f) * c + 0.5f;
+                b = (b - 0.5f) * c + 0.5f;
+
+                r += tw * 0.12f; b -= tw * 0.12f;
+                gg += tn * 0.08f; r -= tn * 0.04f; b -= tn * 0.04f;
+
+                lum = 0.299f * r + 0.587f * gg + 0.114f * b;
+                float maxCh = Math.max(r, Math.max(gg, b));
+                float minCh = Math.min(r, Math.min(gg, b));
+                float curSat = maxCh - minCh;
+                float effSat = sat + vib * (1f - Math.min(1f, curSat * 1.5f));
+                r = lum + (r - lum) * effSat;
+                gg = lum + (gg - lum) * effSat;
+                b = lum + (b - lum) * effSat;
+
+                if (hasHsl) {
+                    Color.RGBToHSV(clamp255(r), clamp255(gg), clamp255(b), hsv);
+                    float hue = hsv[0], s = hsv[1], v = hsv[2];
+                    float dH = 0f, dS = 0f, dV = 0f;
+                    for (int bi = 0; bi < 8; bi++) {
+                        float diff = Math.abs(hue - HSL_CENTERS[bi]);
+                        if (diff > 180f) diff = 360f - diff;
+                        float wgt = Math.max(0f, 1f - diff / 42f);
+                        if (wgt > 0f) {
+                            dH += wgt * (L.hsl[bi][0] * 0.30f);
+                            dS += wgt * (L.hsl[bi][1] / 100f);
+                            dV += wgt * (L.hsl[bi][2] / 140f);
+                        }
+                    }
+                    hsv[0] = (hue + dH + 360f) % 360f;
+                    hsv[1] = Math.max(0f, Math.min(1f, s * (1f + dS)));
+                    hsv[2] = Math.max(0f, Math.min(1f, v + dV * s));
+                    int rgb = Color.HSVToColor(hsv);
+                    r = ((rgb >> 16) & 0xff) / 255f;
+                    gg = ((rgb >> 8) & 0xff) / 255f;
+                    b = (rgb & 0xff) / 255f;
+                }
+
+                if (cM != null) {
+                    r = cM[clamp255(r)] / 255f;
+                    gg = cM[clamp255(gg)] / 255f;
+                    b = cM[clamp255(b)] / 255f;
+                }
+                if (cR != null) r = cR[clamp255(r)] / 255f;
+                if (cG != null) gg = cG[clamp255(gg)] / 255f;
+                if (cB != null) b = cB[clamp255(b)] / 255f;
+
+                if (L.lutObj != null) {
+                    float[] o = L.lutObj.map(r, gg, b);
+                    r = o[0]; gg = o[1]; b = o[2];
+                }
+
+                r = r0 + (r - r0) * mask;
+                gg = g0 + (gg - g0) * mask;
+                b = b0 + (b - b0) * mask;
+
+                if (drawOverlay && L.maskMode > 0 && mask > 0.02f) {
+                    float a = mask * 0.45f;
+                    r = r * (1f - a) + 1f * a;
+                    gg = gg * (1f - a) + 0.15f * a;
+                    b = b * (1f - a) + 0.15f * a;
+                }
+                px[idx] = 0xFF000000 | (clamp255(r) << 16) | (clamp255(gg) << 8) | clamp255(b);
+            }
+        }
+    }
+
+    private static float skinWeight(float r, float g, float b) {
+        if (r < 0.22f || r > 0.98f) return 0f;
+        if (r < g * 1.03f || g < b * 0.82f) return 0f;
+        float warm = Math.min(1f, (r - b) * 3.2f);
+        float bright = Math.min(1f, (r + g + b) / 1.8f);
+        return Math.max(0f, Math.min(1f, warm * 0.75f + bright * 0.25f));
+    }
+
+    /** 单次可分离盒式模糊，用于磨皮/局部对比。 */
+    private static int[] boxBlur(int[] src, int w, int h, int radius) {
+        int[] tmp = new int[src.length];
+        int[] out = new int[src.length];
+        int div = radius * 2 + 1;
+        for (int y = 0; y < h; y++) {
+            int rs = 0, gs = 0, bs = 0;
+            int row = y * w;
+            for (int x = -radius; x <= radius; x++) {
+                int c = src[row + Math.max(0, Math.min(w - 1, x))];
+                rs += (c >> 16) & 0xff; gs += (c >> 8) & 0xff; bs += c & 0xff;
+            }
+            for (int x = 0; x < w; x++) {
+                tmp[row + x] = 0xFF000000 | ((rs / div) << 16) | ((gs / div) << 8) | (bs / div);
+                int add = src[row + Math.min(w - 1, x + radius + 1)];
+                int sub = src[row + Math.max(0, x - radius)];
+                rs += ((add >> 16) & 0xff) - ((sub >> 16) & 0xff);
+                gs += ((add >> 8) & 0xff) - ((sub >> 8) & 0xff);
+                bs += (add & 0xff) - (sub & 0xff);
+            }
+        }
+        for (int x = 0; x < w; x++) {
+            int rs = 0, gs = 0, bs = 0;
+            for (int y = -radius; y <= radius; y++) {
+                int c = tmp[Math.max(0, Math.min(h - 1, y)) * w + x];
+                rs += (c >> 16) & 0xff; gs += (c >> 8) & 0xff; bs += c & 0xff;
+            }
+            for (int y = 0; y < h; y++) {
+                out[y * w + x] = 0xFF000000 | ((rs / div) << 16) | ((gs / div) << 8) | (bs / div);
+                int add = tmp[Math.min(h - 1, y + radius + 1) * w + x];
+                int sub = tmp[Math.max(0, y - radius) * w + x];
+                rs += ((add >> 16) & 0xff) - ((sub >> 16) & 0xff);
+                gs += ((add >> 8) & 0xff) - ((sub >> 8) & 0xff);
+                bs += (add & 0xff) - (sub & 0xff);
+            }
+        }
+        return out;
+    }
+
+    private static float smoothstep(float e0, float e1, float x) {
+        float t = Math.max(0f, Math.min(1f, (x - e0) / Math.max(1e-5f, e1 - e0)));
+        return t * t * (3f - 2f * t);
+    }
+
+    private static int clamp255(float v) {
+        int n = Math.round(v * 255f);
+        return n < 0 ? 0 : (n > 255 ? 255 : n);
+    }
+
+    // ---------------- LUT 库 & 无损预设 ----------------
+
+    private File lutStoreDir() {
+        File d = new File(a.getFilesDir(), "luts");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private void pickLut() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            a.startActivityForResult(i, REQ_LUT);
+        } catch (Throwable t) { toast("打开文件选择器失败：" + t); }
+    }
+
+    private void importLutUri(Uri uri) {
+        try {
+            String rawName = uri.getLastPathSegment();
+            if (rawName == null) rawName = "lut_" + System.currentTimeMillis() + ".cube";
+            int slash = rawName.lastIndexOf('/');
+            if (slash >= 0) rawName = rawName.substring(slash + 1);
+            int colon = rawName.lastIndexOf(':');
+            if (colon >= 0) rawName = rawName.substring(colon + 1);
+            File dest = new File(lutStoreDir(), rawName);
+            InputStream is = a.getContentResolver().openInputStream(uri);
+            FileOutputStream fos = new FileOutputStream(dest);
+            byte[] buf = new byte[16384];
+            int n;
+            while (is != null && (n = is.read(buf)) > 0) fos.write(buf, 0, n);
+            if (is != null) is.close();
+            fos.close();
+            LutData ld = LutData.loadFile(dest);
+            if (ld == null) {
+                dest.delete();
+                toast("无法解析 LUT（支持 3D/1D .cube、.3dl 或 Hald PNG）");
+                return;
+            }
+            pushUndo();
+            LayerState L = cur();
+            L.lutObj = ld;
+            L.lutName = dest.getName();
+            L.lutPath = dest.getAbsolutePath();
+            rebuildTabPanel();
+            render();
+            toast("已导入并套用 LUT：" + dest.getName());
+        } catch (Throwable t) { toast("LUT 读取失败：" + t); }
+    }
+
+    private void applyLutFile(File f) {
+        try {
+            LutData ld = LutData.loadFile(f);
+            if (ld == null) { toast("LUT 解析失败"); return; }
+            pushUndo();
+            LayerState L = cur();
+            L.lutObj = ld;
+            L.lutName = f.getName();
+            L.lutPath = f.getAbsolutePath();
+            rebuildTabPanel();
+            render();
+        } catch (Throwable t) { toast("套用失败：" + t); }
+    }
+
+    private void promptSavePreset() {
+        UiDialog.input(a, "保存无损预设", "输入预设名称，例如：复古胶片", "", new UiDialog.OnText() {
+            @Override public void onText(String s) {
+                String name = s == null ? "" : s.trim();
+                if (name.isEmpty()) { toast("预设名称不能为空"); return; }
+                try {
+                    SharedPreferences sp = a.getSharedPreferences(PREF_PRESETS, Context.MODE_PRIVATE);
+                    sp.edit().putString("p_" + name, serializeDoc(doc).toString()).apply();
+                    toast("预设已保存：" + name);
+                    rebuildTabPanel();
+                } catch (Throwable t) { toast("保存预设失败：" + t); }
+            }
+        });
+    }
+
+    private List<String> listUserPresets() {
+        List<String> out = new ArrayList<String>();
+        SharedPreferences sp = a.getSharedPreferences(PREF_PRESETS, Context.MODE_PRIVATE);
+        for (String k : sp.getAll().keySet()) {
+            if (k.startsWith("p_")) out.add(k.substring(2));
+        }
+        return out;
+    }
+
+    private void loadUserPreset(String name) {
+        try {
+            SharedPreferences sp = a.getSharedPreferences(PREF_PRESETS, Context.MODE_PRIVATE);
+            String raw = sp.getString("p_" + name, null);
+            if (raw == null) return;
+            pushUndo();
+            doc = parseDoc(new JSONObject(raw));
+            for (LayerState ls : doc.layers) {
+                if (ls.lutPath != null && !ls.lutPath.isEmpty()) {
+                    File lf = new File(ls.lutPath);
+                    if (lf.exists()) ls.lutObj = LutData.loadFile(lf);
+                }
+            }
+            rebuildTabPanel();
+            render();
+            toast("已套用预设：" + name);
+        } catch (Throwable t) { toast("加载预设失败：" + t); }
+    }
+
+    private void deleteUserPreset(String name) {
+        SharedPreferences sp = a.getSharedPreferences(PREF_PRESETS, Context.MODE_PRIVATE);
+        sp.edit().remove("p_" + name).apply();
+        toast("已删除预设：" + name);
+    }
+
+    private File sidecarFile() {
+        return new File(path + ".lhx.json");
+    }
+
+    private void saveSidecarQuiet() {
+        try {
+            byte[] b = serializeDoc(doc).toString().getBytes(StandardCharsets.UTF_8);
+            FileOutputStream fos = new FileOutputStream(sidecarFile());
+            fos.write(b);
+            fos.close();
+        } catch (Throwable ignored) { }
+    }
+
+    private void loadSidecarIfPresent() {
+        try {
+            File sf = sidecarFile();
+            if (!sf.exists()) return;
+            FileInputStream fis = new FileInputStream(sf);
+            byte[] buf = new byte[(int) sf.length()];
+            fis.read(buf);
+            fis.close();
+            doc = parseDoc(new JSONObject(new String(buf, StandardCharsets.UTF_8)));
+        } catch (Throwable ignored) { }
+    }
+
+    private static JSONObject serializeDoc(DocState d) throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("rotate90", d.rotate90);
+        o.put("straighten", d.straighten);
+        o.put("flipH", d.flipH);
+        o.put("flipV", d.flipV);
+        o.put("cropAspect", d.cropAspect);
+        o.put("activeLayer", d.activeLayer);
+        JSONArray arr = new JSONArray();
+        for (LayerState l : d.layers) {
+            JSONObject lo = new JSONObject();
+            lo.put("name", l.name);
+            lo.put("enabled", l.enabled);
+            lo.put("exposure", l.exposure);
+            lo.put("contrast", l.contrast);
+            lo.put("highlights", l.highlights);
+            lo.put("shadows", l.shadows);
+            lo.put("temperature", l.temperature);
+            lo.put("tint", l.tint);
+            lo.put("vibrance", l.vibrance);
+            lo.put("saturation", l.saturation);
+            lo.put("smooth", l.smooth);
+            lo.put("skin", l.skin);
+            lo.put("glow", l.glow);
+            lo.put("hdr", l.hdr);
+            lo.put("clarity", l.clarity);
+            lo.put("maskMode", l.maskMode);
+            lo.put("maskEv", l.maskEv);
+            lo.put("maskRadius", l.maskRadius);
+            lo.put("maskFeather", l.maskFeather);
+            lo.put("maskAngle", l.maskAngle);
+            lo.put("maskCx", l.maskCx);
+            lo.put("maskCy", l.maskCy);
+            lo.put("lutPath", l.lutPath);
+            lo.put("lutName", l.lutName);
+            // 曲线控制点：以前根本没落盘，关掉再打开 / 换设备就没了
+            JSONArray cp = new JSONArray();
+            for (int i = 0; i < 4; i++) {
+                JSONArray ch = new JSONArray();
+                if (l.curvePts != null && l.curvePts[i] != null) {
+                    for (float v : l.curvePts[i]) ch.put(v);
+                }
+                cp.put(ch);
+            }
+            lo.put("curvePts", cp);
+            JSONArray hslArr = new JSONArray();
+            for (int i = 0; i < 8; i++) {
+                JSONArray band = new JSONArray();
+                band.put(l.hsl[i][0]).put(l.hsl[i][1]).put(l.hsl[i][2]);
+                hslArr.put(band);
+            }
+            lo.put("hsl", hslArr);
+            arr.put(lo);
+        }
+        o.put("layers", arr);
+        return o;
+    }
+
+    private static DocState parseDoc(JSONObject o) {
+        DocState d = new DocState();
+        d.rotate90 = o.optInt("rotate90", 0);
+        d.straighten = o.optInt("straighten", 0);
+        d.flipH = o.optBoolean("flipH", false);
+        d.flipV = o.optBoolean("flipV", false);
+        d.cropAspect = o.optInt("cropAspect", 0);
+        d.activeLayer = o.optInt("activeLayer", 0);
+        JSONArray arr = o.optJSONArray("layers");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject lo = arr.optJSONObject(i);
+                if (lo == null) continue;
+                LayerState l = new LayerState();
+                l.name = lo.optString("name", "图层");
+                l.enabled = lo.optBoolean("enabled", true);
+                l.exposure = lo.optInt("exposure", 0);
+                l.contrast = lo.optInt("contrast", 0);
+                l.highlights = lo.optInt("highlights", 0);
+                l.shadows = lo.optInt("shadows", 0);
+                l.temperature = lo.optInt("temperature", 0);
+                l.tint = lo.optInt("tint", 0);
+                l.vibrance = lo.optInt("vibrance", 0);
+                l.saturation = lo.optInt("saturation", 0);
+                l.smooth = lo.optInt("smooth", 0);
+                l.skin = lo.optInt("skin", 0);
+                l.glow = lo.optInt("glow", 0);
+                l.hdr = lo.optInt("hdr", 0);
+                l.clarity = lo.optInt("clarity", 0);
+                l.maskMode = lo.optInt("maskMode", 0);
+                l.maskEv = lo.optInt("maskEv", 0);
+                l.maskRadius = lo.optInt("maskRadius", 40);
+                l.maskFeather = lo.optInt("maskFeather", 30);
+                l.maskAngle = lo.optInt("maskAngle", 0);
+                l.maskCx = (float) lo.optDouble("maskCx", 0.5);
+                l.maskCy = (float) lo.optDouble("maskCy", 0.5);
+                l.lutPath = lo.optString("lutPath", "");
+                l.lutName = lo.optString("lutName", "");
+                JSONArray cpArr = lo.optJSONArray("curvePts");
+                if (cpArr != null) {
+                    l.curvePts = new float[4][];
+                    for (int ci = 0; ci < Math.min(4, cpArr.length()); ci++) {
+                        JSONArray ch = cpArr.optJSONArray(ci);
+                        if (ch == null || ch.length() < 4) continue;
+                        float[] pp = new float[ch.length()];
+                        for (int k = 0; k < ch.length(); k++) pp[k] = (float) ch.optDouble(k, 0.0);
+                        l.curvePts[ci] = CurveLut.normalize(pp);
+                    }
+                    l.curves = deriveCurves(l.curvePts);
+                }
+                JSONArray hslArr = lo.optJSONArray("hsl");
+                if (hslArr != null) {
+                    for (int bi = 0; bi < Math.min(8, hslArr.length()); bi++) {
+                        JSONArray band = hslArr.optJSONArray(bi);
+                        if (band != null && band.length() >= 3) {
+                            l.hsl[bi][0] = band.optInt(0);
+                            l.hsl[bi][1] = band.optInt(1);
+                            l.hsl[bi][2] = band.optInt(2);
+                        }
+                    }
+                }
+                d.layers.add(l);
+            }
+        }
+        if (d.layers.isEmpty()) d.layers.add(new LayerState());
+        return d;
+    }
+
+    private void save() {
+        if (src == null) return;
+        status.setTextColor(M3.WARN);
+        status.setText("正在全分辨率导出…");
+        final DocState snap = doc.copy();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    saveSidecarQuiet();
+                    File srcFile = new File(path);
+                    Bitmap full = path.toLowerCase(Locale.US).endsWith(".rw2")
+                            ? com.fish.lumixhdr.EmbeddedJpeg.extractBitmap(srcFile, 0, 4096)
+                            : BeautyPage.decodeUpright(srcFile, 4096);
+                    if (full == null) full = src;
+                    Bitmap out = renderDocument(full, snap, false);
+                    if (full != src && full != out) full.recycle();
+                    File dir = new File(android.os.Environment.getExternalStorageDirectory(), "Pictures/LumixHub");
+                    if (!dir.exists()) dir.mkdirs();
+                    String name = "EDIT_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".jpg";
+                    final File f = new File(dir, name);
+                    // ★ 必须缓冲：compress() 是大量小块写，直接落 FileOutputStream 时
+                    //   每一小块都要过 /dev/fuse + MediaProvider，全分辨率导出实测要 30 秒级。
+                    java.io.BufferedOutputStream fos = new java.io.BufferedOutputStream(
+                            new FileOutputStream(f), 512 * 1024);
+                    try {
+                        out.compress(Bitmap.CompressFormat.JPEG, 95, fos);
+                        fos.flush();
+                    } finally {
+                        try { fos.close(); } catch (Throwable ignored) { }
+                    }
+                    out.recycle();
+                    android.media.MediaScannerConnection.scanFile(a, new String[]{f.getAbsolutePath()}, null, null);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            toast("已导出 " + f.getName() + " · 无损参数已保存");
+                            status.setTextColor(M3.OK);
+                            status.setText("已导出 " + f.getName());
+                            try { GalleryPage.refreshIfOpen(); } catch (Throwable ignored) { }
+                        }
+                    });
+                } catch (Throwable t) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            status.setTextColor(M3.ERROR);
+                            status.setText("导出失败");
+                            toast("导出失败：" + t);
+                        }
+                    });
+                }
+            }
+        }, "editor-export").start();
+    }
+
+    private void close() {
+        try {
+            M3.clearRotatable(root);
+            if (root.getParent() != null) ((ViewGroup) root.getParent()).removeView(root);
+        } catch (Throwable ignored) { }
+        I = null;
+    }
+
+    /** 提示统一走页内暗色提示条（替代系统 Toast）。 */
+    private void toast(String s) { UiDialog.snack(a, s); }
+
+    // ---------------- LUT 解析（3D/1D .cube + .3dl + Hald PNG） ----------------
+
+    static final class LutData {
+        int size;
+        boolean is1D;
+        float[] data;
+
+        static LutData loadFile(File f) {
+            try {
+                String low = f.getName().toLowerCase(Locale.US);
+                if (low.endsWith(".png") || low.endsWith(".jpg")) {
+                    return parseHaldImage(f);
+                }
+                InputStream is = new FileInputStream(f);
+                try { return parseTextLut(is); }
+                finally { is.close(); }
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+
+        static LutData parseHaldImage(File f) {
+            Bitmap bm = BitmapFactory.decodeFile(f.getAbsolutePath());
+            if (bm == null) return null;
+            int w = bm.getWidth(), h = bm.getHeight();
+            // 支持正方形 Hald（如 512x512 -> level 8 -> 64^3）或条形 3D LUT（如 1024x32 -> 32^3）
+            if (w == h * h && h >= 16 && h <= 64) {
+                int n = h;
+                LutData l = new LutData();
+                l.size = n;
+                l.data = new float[n * n * n * 3];
+                int[] px = new int[w * h];
+                bm.getPixels(px, 0, w, 0, 0, w, h);
+                bm.recycle();
+                for (int bi = 0; bi < n; bi++) {
+                    for (int gi = 0; gi < n; gi++) {
+                        for (int ri = 0; ri < n; ri++) {
+                            int c = px[gi * w + (bi * n + ri)];
+                            int dst = ((bi * n + gi) * n + ri) * 3;
+                            l.data[dst] = ((c >> 16) & 0xff) / 255f;
+                            l.data[dst + 1] = ((c >> 8) & 0xff) / 255f;
+                            l.data[dst + 2] = (c & 0xff) / 255f;
+                        }
+                    }
+                }
+                return l;
+            }
+            if (w == h) {
+                int level = (int) Math.round(Math.pow(w, 1.0 / 3.0));
+                if (level >= 4 && level * level * level == w) {
+                    int n = level * level;
+                    LutData l = new LutData();
+                    l.size = n;
+                    l.data = new float[n * n * n * 3];
+                    int[] px = new int[w * h];
+                    bm.getPixels(px, 0, w, 0, 0, w, h);
+                    bm.recycle();
+                    for (int i = 0; i < px.length && i < n * n * n; i++) {
+                        int c = px[i];
+                        l.data[i * 3] = ((c >> 16) & 0xff) / 255f;
+                        l.data[i * 3 + 1] = ((c >> 8) & 0xff) / 255f;
+                        l.data[i * 3 + 2] = (c & 0xff) / 255f;
+                    }
+                    return l;
+                }
+            }
+            bm.recycle();
+            return null;
+        }
+
+        static LutData parseTextLut(InputStream is) throws Exception {
+            BufferedReader br = new BufferedReader(new InputStreamReader(is));
+            String line;
+            int n3 = 0, n1 = 0;
+            float maxVal = 1f;
+            List<float[]> vals = new ArrayList<float[]>();
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                String up = line.toUpperCase(Locale.US);
+                if (up.startsWith("LUT_3D_SIZE")) {
+                    n3 = Integer.parseInt(line.split("\\s+")[1]);
+                    continue;
+                }
+                if (up.startsWith("LUT_1D_SIZE")) {
+                    n1 = Integer.parseInt(line.split("\\s+")[1]);
+                    continue;
+                }
+                if (up.startsWith("DOMAIN_") || up.startsWith("TITLE") || up.startsWith("LUT_")) continue;
+                String[] p = line.split("\\s+");
+                if (p.length == 3) {
+                    try {
+                        float a = Float.parseFloat(p[0]);
+                        float b = Float.parseFloat(p[1]);
+                        float c = Float.parseFloat(p[2]);
+                        if (a > maxVal) maxVal = a;
+                        if (b > maxVal) maxVal = b;
+                        if (c > maxVal) maxVal = c;
+                        vals.add(new float[]{a, b, c});
+                    } catch (Throwable ignored) { }
+                }
+            }
+            // ★ 量化范围判定必须先于除法规一化。
+            //   原来是 `maxVal > 2f ? (maxVal > 1024f ? 4095f : 1023f) : 1f`，
+            //   于是 0~255 的整数 cube（大量第三方 LUT 都是这个格式）被判成 10bit，
+            //   整体除以 1023 —— 亮度只剩 1/4，暗部全压成死黑，色阶断层惨不忍睹。
+            //   这里按"最大可能位深"逐档匹配：1.0 / 8bit / 10bit / 12bit / 16bit。
+            float norm = 1f;
+            if (maxVal > 1.5f) {
+                if (maxVal <= 255.5f) norm = 255f;
+                else if (maxVal <= 1023.5f) norm = 1023f;
+                else if (maxVal <= 4095.5f) norm = 4095f;
+                else norm = 65535f;
+            }
+            Diag.log("lut", "cube 解析：3D=" + n3 + " 1D=" + n1 + " 条目=" + vals.size()
+                    + " maxVal=" + maxVal + " → norm=" + norm);
+            if (n1 >= 2 && vals.size() >= n1) {
+                LutData l = new LutData();
+                l.size = n1;
+                l.is1D = true;
+                l.data = new float[n1 * 3];
+                for (int i = 0; i < n1; i++) {
+                    l.data[i * 3] = vals.get(i)[0] / norm;
+                    l.data[i * 3 + 1] = vals.get(i)[1] / norm;
+                    l.data[i * 3 + 2] = vals.get(i)[2] / norm;
+                }
+                return l;
+            }
+            if (n3 == 0 && vals.size() >= 8) {
+                int guess = (int) Math.round(Math.cbrt(vals.size()));
+                if (guess * guess * guess == vals.size()) n3 = guess;
+            }
+            if (n3 >= 2 && vals.size() >= n3 * n3 * n3) {
+                LutData l = new LutData();
+                l.size = n3;
+                l.data = new float[n3 * n3 * n3 * 3];
+                int total = n3 * n3 * n3;
+                for (int i = 0; i < total; i++) {
+                    l.data[i * 3] = vals.get(i)[0] / norm;
+                    l.data[i * 3 + 1] = vals.get(i)[1] / norm;
+                    l.data[i * 3 + 2] = vals.get(i)[2] / norm;
+                }
+                return l;
+            }
+            return null;
+        }
+
+        float[] map(float r, float g, float b) {
+            r = Math.max(0f, Math.min(1f, r));
+            g = Math.max(0f, Math.min(1f, g));
+            b = Math.max(0f, Math.min(1f, b));
+            if (is1D) {
+                int ri = Math.min(size - 1, Math.round(r * (size - 1)));
+                int gi = Math.min(size - 1, Math.round(g * (size - 1)));
+                int bi = Math.min(size - 1, Math.round(b * (size - 1)));
+                return new float[]{data[ri * 3], data[gi * 3 + 1], data[bi * 3 + 2]};
+            }
+            final int n = size;
+            float rf = r * (n - 1), gf = g * (n - 1), bf = b * (n - 1);
+            int r0 = Math.min(n - 1, (int) rf);
+            int g0 = Math.min(n - 1, (int) gf);
+            int b0 = Math.min(n - 1, (int) bf);
+            int r1 = Math.min(n - 1, r0 + 1);
+            int g1 = Math.min(n - 1, g0 + 1);
+            int b1 = Math.min(n - 1, b0 + 1);
+            float dr = rf - r0, dg = gf - g0, db = bf - b0;
+            return new float[]{
+                    tri(0, r0, g0, b0, r1, g1, b1, dr, dg, db),
+                    tri(1, r0, g0, b0, r1, g1, b1, dr, dg, db),
+                    tri(2, r0, g0, b0, r1, g1, b1, dr, dg, db)
+            };
+        }
+
+        /**
+         * 真·三线性插值：先沿 R、再沿 G、最后沿 B，用满 8 个角点。
+         *
+         * <p>★ 这里原来是个"假三线性"：只在 (r0,g0,b0) 和 (r1,g1,b1) 两个<b>对角</b>角点
+         * 之间插值，权重取三个轴向偏移的平均 {@code (dr+dg+db)/3}。颜色只要稍微偏离格点，
+         * 权重就会跟着平均线乱跳，输出值不再单调 —— 用户看到的就是
+         * <b>色阶断层 / 死黑死白 / 大片色带</b>。三线性插值的误差至少是连续且单调的。</p>
+         */
+        private float tri(int ch, int r0, int g0, int b0, int r1, int g1, int b1,
+                          float dr, float dg, float db) {
+            final int n = size;
+            final int sg = n * 3, sb = n * n * 3;
+            int i000 = b0 * sb + g0 * sg + r0 * 3 + ch;
+            int i100 = b0 * sb + g0 * sg + r1 * 3 + ch;
+            int i010 = b0 * sb + g1 * sg + r0 * 3 + ch;
+            int i110 = b0 * sb + g1 * sg + r1 * 3 + ch;
+            int i001 = b1 * sb + g0 * sg + r0 * 3 + ch;
+            int i101 = b1 * sb + g0 * sg + r1 * 3 + ch;
+            int i011 = b1 * sb + g1 * sg + r0 * 3 + ch;
+            int i111 = b1 * sb + g1 * sg + r1 * 3 + ch;
+            float v000 = data[i000], v100 = data[i100], v010 = data[i010], v110 = data[i110];
+            float v001 = data[i001], v101 = data[i101], v011 = data[i011], v111 = data[i111];
+            float v00 = v000 + (v100 - v000) * dr;
+            float v10 = v010 + (v110 - v010) * dr;
+            float v01 = v001 + (v101 - v001) * dr;
+            float v11 = v011 + (v111 - v011) * dr;
+            float v0 = v00 + (v10 - v00) * dg;
+            float v1 = v01 + (v11 - v01) * dg;
+            return v0 + (v1 - v0) * db;
+        }
+
+        /**
+         * 4×4 有序抖动表（Bayer，单位是 1/255 的一小部分）。
+         *
+         * <p>三线性插值修好之后，只要 LUT 把影调压得比较狠（胶片感、低对比），
+         * 8bit 输出在平滑渐变上仍然会出现色带 —— 这是量化固有的，不是插值的问题。
+         * 在量化前抖 ±0.5 个色阶，能把台阶打散成看不出来的细微噪点，
+         * 这是所有图像软件处理 8bit 色带的标准做法。</p>
+         */
+        private static final float[] BAYER4 = {
+                -0.500f, 0.000f, -0.375f, 0.125f,
+                 0.250f, -0.250f, 0.375f, -0.125f,
+                -0.313f, 0.188f, -0.438f, 0.063f,
+                 0.438f, -0.063f, 0.313f, -0.188f
+        };
+
+        /**
+         * 整图批量套 LUT，零分配。
+         *
+         * <p>{@link #map} 每调一次就 {@code new float[3]}：缩略图（4 万像素）无所谓，
+         * 但全分辨率导出 1600 万像素时会创建上千万个小数组，GC 直接拖死。
+         * 这里把插值内联进循环，只写回像素数组本身。</p>
+         */
+        void applyTo(int[] px) {
+            if (px == null || px.length == 0) return;
+            // 不知道宽度时按"一整行"处理：抖动只用横向相位，效果一样
+            applyRows(px, px.length, 0, 1);
+        }
+
+        /**
+         * 按行分段套用（真三线性 + 有序抖动），供全分辨率导出边算边报进度。
+         *
+         * <p>导出时一张图要跑上千万次插值，中间不给反馈的话界面看起来就是"点完就死了"；
+         * 调用方按行切片反复调这里，每片之间回一次进度。</p>
+         *
+         * @param px 像素数组
+         * @param w  图像宽度（用于计算抖动相位；&lt;=0 时退化为单行）
+         * @param y0 起始行（含）
+         * @param y1 结束行（不含）
+         */
+        void applyRows(int[] px, int w, int y0, int y1) {
+            if (px == null || data == null || size <= 0) return;
+            if (w <= 0 || px.length < w) return;
+            final int n = size;
+            final float inv = 1f / 255f;
+            final int h = px.length / w;
+            if (y0 < 0) y0 = 0;
+            if (y1 > h) y1 = h;
+            if (y0 >= y1) return;
+            final int sg = n * 3, sb = n * n * 3;
+            final float dithScale = 1f / 255f;
+            for (int y = y0; y < y1; y++) {
+                final int base = y * w;
+                final int by = (y & 3) << 2;
+                for (int x = 0; x < w; x++) {
+                    final int i = base + x;
+                    final int c = px[i];
+                    float r = ((c >> 16) & 0xff) * inv;
+                    float g = ((c >> 8) & 0xff) * inv;
+                    float b = (c & 0xff) * inv;
+                    float nr, ng, nb;
+                    if (is1D) {
+                        int ri = Math.min(n - 1, Math.round(r * (n - 1)));
+                        int gi = Math.min(n - 1, Math.round(g * (n - 1)));
+                        int bi = Math.min(n - 1, Math.round(b * (n - 1)));
+                        nr = data[ri * 3];
+                        ng = data[gi * 3 + 1];
+                        nb = data[bi * 3 + 2];
+                    } else {
+                        float rf = r * (n - 1), gf = g * (n - 1), bf = b * (n - 1);
+                        int r0 = (int) rf, g0 = (int) gf, b0 = (int) bf;
+                        int r1 = Math.min(n - 1, r0 + 1);
+                        int g1 = Math.min(n - 1, g0 + 1);
+                        int b1 = Math.min(n - 1, b0 + 1);
+                        float dr = rf - r0, dg = gf - g0, db = bf - b0;
+                        int ib0g0 = b0 * sb + g0 * sg, ib0g1 = b0 * sb + g1 * sg;
+                        int ib1g0 = b1 * sb + g0 * sg, ib1g1 = b1 * sb + g1 * sg;
+                        int i000 = ib0g0 + r0 * 3, i100 = ib0g0 + r1 * 3;
+                        int i010 = ib0g1 + r0 * 3, i110 = ib0g1 + r1 * 3;
+                        int i001 = ib1g0 + r0 * 3, i101 = ib1g0 + r1 * 3;
+                        int i011 = ib1g1 + r0 * 3, i111 = ib1g1 + r1 * 3;
+                        // R
+                        float a0 = data[i000] + (data[i100] - data[i000]) * dr;
+                        float a1 = data[i010] + (data[i110] - data[i010]) * dr;
+                        float a2 = data[i001] + (data[i101] - data[i001]) * dr;
+                        float a3 = data[i011] + (data[i111] - data[i011]) * dr;
+                        // G
+                        float q0 = a0 + (a1 - a0) * dg;
+                        float q1 = a2 + (a3 - a2) * dg;
+                        // B
+                        nr = q0 + (q1 - q0) * db;
+
+                        float b0v = data[i000 + 1] + (data[i100 + 1] - data[i000 + 1]) * dr;
+                        float b1v = data[i010 + 1] + (data[i110 + 1] - data[i010 + 1]) * dr;
+                        float b2v = data[i001 + 1] + (data[i101 + 1] - data[i001 + 1]) * dr;
+                        float b3v = data[i011 + 1] + (data[i111 + 1] - data[i011 + 1]) * dr;
+                        float s0 = b0v + (b1v - b0v) * dg;
+                        float s1 = b2v + (b3v - b2v) * dg;
+                        ng = s0 + (s1 - s0) * db;
+
+                        float c0v = data[i000 + 2] + (data[i100 + 2] - data[i000 + 2]) * dr;
+                        float c1v = data[i010 + 2] + (data[i110 + 2] - data[i010 + 2]) * dr;
+                        float c2v = data[i001 + 2] + (data[i101 + 2] - data[i001 + 2]) * dr;
+                        float c3v = data[i011 + 2] + (data[i111 + 2] - data[i011 + 2]) * dr;
+                        float u0 = c0v + (c1v - c0v) * dg;
+                        float u1 = c2v + (c3v - c2v) * dg;
+                        nb = u0 + (u1 - u0) * db;
+                    }
+                    // 量化前抖动 ±0.5 色阶，把 8bit 色带打散成看不出来的细噪
+                    float dh = BAYER4[by + (x & 3)] * dithScale;
+                    int rr = clamp255(nr + dh), gg = clamp255(ng + dh), bb = clamp255(nb + dh);
+                    px[i] = (c & 0xFF000000) | (rr << 16) | (gg << 8) | bb;
+                }
+            }
+        }
+
+        private static int clamp255(float v) {
+            if (v <= 0f) return 0;
+            if (v >= 1f) return 255;
+            return (int) (v * 255f + 0.5f);
+        }
+    }
+}

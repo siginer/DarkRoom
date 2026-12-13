@@ -1,0 +1,28 @@
+# check.ps1 - compile-only verification for the working copy (no packaging, no signing).
+# ASCII only: Windows PowerShell 5.1 reads .ps1 as ANSI.
+# Usage: powershell -ExecutionPolicy Bypass -File tools\check.ps1 [-Out <dir>]
+param([string]$Out = '')
+$ErrorActionPreference = 'Continue'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+$HERE = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ROOT = Split-Path -Parent $HERE
+$JH = $env:JAVA_HOME; if (-not $JH) { $JH = 'C:\Program Files\Android\Android Studio\jbr' }
+$SDK = $env:ANDROID_HOME; if (-not $SDK) { $SDK = $env:ANDROID_SDK_ROOT }
+if (-not $SDK) { $SDK = (Join-Path $env:LOCALAPPDATA 'Android\Sdk') }
+$JAVAC = Join-Path $JH 'bin\javac.exe'
+$AJAR = Join-Path $SDK 'platforms\android-35\android.jar'
+if (-not (Test-Path $JAVAC)) { Write-Host '[check] javac not found: ' $JAVAC; exit 2 }
+if (-not (Test-Path $AJAR)) { Write-Host '[check] android.jar not found: ' $AJAR; exit 2 }
+if (-not $Out) { $Out = Join-Path $ROOT ('build\check-' + $PID) }
+New-Item -ItemType Directory -Force -Path $Out | Out-Null
+$SRCS = @(Get-ChildItem -Recurse -Filter *.java (Join-Path $ROOT 'src') | ForEach-Object { $_.FullName })
+if ($SRCS.Count -eq 0) { Write-Host '[check] no sources'; exit 2 }
+$CP = @($AJAR)
+foreach ($j in @('libs\onnxruntime.jar', 'libs\zxing-core.jar')) {
+  $p = Join-Path $ROOT $j
+  if (Test-Path $p) { $CP += $p }
+}
+& $JAVAC -nowarn -source 8 -target 8 -encoding UTF-8 -bootclasspath $AJAR -classpath ($CP -join ';') -d $Out @SRCS
+$code = $LASTEXITCODE
+Write-Host ('[check] exit=' + $code + ' out=' + $Out)
+exit $code

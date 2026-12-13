@@ -1,0 +1,25 @@
+# 构建产物
+build/
+out/
+*.apk
+*.aab
+*.idsig
+*.apk.idsig
+
+# 签名材料（绝不能进仓库）
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+local.properties
+
+# 日志与临时文件
+*.log
+prelight.log
+diag.log
+*.old
+
+# 系统
+.DS_Store
+Thumbs.db

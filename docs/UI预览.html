@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LumixHub 0.5.45 · UI 预览（风格 B 纯黑专业工作台）</title>
+<style>
+:root{
+  --bg:#000000; --surface:#0A0B0D; --card:#111214; --high:#18191C; --highest:#202226;
+  --outline:#34373D; --hair:#1F2125;
+  --text:#F2F3F5; --text2:#9DA2AB; --text3:#6E747E;
+  --primary:#F2F3F5; --on-primary:#0A0B0D; --container:#24262B;
+  --ok:#3FB97C; --warn:#D9A441; --err:#E5484D; --warm:#C9A86A;
+  --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:20px; --s6:24px; --s7:32px;
+  --r-s:8px; --r-m:12px; --r-l:16px; --r-xl:24px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#050506;color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;padding:40px 28px 80px}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-size:28px;font-weight:600;letter-spacing:-.01em}
+h2{font-size:18px;font-weight:600;margin:48px 0 16px;padding-bottom:10px;border-bottom:1px solid var(--hair)}
+h3{font-size:13px;font-weight:600;color:var(--text3);letter-spacing:.08em;margin:20px 0 10px}
+.lead{color:var(--text2);margin-top:8px;max-width:760px}
+.note{color:var(--text3);font-size:12px;margin-top:6px}
+.grid{display:grid;gap:12px}
+.sw{display:flex;flex-wrap:wrap;gap:10px}
+.chip-sw{width:150px;border:1px solid var(--hair);border-radius:var(--r-m);overflow:hidden;background:var(--card)}
+.chip-sw i{display:block;height:56px}
+.chip-sw b{display:block;font-size:12px;padding:8px 10px 2px;font-weight:600}
+.chip-sw span{display:block;font-size:11px;color:var(--text3);padding:0 10px 8px;font-family:ui-monospace,Menlo,Consolas,monospace}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.btn{height:44px;padding:0 20px;border-radius:var(--r-m);font-size:14px;display:inline-flex;align-items:center;justify-content:center;border:1px solid transparent;white-space:nowrap}
+.btn.p{background:var(--primary);color:var(--on-primary);font-weight:600}
+.btn.s{background:var(--high);color:var(--text);border-color:var(--hair)}
+.btn.g{background:transparent;color:var(--text);border-color:var(--outline)}
+.btn.t{background:transparent;color:var(--text)}
+.btn.d{background:#2A1012;color:#FFD5D6}
+.chip{height:34px;padding:0 14px;border-radius:17px;border:1px solid var(--outline);color:var(--text2);display:inline-flex;align-items:center;font-size:13px}
+.chip.on{background:var(--container);color:var(--text);border-color:var(--outline);font-weight:600}
+.seg{display:inline-flex;background:var(--card);border:1px solid var(--hair);border-radius:var(--r-m);padding:3px;gap:3px}
+.seg span{height:38px;padding:0 18px;display:inline-flex;align-items:center;border-radius:var(--r-s);color:var(--text2);font-size:13px}
+.seg span.on{background:var(--highest);color:var(--text);font-weight:600}
+.card{background:var(--card);border:1px solid var(--hair);border-radius:var(--r-l);padding:var(--s4)}
+.kv{display:flex;justify-content:space-between;align-items:center;min-height:40px;font-size:13px;color:var(--text2)}
+.kv b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.lrow{display:flex;align-items:center;gap:12px;min-height:56px;padding:8px 12px;border-radius:var(--r-m)}
+.lrow .ic{width:36px;height:36px;border-radius:50%;background:var(--highest);display:flex;align-items:center;justify-content:center;color:var(--text2);font-size:15px;flex:none}
+.lrow .tx{flex:1;min-width:0}
+.lrow .tx b{display:block;font-size:15px;font-weight:500}
+.lrow .tx span{display:block;font-size:12px;color:var(--text2);margin-top:2px}
+.lrow .ch{color:var(--text3);font-size:18px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--text3);flex:none}
+.dot.ok{background:var(--ok)} .dot.warn{background:var(--warn)} .dot.err{background:var(--err)} .dot.warm{background:var(--warm)}
+.badge{font-size:11px;font-weight:600;padding:3px 8px;border-radius:10px;background:rgba(63,185,124,.16);color:var(--ok)}
+.badge.warn{background:rgba(217,164,65,.16);color:var(--warn)}
+.badge.err{background:rgba(229,72,77,.16);color:var(--err)}
+.switch{width:52px;height:32px;border-radius:16px;background:var(--primary);position:relative;flex:none}
+.switch::after{content:"";position:absolute;top:4px;right:4px;width:24px;height:24px;border-radius:50%;background:var(--on-primary)}
+.switch.off{background:#1E2024}
+.switch.off::after{right:auto;left:4px;background:var(--outline)}
+.slider{margin-top:6px}
+.slider .top{display:flex;justify-content:space-between;font-size:14px}
+.slider .top b{font-variant-numeric:tabular-nums;font-weight:600}
+.slider .bar{display:flex;align-items:center;gap:8px;margin-top:2px;height:44px}
+.slider .pm{width:40px;height:40px;border-radius:20px;display:flex;align-items:center;justify-content:center;color:var(--text);font-size:18px;flex:none}
+.slider .track{flex:1;height:4px;border-radius:2px;background:#1E2024;position:relative}
+.slider .track i{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:var(--primary)}
+.slider .track u{position:absolute;top:-8px;width:20px;height:20px;border-radius:50%;background:var(--primary);transform:translateX(-10px)}
+.empty{text-align:center;padding:32px 24px}
+.empty .ic{font-size:34px;color:var(--text3)}
+.empty b{display:block;margin-top:16px;font-size:16px;font-weight:500}
+.empty span{display:block;margin-top:8px;color:var(--text2);font-size:13px}
+.empty .btn{margin-top:20px}
+.sec{font-size:11px;font-weight:600;letter-spacing:.08em;color:var(--text3);margin:24px 0 12px}
+
+/* 屏幕示意 */
+.screens{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:24px}
+.screen{background:var(--bg);border:1px solid var(--hair);border-radius:20px;overflow:hidden;display:flex;min-height:640px}
+.rail{width:76px;background:var(--surface);border-right:1px solid var(--hair);display:flex;flex-direction:column;align-items:center;padding:16px 0 12px;gap:6px;flex:none}
+.rail .logo{width:40px;height:40px;border-radius:50%;background:var(--highest);display:flex;align-items:center;justify-content:center;margin-bottom:14px}
+.rail .item{width:100%;display:flex;flex-direction:column;align-items:center;gap:3px;padding:8px 0;color:var(--text2);font-size:11px}
+.rail .item .pill{width:48px;height:28px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-size:15px}
+.rail .item.on{color:var(--text);font-weight:600}
+.rail .item.on .pill{background:var(--container);color:var(--text)}
+.rail .sp{flex:1}
+.body{flex:1;min-width:0;display:flex;flex-direction:column}
+.appbar{display:flex;align-items:center;gap:8px;height:56px;padding:0 8px 0 4px}
+.appbar .bk{width:48px;height:48px;display:flex;align-items:center;justify-content:center;font-size:20px;color:var(--text)}
+.appbar b{font-size:20px;font-weight:400;flex:1}
+.appbar .act{font-size:14px;padding:0 12px;height:44px;display:flex;align-items:center;color:var(--text)}
+.content{flex:1;padding:8px 20px 24px;overflow:hidden}
+.h1{font-size:30px;font-weight:400;letter-spacing:-.01em}
+.sub{color:var(--text2);margin-top:4px}
+.hero{background:var(--card);border:1px solid var(--hair);border-radius:var(--r-xl);padding:var(--s5);margin-top:20px}
+.hero .t{display:flex;align-items:center;gap:10px}
+.hero .t b{font-size:18px;font-weight:600;flex:1}
+.hero p{color:var(--text2);font-size:13px;margin-top:8px}
+.hero .acts{display:flex;gap:12px;margin-top:16px}
+.mods{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+.mod{background:var(--card);border:1px solid var(--hair);border-radius:var(--r-l);padding:var(--s4);height:132px}
+.mod .ic{width:36px;height:36px;border-radius:50%;background:var(--highest);display:flex;align-items:center;justify-content:center;color:var(--text)}
+.mod b{display:block;margin-top:12px;font-size:15px;font-weight:600}
+.mod span{display:block;margin-top:3px;font-size:12px;color:var(--text2)}
+.dev{background:var(--card);border:1px solid var(--hair);border-radius:var(--r-l);padding:4px 16px}
+.dev .r{display:flex;align-items:center;gap:12px;min-height:52px;border-top:1px solid var(--hair)}
+.dev .r:first-child{border-top:0}
+.dev .r b{font-size:15px;font-weight:400}
+.dev .r span{margin-left:auto;color:var(--text2);font-size:13px}
+.dev .r .ch{color:var(--text3)}
+.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.th{aspect-ratio:1;background:var(--high);border-radius:var(--r-s);position:relative;overflow:hidden}
+.th.sel{outline:2px solid var(--primary);outline-offset:-2px}
+.th .ck{position:absolute;top:6px;left:6px;width:20px;height:20px;border-radius:50%;background:var(--primary);color:var(--on-primary);font-size:12px;display:flex;align-items:center;justify-content:center;font-weight:700}
+.th em{position:absolute;left:6px;bottom:5px;font-size:10px;font-style:normal;color:var(--text2)}
+.date{font-size:11px;font-weight:600;letter-spacing:.08em;color:var(--text3);margin:16px 0 8px}
+.selbar{display:flex;align-items:center;gap:12px;background:var(--highest);border:1px solid var(--hair);border-radius:var(--r-m);padding:8px 12px;margin-top:12px}
+.selbar b{flex:1;font-size:14px}
+.panes{display:grid;grid-template-columns:1.15fr 1fr;gap:16px;align-items:start}
+.disc{width:168px;height:168px;border-radius:50%;margin:8px auto 16px;background:radial-gradient(circle at 50% 42%,#FFFFFF 0%,#D8DADF 62%,#A9AEB8 100%);position:relative;box-shadow:0 0 0 1px var(--hair),0 12px 32px rgba(0,0,0,.6)}
+.disc::after{content:"SHUTTER";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:10px;letter-spacing:.28em;color:#5B606A}
+.tl{height:26px;background:var(--highest);border-radius:var(--r-s);position:relative;margin-top:10px;overflow:hidden}
+.tl i{position:absolute;left:8%;width:56%;top:9px;height:8px;border-radius:4px;background:var(--warm)}
+.tl u{position:absolute;left:32%;top:6px;width:14px;height:14px;border-radius:50%;background:var(--err)}
+.tlcap{font-size:12px;color:var(--text2);margin-top:8px}
+.foot{color:var(--text3);font-size:11px;margin-top:24px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>LumixHub 0.5.45 · UI 预览</h1>
+  <p class="lead">风格 B「纯黑专业工作台」：纯黑画布、分层深灰卡片、近白主操作色，金色退场，只保留一个语义暖色用于闪光/曝光标记。以下为静态示意，尺寸与配色与实现同源（<code>M3</code> / <code>Ui</code>），不代表真实数据。</p>
+  <p class="note">实现说明：所有界面由 Java 代码绘制（无 XML 布局、无 AndroidX），组件入口见 <code>src/com/fish/lumixhub/Ui.java</code> 与 <code>UiDialog.java</code>，完整约定见 <code>UI规范.md</code>。</p>
+
+  <h2>一、色板</h2>
+  <div class="sw">
+    <div class="chip-sw"><i style="background:#000000"></i><b>画布 BG</b><span>#000000</span></div>
+    <div class="chip-sw"><i style="background:#0A0B0D"></i><b>栏 SURFACE</b><span>#0A0B0D</span></div>
+    <div class="chip-sw"><i style="background:#111214"></i><b>卡片 CONTAINER</b><span>#111214</span></div>
+    <div class="chip-sw"><i style="background:#18191C"></i><b>抬升 HIGH</b><span>#18191C</span></div>
+    <div class="chip-sw"><i style="background:#202226"></i><b>输入 HIGHEST</b><span>#202226</span></div>
+    <div class="chip-sw"><i style="background:#1F2125"></i><b>细线 HAIRLINE</b><span>#1F2125</span></div>
+    <div class="chip-sw"><i style="background:#34373D"></i><b>强描边 OUTLINE</b><span>#34373D</span></div>
+    <div class="chip-sw"><i style="background:#F2F3F5"></i><b>主操作 PRIMARY</b><span>#F2F3F5</span></div>
+    <div class="chip-sw"><i style="background:#9DA2AB"></i><b>次文字</b><span>#9DA2AB</span></div>
+    <div class="chip-sw"><i style="background:#6E747E"></i><b>三级文字</b><span>#6E747E</span></div>
+    <div class="chip-sw"><i style="background:#3FB97C"></i><b>已连接 OK</b><span>#3FB97C</span></div>
+    <div class="chip-sw"><i style="background:#D9A441"></i><b>进行中 WARN</b><span>#D9A441</span></div>
+    <div class="chip-sw"><i style="background:#E5484D"></i><b>失败 ERROR</b><span>#E5484D</span></div>
+    <div class="chip-sw"><i style="background:#C9A86A"></i><b>闪光/曝光 WARM</b><span>#C9A86A</span></div>
+  </div>
+
+  <h2>二、组件</h2>
+  <h3>按钮</h3>
+  <div class="row">
+    <span class="btn p">连接相机</span><span class="btn s">实时取景</span><span class="btn g">连接管理</span><span class="btn t">取消</span><span class="btn d">删除</span>
+  </div>
+  <h3>芯片与分段</h3>
+  <div class="row">
+    <span class="chip on">JPG</span><span class="chip">RAW</span><span class="chip">视频</span><span class="chip">未下载</span>
+    <span class="seg"><span class="on">新机型</span><span>老机型</span></span>
+  </div>
+  <h3>参数滑杆</h3>
+  <div class="card" style="max-width:460px">
+    <div class="slider"><div class="top"><span>亮度</span><b>100%</b></div>
+      <div class="bar"><span class="pm">−</span><span class="track"><i style="width:100%"></i><u style="left:100%"></u></span><span class="pm">+</span></div></div>
+    <div class="slider" style="margin-top:14px"><div class="top"><span>亮灯时长</span><b>800ms</b></div>
+      <div class="bar"><span class="pm">−</span><span class="track"><i style="width:37%"></i><u style="left:37%"></u></span><span class="pm">+</span></div></div>
+    <div class="slider" style="margin-top:14px"><div class="top"><span>闪光节点</span><b>0ms</b></div>
+      <div class="bar"><span class="pm">−</span><span class="track"><i style="width:50%"></i><u style="left:50%"></u></span><span class="pm">+</span></div></div>
+  </div>
+  <h3>列表行 / 状态 / 开关</h3>
+  <div class="card" style="max-width:460px;padding:8px">
+    <div class="lrow"><span class="ic">◉</span><span class="tx"><b>相机</b><span>S9 · Wi-Fi 遥控</span></span><span class="dot ok"></span><span class="ch">›</span></div>
+    <div class="lrow"><span class="ic">⚡</span><span class="tx"><b>闪光灯</b><span>未连接</span></span><span class="dot"></span><span class="ch">›</span></div>
+    <div class="lrow"><span class="ic">↓</span><span class="tx"><b>传输</b><span>传输中…</span></span><span class="badge warn">进行中</span><span class="ch">›</span></div>
+    <div class="lrow"><span class="tx"><b>音量键快门</b><span>灯光页打开时生效</span></span><span class="switch"></span></div>
+    <div class="lrow"><span class="tx"><b>后台自动合成</b><span>仅处理当天照片</span></span><span class="switch off"></span></div>
+  </div>
+  <h3>空状态</h3>
+  <div class="card" style="max-width:460px"><div class="empty"><div class="ic">▦</div><b>还没有照片</b><span>连接相机后，在「相机文件」里勾选照片下载到本机</span><span class="btn g">连接相机</span></div></div>
+
+  <h2>三、页面示意</h2>
+  <div class="screens">
+
+    <div class="screen">
+      <div class="rail">
+        <div class="logo">◉</div>
+        <div class="item on"><span class="pill">⌂</span>工作台</div>
+        <div class="item"><span class="pill">▤</span>相册</div>
+        <div class="item"><span class="pill">◉</span>相机</div>
+        <div class="item"><span class="pill">⚡</span>灯光</div>
+        <div class="sp"></div>
+        <div class="item"><span class="pill">⚙</span>设置</div>
+      </div>
+      <div class="body">
+        <div class="content">
+          <div style="font-size:11px;font-weight:600;letter-spacing:.08em;color:var(--text3)">LUMIX HUB</div>
+          <div class="h1">工作台</div>
+          <div class="sub">松下相机 · 拍摄、传输与精修</div>
+          <div class="hero">
+            <div class="t"><span class="dot ok"></span><b>已连接 · S9</b><span class="ch" style="color:var(--text3)">›</span></div>
+            <p>Wi-Fi 已配对 · 可浏览相机文件、实时取景或遥控拍摄</p>
+            <div class="acts"><span class="btn p">相机文件</span><span class="btn s">实时取景</span><span class="btn g">连接管理</span></div>
+          </div>
+          <div class="sec">设备</div>
+          <div class="dev">
+            <div class="r"><span class="dot ok"></span><b>相机</b><span>S9 · Wi-Fi 遥控</span><span class="ch">›</span></div>
+            <div class="r"><span class="dot"></span><b>闪光灯</b><span>未连接</span><span class="ch">›</span></div>
+            <div class="r"><span class="dot"></span><b>传输</b><span>空闲 · 手动下载</span><span class="ch">›</span></div>
+          </div>
+          <div class="sec">本机作品</div>
+          <div class="card" style="display:flex;align-items:center;gap:14px">
+            <span class="ic" style="width:44px;height:44px;border-radius:50%;background:var(--highest);display:flex;align-items:center;justify-content:center">▤</span>
+            <span style="flex:1"><b style="display:block;font-size:16px">本机相册</b><span style="font-size:12px;color:var(--text2)">共 60 张照片 · 浏览 / 调色 / 精修 / HDR</span></span>
+            <span class="ch" style="color:var(--text3)">›</span>
+          </div>
+          <div class="sec">专业创作</div>
+          <div class="mods">
+            <div class="mod"><div class="ic">☺</div><b>人像精修</b><span>磨皮 · 塑形 · 闪光 · 化妆</span></div>
+            <div class="mod"><div class="ic">▣</div><b>HDR 多帧合成</b><span>包围曝光自动识别与融合</span></div>
+            <div class="mod"><div class="ic">▤</div><b>LUT 与机身传输</b><span>.cube 风格库 · REAL TIME LUT</span></div>
+            <div class="mod"><div class="ic">⚡</div><b>灯光控制</b><span>闪光与快门联动</span></div>
+          </div>
+          <div class="foot">Lumix Hub 0.5.45 · 纯黑专业工作台</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="screen">
+      <div class="body">
+        <div class="appbar"><span class="bk">‹</span><b>相机连接</b><span class="act">日志</span><span class="act">?</span></div>
+        <div class="content">
+          <div class="card">
+            <div class="lrow" style="padding:4px 0"><span class="dot"></span><span class="tx"><b>未连接</b><span>连接后可手动下载照片</span></span><span class="btn g" style="height:36px">断开</span></div>
+          </div>
+          <div class="sec">连接方式</div>
+          <div class="card">
+            <p style="color:var(--text2);font-size:13px">打开相机蓝牙 → 点「扫描附近相机」→ 选中你的机型。新机型扫到后自动连接；老机型还需补连 Wi-Fi 热点。</p>
+            <div class="btn p" style="width:100%;margin-top:14px">扫描附近相机</div>
+            <div class="lrow" style="margin-top:12px;background:var(--high)"><span class="tx"><b>S9-FDF071</b><span>-43dBm</span></span><span class="ch">›</span></div>
+            <div class="seg" style="margin-top:12px;width:100%"><span class="on" style="flex:1;justify-content:center">新机型 · 蓝牙直连</span><span style="flex:1;justify-content:center">老机型 · 扫码 / 手动 Wi-Fi</span></div>
+            <div class="btn g" style="width:100%;margin-top:12px">仅 BLE 遥控（不开 Wi-Fi）</div>
+          </div>
+          <div class="sec">拍摄与传输</div>
+          <div class="card">
+            <div class="kv"><span>模式</span><b>手动下载</b></div>
+            <div class="kv"><span>相机相册</span><b>勾选后下载</b></div>
+            <div class="row" style="margin-top:12px"><span class="btn p" style="flex:1">相机相册</span><span class="btn s" style="flex:1">实时取景</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="screen">
+      <div class="body">
+        <div class="appbar"><span class="bk">‹</span><b>灯光控制</b><span class="act">自检</span></div>
+        <div class="content">
+          <div class="panes">
+            <div>
+              <div class="card" style="text-align:center">
+                <div class="disc"></div>
+                <div class="row" style="justify-content:center"><span class="chip on">正常拍摄</span><span class="chip">快闪</span><span class="chip">极暗</span></div>
+                <div class="slider" style="margin-top:14px;text-align:left"><div class="top"><span>亮度</span><b>100%</b></div>
+                  <div class="bar"><span class="pm">−</span><span class="track"><i style="width:100%"></i><u style="left:100%"></u></span><span class="pm">+</span></div></div>
+                <div class="slider" style="margin-top:10px;text-align:left"><div class="top"><span>亮灯时长</span><b>800ms</b></div>
+                  <div class="bar"><span class="pm">−</span><span class="track"><i style="width:37%"></i><u style="left:37%"></u></span><span class="pm">+</span></div></div>
+                <div class="slider" style="margin-top:10px;text-align:left"><div class="top"><span>闪光节点</span><b>0ms</b></div>
+                  <div class="bar"><span class="pm">−</span><span class="track"><i style="width:50%"></i><u style="left:50%"></u></span><span class="pm">+</span></div></div>
+              </div>
+              <div class="card" style="margin-top:12px">
+                <div style="font-size:13px;font-weight:600">时序</div>
+                <div class="tl"><i></i><u></u></div>
+                <div class="tlcap">闪光与快门同刻 · 曝光在 300ms · 亮灯 800ms</div>
+              </div>
+            </div>
+            <div>
+              <div class="card">
+                <div class="lrow" style="padding:2px 0"><span class="dot ok"></span><span class="tx"><b>相机</b><span>S9 · Wi-Fi 遥控</span></span></div>
+                <div class="lrow" style="padding:2px 0"><span class="dot"></span><span class="tx"><b>闪光灯</b><span>点击扫描</span></span><span class="badge">未连接</span></div>
+              </div>
+              <div class="sec">自检</div>
+              <div class="card">
+                <div class="row"><span class="btn s" style="flex:1">测闪光</span><span class="btn s" style="flex:1">测快门</span></div>
+                <div class="btn g" style="width:100%;margin-top:10px">走一遍</div>
+              </div>
+              <div class="sec">辅助</div>
+              <div class="card">
+                <div class="lrow" style="padding:2px 0"><span class="tx"><b>自动测光</b><span>按环境光估算，非相机 TTL</span></span><span class="switch"></span></div>
+                <div class="lrow" style="padding:2px 0"><span class="tx"><b>常亮辅助对焦</b><span>拍完 260ms 后恢复</span></span><span class="switch off"></span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="screen">
+      <div class="body">
+        <div class="appbar"><span class="bk">‹</span><b>相机文件</b><span class="act">卡槽</span><span class="act">刷新</span></div>
+        <div class="content">
+          <div class="row"><span class="chip on">JPG</span><span class="chip">RAW</span><span class="chip">视频</span><span class="chip">未下载</span></div>
+          <div class="kv" style="margin-top:10px"><span>74 张 / 共 147 张 · 723 MB</span><b>手动合成</b></div>
+          <div class="selbar"><b>已选 3 张</b><span class="btn p" style="height:36px">下载</span><span class="btn t" style="height:36px">取消</span></div>
+          <div class="date">2026-12-04 · 16 张</div>
+          <div class="grid4">
+            <div class="th sel"><span class="ck">✓</span><em>P1090795</em></div>
+            <div class="th sel"><span class="ck">✓</span><em>P1090794</em></div>
+            <div class="th sel"><span class="ck">✓</span><em>P1090793</em></div>
+            <div class="th"><em>P1090792</em></div>
+            <div class="th"><em>P1090791</em></div>
+            <div class="th"><em>P1090790</em></div>
+            <div class="th"><em>P1090789</em></div>
+            <div class="th"><em>P1090788</em></div>
+          </div>
+          <div class="date">2026-12-02 · 52 张</div>
+          <div class="grid4">
+            <div class="th"><em>P1090779</em></div>
+            <div class="th"><em>P1090778</em></div>
+            <div class="th"><em>P1090777</em></div>
+            <div class="th"><em>P1090776</em></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="screen">
+      <div class="body">
+        <div class="appbar"><span class="bk">‹</span><b>设置</b></div>
+        <div class="content">
+          <div class="sec">连接</div>
+          <div class="card" style="padding:8px">
+            <div class="lrow"><span class="ic">◉</span><span class="tx"><b>相机连接</b><span>蓝牙 / Wi-Fi / 扫码</span></span><span class="ch">›</span></div>
+            <div class="lrow"><span class="ic">⚡</span><span class="tx"><b>闪光灯</b><span>Insta360 补光灯</span></span><span class="ch">›</span></div>
+          </div>
+          <div class="sec">拍摄</div>
+          <div class="card" style="padding:8px">
+            <div class="lrow"><span class="tx"><b>音量键快门</b><span>灯光页打开时生效</span></span><span class="switch"></span></div>
+            <div class="lrow"><span class="tx"><b>悬浮快门球</b><span>可拖动到屏幕边缘</span></span><span class="switch off"></span></div>
+          </div>
+          <div class="sec">关于</div>
+          <div class="card">
+            <div class="kv"><span>版本</span><b>Lumix Hub 0.5.45</b></div>
+            <div class="kv"><span>构建</span><b>versionCode 45</b></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+</body>
+</html>
