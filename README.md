@@ -11,7 +11,7 @@ UI 规范、逐轮交付记录，以及一份已经在 HarmonyOS 上跑通同一
 
 | 路径 | 内容 |
 | --- | --- |
-| `src/` | 全部 Java 源码（105 个文件，0.5.60） |
+| `src/` | 全部 Java 源码（106 个文件，0.5.61） |
 | `res/`、`AndroidManifest.xml` | Android 资源与清单（桌面图标是矢量 XML） |
 | `assets/fish/*.onnx` | 5 个模型：yunet / selfie_seg / rtmpose_s / face_landmarks / depth_da2 |
 | `libs/` | `onnxruntime.jar`、`zxing-core.jar`（Android 依赖） |
@@ -29,6 +29,7 @@ UI 规范、逐轮交付记录，以及一份已经在 HarmonyOS 上跑通同一
 | `build.ps1`、`build-lh.ps1` | 构建脚本（**已脱敏**，不含任何签名密钥与口令） |
 | `THIRD_PARTY_NOTICES.md`、`licenses/` | 第三方组件（ONNX Runtime / ZXing）与模型许可声明、许可证原文 |
 | `assets/fish/MODEL_LICENSE.md` | 5 个 ONNX 模型的来源、转换方式与许可 |
+| `assets/licenses/` | 许可证原文（随 APK 分发，用户可在 设置 › 关于 › 开源许可 里查看） |
 | `LICENSE` | 本项目许可（MIT） |
 
 

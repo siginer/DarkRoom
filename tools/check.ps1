@@ -10,7 +10,10 @@ $JH = $env:JAVA_HOME; if (-not $JH) { $JH = 'C:\Program Files\Android\Android St
 $SDK = $env:ANDROID_HOME; if (-not $SDK) { $SDK = $env:ANDROID_SDK_ROOT }
 if (-not $SDK) { $SDK = (Join-Path $env:LOCALAPPDATA 'Android\Sdk') }
 $JAVAC = Join-Path $JH 'bin\javac.exe'
-$AJAR = Join-Path $SDK 'platforms\android-35\android.jar'
+$plat = Get-ChildItem (Join-Path $SDK 'platforms') -Directory -ErrorAction SilentlyContinue |
+  Sort-Object { [int]($_.Name -replace '[^0-9]', '') } | Select-Object -Last 1
+if (-not $plat) { Write-Host '[check] no platform in SDK: ' $SDK; exit 2 }
+$AJAR = Join-Path $plat.FullName 'android.jar'
 if (-not (Test-Path $JAVAC)) { Write-Host '[check] javac not found: ' $JAVAC; exit 2 }
 if (-not (Test-Path $AJAR)) { Write-Host '[check] android.jar not found: ' $AJAR; exit 2 }
 if (-not $Out) { $Out = Join-Path $ROOT ('build\check-' + $PID) }

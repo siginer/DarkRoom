@@ -1,0 +1,24 @@
+AI 模型许可（随 App 分发）
+
+1) YuNet 人脸检测（assets/fish/yunet.onnx）
+   来源：OpenCV Zoo（OpenCV 官方模型仓库）
+   许可：MIT（随 OpenCV 主许可）
+
+2) MediaPipe Selfie Segmentation（assets/fish/selfie_seg.onnx）
+   来源：onnx-community/mediapipe_selfie_segmentation
+   许可：Apache-2.0
+
+3) MediaPipe Face Landmarker 的 face_landmarks_detector.tflite（assets/fish/face_landmarks.onnx）
+   转换：tflite2onnx 0.4.1（opset 11，float32）
+   许可：Apache-2.0
+
+4) Depth Anything V2 Small（quant）（assets/fish/depth_da2.onnx）
+   许可：Apache-2.0
+   注意：Depth Anything V2 的 Base / Large / Giant 为 CC-BY-NC-4.0（非商业），
+   本 App 只使用 Small，不涉及非商业限制。
+
+5) RTMPose-s（assets/fish/rtmpose_s.onnx）
+   来源：OpenMMLab MMPose 模型库
+   许可：Apache-2.0
+
+完整清单见源码仓库 assets/fish/MODEL_LICENSE.md。

@@ -1,4 +1,4 @@
-# build.ps1 - DarkRoom 0.5.60, gradle-free build (JDK + build-tools + platform, no NDK).
+# build.ps1 - DarkRoom 0.5.61, gradle-free build (JDK + build-tools + platform, no NDK).
 #
 # SANITIZED COPY shipped in the porting kit: the sign step reads the keystore path, both
 # passwords and the key alias from environment variables. This file contains no secret, and
@@ -32,8 +32,8 @@ $HERE = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $HERE
 
 $APP_NAME = 'darkroom'
-$VER_CODE = '60'
-$VER_NAME = '0.5.60'
+$VER_CODE = '61'
+$VER_NAME = '0.5.61'
 
 function Fail($msg) { Write-Host ('[!] ' + $msg) -ForegroundColor Red; exit 1 }
 function Say($msg)  { Write-Host ''; Write-Host ('== ' + $msg + ' ==') -ForegroundColor Cyan }

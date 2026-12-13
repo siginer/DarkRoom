@@ -170,6 +170,13 @@ public final class SettingsPage {
         cAbout.addView(Ui.hairline(a), new LinearLayout.LayoutParams(-1, Math.max(1, Ui.dp(a, 1))));
         cAbout.addView(new Ui.Kv(a, "界面主题", "暗色影像工作台 · 全局统一，无需切换").view,
                 new LinearLayout.LayoutParams(-1, -2));
+        cAbout.addView(Ui.hairline(a), new LinearLayout.LayoutParams(-1, Math.max(1, Ui.dp(a, 1))));
+        cAbout.addView(Ui.row(a, M3Icon.BOOK, "开源许可", "第三方组件与模型的许可证原文",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        OpenSourceLicenses.show(a);
+                    }
+                }), new LinearLayout.LayoutParams(-1, -2));
         body.addView(cAbout, new LinearLayout.LayoutParams(-1, -2));
 
         root.addView(sc.root, new FrameLayout.LayoutParams(-1, -1));
