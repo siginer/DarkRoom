@@ -9,6 +9,7 @@ public final class AppSettings {
     private static final String PREF = "lumix_hub_settings";
     private static final String K_FLASH = "flash_enabled";
     private static final String K_VOLUME = "volume_shot";
+    private static final String K_REMOTE_BG = "remote_bg_keys";
 
     private static SharedPreferences sp;
 
@@ -32,11 +33,15 @@ public final class AppSettings {
     public static boolean flashEnabled() { return get(K_FLASH, false); }
     public static void setFlashEnabled(boolean v) { put(K_FLASH, v); }
 
-    /** 音量键当快门（灯光页打开时）。 */
     /** 连接相机时是否同时开 Wi-Fi（AP + 图传/取景）；关掉=仅 BLE 遥控快门。 */
     public static boolean wifiOnConnect() { return get("wifi_on_connect_v2", true); }
     public static void setWifiOnConnect(boolean v) { put("wifi_on_connect_v2", v); }
 
+    /** 音量键 / 遥控器按键当快门：连着相机或闪光灯时生效（0.5.62 起不再限灯光页）。 */
     public static boolean volumeShot() { return get(K_VOLUME, true); }
     public static void setVolumeShot(boolean v) { put(K_VOLUME, v); }
+
+    /** 后台 / 锁屏也接管蓝牙遥控器的媒体键与音量键（默认开）。 */
+    public static boolean remoteInBackground() { return get(K_REMOTE_BG, true); }
+    public static void setRemoteInBackground(boolean v) { put(K_REMOTE_BG, v); }
 }

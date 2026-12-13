@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -25,6 +26,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
 import com.fish.BeautyPage;
@@ -55,6 +57,7 @@ import java.util.Locale;
  *   6. 调整图层栈：新建图层、切换图层、删除图层，每层独立参数与蒙版
  *   7. LUT 风格库：导入 .cube/.3dl/Hald PNG LUT、持久化 LUT 库与无损预设保存、无损 .lhx 侧车自动读写
  *   8. 实时 RGB 直方图、长按前后对比、完整撤销/重做栈
+ *   9. 反挤压（anamorphic de-squeeze）：常见倍率 + 自定义倍率、水平/垂直方向，几何阶段生效
  */
 public final class EditorPage {
 
@@ -63,7 +66,7 @@ public final class EditorPage {
     private static final String PREF_PRESETS = "lumix_editor_presets";
 
     /** 工作区标签：横竖屏共用同一份，旋转重排时按同一顺序重建。 */
-    private static final String[] TAB_NAMES = new String[]{"光影", "曲线", "HSL", "蒙版", "裁剪", "图层", "LUT"};
+    private static final String[] TAB_NAMES = new String[]{"光影", "曲线", "HSL", "蒙版", "裁剪", "图层", "LUT", "反挤压"};
     /** 画布右侧工具槽宽度（dp）：给悬浮缩放控件留位，画面不再被压住。 */
     private static final int ZOOM_RAIL = 76;
     /** 标签行要全部展开所需的最小栏宽（dp）：不够就走横向滚动。 */
@@ -136,6 +139,10 @@ public final class EditorPage {
         int straighten = 0; // -20..20 deg
         boolean flipH, flipV;
         int cropAspect = 0; // 0=原图,1=1:1,2=3:2,3=4:3,4=16:9
+        /** 反挤压倍率：1.00 = 关闭（关闭时整条管线是 no-op，像素一个不改）。 */
+        float anamorphic = 1.0f;
+        /** 反挤压方向：false = 水平（把宽按倍率拉宽），true = 垂直（把高按倍率拉高）。 */
+        boolean anamorphicVertical = false;
 
         DocState copy() {
             DocState d = new DocState();
@@ -146,6 +153,8 @@ public final class EditorPage {
             d.flipH = flipH;
             d.flipV = flipV;
             d.cropAspect = cropAspect;
+            d.anamorphic = anamorphic;
+            d.anamorphicVertical = anamorphicVertical;
             return d;
         }
     }
@@ -161,7 +170,7 @@ public final class EditorPage {
     private TextView status;
     private LinearLayout dynamicPanel;
     private Ui.Chip[] tabViews;
-    private int currentTab = 0; // 0光影 1曲线 2HSL 3蒙版 4裁剪 5图层 6LUT
+    private int currentTab = 0; // 0光影 1曲线 2HSL 3蒙版 4裁剪 5图层 6LUT 7反挤压
     private int activeHslBand = 0;
     private boolean showMaskOverlay = false;
     private boolean showOriginal = false;
@@ -183,6 +192,14 @@ public final class EditorPage {
     private TextView curveState;
     /** 一次拖动只记一步撤销：第一个变化时归档，松手时清零。 */
     private boolean curveUndoPushed = false;
+    /** 反挤压面板：滑杆 / 读数 / 上限提示（面板重建时刷新引用）。 */
+    private SeekBar anaSeek;
+    /** 反挤压倍率芯片（拖动滑杆时用它同步选中态）。 */
+    private Ui.Chip[] anaChips;
+    private TextView anaRead;
+    private TextView anaNote;
+    /** 反挤压滑杆：一次拖动只记一步撤销（第一个变化时归档，松手时清零）。 */
+    private boolean anaUndoPushed = false;
 
     // ---------------- 界面层引用（本次重构新增） ----------------
     private FrameLayout stage;
@@ -428,6 +445,8 @@ public final class EditorPage {
         for (int i = 0; i < tabNames.length; i++) {
             final int idx = i;
             Ui.Chip tab = Ui.chip(a, tabNames[i], i == currentTab);
+            // 标签多了一个（三字标签「反挤压」）：芯片内边距收紧一点，窄屏才不会挤到只剩半个字
+            tab.setPadding(Ui.dp(a, Ui.S2), 0, Ui.dp(a, Ui.S2), 0);
             tabViews[i] = tab;
             tabChipViews[i] = tab;
             tab.setOnClickListener(new View.OnClickListener() {
@@ -491,7 +510,8 @@ public final class EditorPage {
         }
         detach(tabRow);
         View row;
-        if (side && rightColumnWidth() >= Ui.dp(a, TAB_ROW_MIN)) {
+        int rightW = rightColumnWidth();
+        if (side && rightW >= Ui.dp(a, TAB_ROW_MIN) && tabRowFitsWide(rightW)) {
             row = wideTabRow(tabChipViews);
         } else {
             row = Ui.chipScroll(a, tabChipViews);
@@ -581,7 +601,9 @@ public final class EditorPage {
         return (int) (Ui.screenHeightPx(a) / d);
     }
 
-    /** 宽屏标签行：等宽铺满，7 个标签全部可见（不会出现「裁切被切一半」）。 */
+    /**
+     * 宽屏标签行：等宽铺满，所有标签全部可见（不会出现「裁切被切一半」）。
+     */
     private View wideTabRow(View[] chips) {
         LinearLayout row = Ui.hbox(a);
         row.setBackgroundColor(M3.BG);
@@ -595,6 +617,29 @@ public final class EditorPage {
             row.addView(c, lp);
         }
         return row;
+    }
+
+    /**
+     * 宽屏标签行摊得开吗：等宽铺满时，每个标签都要放得下自己的字。
+     *
+     * <p>★ 加到第 8 个标签（三字标签「反挤压」）之后，右栏 320–480dp 摊 8 个等宽标签
+     * 必然会把字切掉半个 —— 摊不开就别摊，回到横向滚动行：宁可滑一下，也不切字。</p>
+     */
+    private boolean tabRowFitsWide(int availablePx) {
+        try {
+            int maxText = 0;
+            for (int i = 0; i < TAB_NAMES.length; i++) {
+                TextView t = Ui.text(a, TAB_NAMES[i], 13, M3.ON_SURFACE, false);
+                t.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+                int w = t.getMeasuredWidth();
+                if (w > maxText) maxText = w;
+            }
+            int per = (availablePx - Ui.dp(a, Ui.S3) * 2 - Ui.dp(a, Ui.S1) * (TAB_NAMES.length - 1))
+                    / TAB_NAMES.length;
+            return per >= maxText + Ui.dp(a, Ui.S2) * 2;
+        } catch (Throwable ignored) {
+            return true;
+        }
     }
 
     // ---------------- 底部安全区 ----------------
@@ -801,6 +846,7 @@ public final class EditorPage {
         curveView = null;
         curveState = null;
         curveUndoPushed = false;
+        anaUndoPushed = false;
         final LayerState L = cur();
         if (preview != null) preview.setPanEnabled(L.maskMode == 0);
 
@@ -1091,6 +1137,48 @@ public final class EditorPage {
             curveState.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S2));
             dynamicPanel.addView(curveState, new LinearLayout.LayoutParams(-1, -2));
             updateCurveState();
+        } else if (currentTab == 7) {
+            // ---------------- 反挤压（anamorphic de-squeeze） ----------------
+            // 倍率芯片：关闭 + 常见倍率。选中项跟着当前倍率走。
+            anaChips = new Ui.Chip[Anamorphic.presetCount() + 1];
+            anaChips[0] = actionChip("关闭", Anamorphic.isOff(doc.anamorphic), new Runnable() {
+                @Override public void run() { setAnamorphic(Anamorphic.MIN_FACTOR); }
+            });
+            for (int i = 0; i < Anamorphic.presetCount(); i++) {
+                final float pf = Anamorphic.presetAt(i);
+                anaChips[i + 1] = actionChip(Anamorphic.presetLabel(i),
+                        Anamorphic.sameFactor(doc.anamorphic, pf), new Runnable() {
+                    @Override public void run() { setAnamorphic(pf); }
+                });
+            }
+            dynamicPanel.addView(chipRow(anaChips));
+
+            // 方向：水平（把宽拉宽）/ 垂直（把高拉高）
+            Ui.Segmented dir = new Ui.Segmented(a, new String[]{"水平", "垂直"},
+                    doc.anamorphicVertical ? 1 : 0, new Ui.OnSeg() {
+                @Override public void onSelected(int index) {
+                    pushUndo();
+                    doc.anamorphicVertical = (index == 1);
+                    render();
+                }
+            });
+            dynamicPanel.addView(dir.view, Ui.lpMargin(a, -1, -2, Ui.S4, Ui.S2, Ui.S4, Ui.S2));
+
+            // 自定义倍率：0.01 步进，读数用 Ui.num()，拖动走实时预览
+            dynamicPanel.addView(anamorphicSlider(), Ui.lpMargin(a, -1, -2, Ui.S4, Ui.S3, Ui.S4, 0));
+
+            TextView tip = Ui.caption(a, "水平把画面宽度按倍率拉宽，垂直把高度按倍率拉高；点倍率读数可输入精确值。");
+            tip.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S4), Ui.S2);
+            dynamicPanel.addView(tip, new LinearLayout.LayoutParams(-1, -2));
+
+            // 长边 / 像素上限提示：真超限时才出现（不静默丢精度）
+            anaNote = Ui.caption(a, "已按上限等比缩放（长边 ≤ " + Anamorphic.MAX_LONG_EDGE
+                    + "px · 总像素 ≤ " + Anamorphic.MAX_PIXELS + "）");
+            anaNote.setTextColor(M3.WARN);
+            anaNote.setVisibility(View.GONE);
+            anaNote.setPadding(Ui.dp(a, Ui.S4), 0, Ui.dp(a, Ui.S4), Ui.S2);
+            dynamicPanel.addView(anaNote, new LinearLayout.LayoutParams(-1, -2));
+            updateAnamorphicNote();
         }
     }
 
@@ -1221,6 +1309,164 @@ public final class EditorPage {
         lp.rightMargin = Ui.dp(a, Ui.S4);
         lp.topMargin = Ui.dp(a, Ui.S1);
         p.addView(slider.view, lp);
+    }
+
+    // ---------------- 反挤压（anamorphic de-squeeze） ----------------
+
+    /** 预设芯片 / 精确输入：设定倍率并重建面板（滑杆与读数跟着走）。 */
+    private void setAnamorphic(float f) {
+        float v = Anamorphic.clampFactor(f);
+        if (Math.abs(v - doc.anamorphic) < 0.0001f) return;
+        pushUndo();
+        doc.anamorphic = v;
+        rebuildTabPanel();
+        render();
+    }
+
+    /**
+     * 反挤压倍率变化：拖动中走实时预览（降采样底图），松手补一帧全分辨率。
+     *
+     * @param f       目标倍率
+     * @param settled true = 手指抬起（本次拖动结束）
+     */
+    private void onAnamorphicFactor(float f, boolean settled) {
+        float v = Anamorphic.clampFactor(f);
+        boolean changed = Math.abs(v - doc.anamorphic) >= 0.0001f;
+        if (changed) {
+            if (!anaUndoPushed) {
+                pushUndo();
+                anaUndoPushed = true;
+            }
+            doc.anamorphic = v;
+            if (anaRead != null) anaRead.setText(Anamorphic.format(v) + "×");
+            syncAnamorphicChips();
+            updateAnamorphicNote();
+        }
+        if (settled) {
+            anaUndoPushed = false;
+            render();
+        } else {
+            renderLive();
+        }
+    }
+
+    /**
+     * 反挤压倍率滑杆：0.01 步进，数值读数用 Ui.num()。
+     *
+     * <p>拖动中走实时预览（降采样底图 + 同一条管线），松手再补一帧全分辨率 ——
+     * 和曲线拖动同一套做法，不在拖动中反复全分辨率重算。</p>
+     */
+    private View anamorphicSlider() {
+        LinearLayout box = Ui.vbox(a);
+
+        LinearLayout top = Ui.hbox(a);
+        TextView lab = Ui.text(a, "倍率", 14, M3.ON_SURFACE, false);
+        top.addView(lab, new LinearLayout.LayoutParams(0, -2, 1f));
+        anaRead = Ui.num(a, Anamorphic.format(doc.anamorphic) + "×", 15, M3.ON_SURFACE);
+        // 读数可点（输入精确倍率）：可点区域要够 44dp，别只让那一行小字能点
+        anaRead.setMinHeight(Ui.dp(a, Ui.TOUCH));
+        anaRead.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        anaRead.setPadding(Ui.dp(a, Ui.S2), 0, 0, 0);
+        anaRead.setClickable(true);
+        anaRead.setFocusable(true);
+        anaRead.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { promptAnamorphicValue(); }
+        });
+        top.addView(anaRead, new LinearLayout.LayoutParams(-2, -2));
+        box.addView(top, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout row = Ui.hbox(a);
+        row.addView(anamorphicStep("−", -1),
+                new LinearLayout.LayoutParams(Ui.dp(a, Ui.TOUCH), Ui.dp(a, Ui.TOUCH)));
+        anaSeek = new SeekBar(a);
+        anaSeek.setMax(Anamorphic.stepCount() - 1);
+        anaSeek.setProgress(Anamorphic.stepIndex(doc.anamorphic));
+        try {
+            anaSeek.setProgressTintList(ColorStateList.valueOf(M3.PRIMARY));
+            anaSeek.setProgressBackgroundTintList(ColorStateList.valueOf(M3.SURFACE_VARIANT));
+            anaSeek.setThumbTintList(ColorStateList.valueOf(M3.PRIMARY));
+        } catch (Throwable ignored) { }
+        anaSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                if (!fromUser) return;
+                onAnamorphicFactor(Anamorphic.factorFromIndex(p), false);
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) {
+                onAnamorphicFactor(Anamorphic.factorFromIndex(s.getProgress()), true);
+            }
+        });
+        row.addView(anaSeek, new LinearLayout.LayoutParams(0, Ui.dp(a, Ui.TOUCH), 1f));
+        row.addView(anamorphicStep("+", 1),
+                new LinearLayout.LayoutParams(Ui.dp(a, Ui.TOUCH), Ui.dp(a, Ui.TOUCH)));
+        box.addView(row, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S1, 0, 0));
+        return box;
+    }
+
+    /** 滑杆拖动时同步倍率芯片的选中态（面板不重建，芯片自己刷一下）。 */
+    private void syncAnamorphicChips() {
+        if (anaChips == null) return;
+        for (int i = 0; i < anaChips.length; i++) {
+            if (anaChips[i] == null) continue;
+            if (i == 0) anaChips[i].setOn(Anamorphic.isOff(doc.anamorphic));
+            else anaChips[i].setOn(Anamorphic.sameFactor(doc.anamorphic, Anamorphic.presetAt(i - 1)));
+        }
+    }
+
+    /** 滑杆的 −/+ 步进按钮（0.01 一档）。 */
+    private TextView anamorphicStep(String glyph, final int dir) {
+        return Ui.button(a, glyph, Ui.BTN_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                float f = Anamorphic.factorFromIndex(Anamorphic.stepIndex(doc.anamorphic) + dir);
+                if (anaSeek != null) anaSeek.setProgress(Anamorphic.stepIndex(f));
+                onAnamorphicFactor(f, true);
+            }
+        });
+    }
+
+    /** 精确输入倍率（走工程统一的输入弹窗）。 */
+    private void promptAnamorphicValue() {
+        UiDialog.input(a, "反挤压倍率", "1.00 – 4.00", Anamorphic.format(doc.anamorphic),
+                new UiDialog.OnText() {
+            @Override public void onText(String s) {
+                float v;
+                try {
+                    v = Float.parseFloat(s == null ? "" : s.trim());
+                } catch (Throwable t) {
+                    toast("请输入 1.00 – 4.00 之间的倍率");
+                    return;
+                }
+                if (Float.isNaN(v) || v < Anamorphic.MIN_FACTOR || v > Anamorphic.MAX_FACTOR) {
+                    toast("请输入 1.00 – 4.00 之间的倍率");
+                    return;
+                }
+                setAnamorphic(v);
+            }
+        });
+    }
+
+    /**
+     * 长边 / 像素上限提示：反挤压后超限时按上限等比缩放，这里说明一句（不静默丢精度）。
+     *
+     * <p>按「导出口径」估算：导出按最长边 4096 解码，预览里的小图要按同比例放大到
+     * 导出口径再判断，否则这句提示永远看不见。</p>
+     */
+    private void updateAnamorphicNote() {
+        if (anaNote == null) return;
+        int[] es = exportSourceSize();
+        boolean over = es != null && Anamorphic.exceedsLimit(es[0], es[1],
+                doc.anamorphic, doc.anamorphicVertical);
+        anaNote.setVisibility(over ? View.VISIBLE : View.GONE);
+    }
+
+    /** 导出用的源图尺寸估算（导出按最长边 4096 解码）。 */
+    private int[] exportSourceSize() {
+        if (src == null) return null;
+        int w = src.getWidth(), h = src.getHeight();
+        int m = Math.max(w, h);
+        if (m <= 0) return null;
+        float sc = Math.max(1f, 4096f / m);
+        return new int[]{Math.round(w * sc), Math.round(h * sc)};
     }
 
     private void handleMaskPoint(float nx, float ny, boolean down) {
@@ -1453,8 +1699,11 @@ public final class EditorPage {
      */
     private Bitmap liveBase(DocState d) {
         if (src == null) return null;
+        // ★ 缓存键必须把反挤压算进去：不加的话改倍率时预览不会刷新。
         int key = d.rotate90 * 1000003 + d.straighten * 10007
-                + (d.flipH ? 3 : 0) + (d.flipV ? 5 : 0) + d.cropAspect * 17;
+                + (d.flipH ? 3 : 0) + (d.flipV ? 5 : 0) + d.cropAspect * 17
+                + Math.round(d.anamorphic * 100f) * 1009
+                + (d.anamorphicVertical ? 7 : 0);
         if (liveGeo != null && liveGeoKey == key && liveGeoSrc == src && !liveGeo.isRecycled()) {
             return liveGeo;
         }
@@ -1467,8 +1716,12 @@ public final class EditorPage {
                     Math.max(1, Math.round(mw * sc)), Math.max(1, Math.round(mh * sc)), true);
         }
         Bitmap geo = applyGeometry(small, d);
-        if (geo != small) small.recycle();
-        if (liveGeo != null) {
+        // ★ small 可能就是 src 本身（小图不降采样）：只有自己 new 出来的才回收，
+        //   否则会把原图 recycle 掉（反挤压一定会让 geo != small）。
+        if (geo != small && small != src) small.recycle();
+        // ★ 缓存里那张可能就是 src 本身（小图 + 几何全空时 applyGeometry 原样返回）：
+        //   这时候绝不能回收，否则下一次改几何就把原图毁掉。
+        if (liveGeo != null && liveGeo != src) {
             try { liveGeo.recycle(); } catch (Throwable ignored) { }
         }
         liveGeo = geo;
@@ -1505,13 +1758,20 @@ public final class EditorPage {
     }
 
     private static Bitmap applyGeometry(Bitmap src, DocState d) {
+        // ★ 反挤压排在几何链最前：它还原的是「镜头压扁的那一维」，属于拍摄帧自身的属性，
+        //   旋转 / 翻转 / 拉直 / 裁剪都在还原后的画面上继续做。
+        Bitmap base = applyDeSqueeze(src, d);
         Matrix m = new Matrix();
         int deg = d.rotate90 * 90 + d.straighten;
         if (deg != 0) m.postRotate(deg);
         if (d.flipH || d.flipV) m.postScale(d.flipH ? -1f : 1f, d.flipV ? -1f : 1f);
         Bitmap rot = (deg != 0 || d.flipH || d.flipV)
-                ? Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true)
-                : src;
+                ? Bitmap.createBitmap(base, 0, 0, base.getWidth(), base.getHeight(), m, true)
+                : base;
+        // rot 已经独立于 base：base 是自己 new 出来的就回收（src 是调用方的图，永不动）
+        if (rot != base && base != src) {
+            try { base.recycle(); } catch (Throwable ignored) { }
+        }
         if (d.cropAspect == 0) return rot;
         float target = d.cropAspect == 1 ? 1f : d.cropAspect == 2 ? 1.5f
                 : d.cropAspect == 3 ? (4f / 3f) : (16f / 9f);
@@ -1523,8 +1783,26 @@ public final class EditorPage {
         else ch = Math.max(16, Math.round(rw / target));
         int x0 = (rw - cw) / 2, y0 = (rh - ch) / 2;
         Bitmap cropped = Bitmap.createBitmap(rot, x0, y0, cw, ch);
-        if (rot != src && rot != cropped) rot.recycle();
+        if (rot != src && rot != cropped) {
+            try { rot.recycle(); } catch (Throwable ignored) { }
+        }
         return cropped;
+    }
+
+    /**
+     * 反挤压：把镜头压扁的那一维按倍率拉回来（水平拉宽 / 垂直拉高）。
+     *
+     * <p>非破坏性：只新建一张缩放后的位图，原图一个像素都不动。长边 / 像素超限时
+     * 等比缩到上限（不静默丢精度，也就不会直接 OOM）。倍率 1.00（关闭）时原样返回，
+     * 像素完全不变。</p>
+     */
+    private static Bitmap applyDeSqueeze(Bitmap src, DocState d) {
+        if (src == null) return null;
+        if (Anamorphic.isOff(d.anamorphic)) return src;   // 关闭 = 完全 no-op
+        int w = src.getWidth(), h = src.getHeight();
+        int[] t = Anamorphic.targetSize(w, h, d.anamorphic, d.anamorphicVertical);
+        if (t[0] == w && t[1] == h) return src;
+        return Bitmap.createScaledBitmap(src, t[0], t[1], true);
     }
 
     private static void applyLayer(int[] px, int w, int h, LayerState L, boolean drawOverlay, int[] blur) {
@@ -1904,6 +2182,8 @@ public final class EditorPage {
         o.put("flipH", d.flipH);
         o.put("flipV", d.flipV);
         o.put("cropAspect", d.cropAspect);
+        o.put("anamorphic", (double) d.anamorphic);
+        o.put("anamorphicVertical", d.anamorphicVertical);
         o.put("activeLayer", d.activeLayer);
         JSONArray arr = new JSONArray();
         for (LayerState l : d.layers) {
@@ -1962,6 +2242,9 @@ public final class EditorPage {
         d.flipH = o.optBoolean("flipH", false);
         d.flipV = o.optBoolean("flipV", false);
         d.cropAspect = o.optInt("cropAspect", 0);
+        // 旧侧车没有这两个字段 → 读回默认关闭（倍率 1.00、水平）
+        d.anamorphic = Anamorphic.clampFactor((float) o.optDouble("anamorphic", 1.0));
+        d.anamorphicVertical = o.optBoolean("anamorphicVertical", false);
         d.activeLayer = o.optInt("activeLayer", 0);
         JSONArray arr = o.optJSONArray("layers");
         if (arr != null) {
@@ -2037,6 +2320,9 @@ public final class EditorPage {
                             ? com.fish.lumixhdr.EmbeddedJpeg.extractBitmap(srcFile, 0, 4096)
                             : BeautyPage.decodeUpright(srcFile, 4096);
                     if (full == null) full = src;
+                    // 导出按全分辨率解码：反挤压后可能超上限，超了就等比缩放（面板上会说明一句）
+                    final boolean limited = Anamorphic.exceedsLimit(full.getWidth(), full.getHeight(),
+                            snap.anamorphic, snap.anamorphicVertical);
                     Bitmap out = renderDocument(full, snap, false);
                     if (full != src && full != out) full.recycle();
                     File dir = new File(android.os.Environment.getExternalStorageDirectory(), "Pictures/LumixHub");
@@ -2057,9 +2343,9 @@ public final class EditorPage {
                     android.media.MediaScannerConnection.scanFile(a, new String[]{f.getAbsolutePath()}, null, null);
                     ui.post(new Runnable() {
                         @Override public void run() {
-                            toast("已导出 " + f.getName() + " · 无损参数已保存");
+                            toast("已导出 " + f.getName() + (limited ? " · 已按上限缩放" : "") + " · 无损参数已保存");
                             status.setTextColor(M3.OK);
-                            status.setText("已导出 " + f.getName());
+                            status.setText("已导出 " + f.getName() + (limited ? " · 已按上限缩放" : ""));
                             try { GalleryPage.refreshIfOpen(); } catch (Throwable ignored) { }
                         }
                     });

@@ -133,6 +133,8 @@ public class MainActivity extends Activity {
         lastW = Ui.screenWidthPx(this);
         lastH = Ui.screenHeightPx(this);
         lastOrient = getResources().getConfiguration().orientation;
+        // 后台 / 锁屏遥控：媒体键走媒体会话，音量键靠音量变化识别；要不要接管它自己判断
+        RemoteKeys.start(this);
         ensureNotificationPermission();
         refreshDynamic();
         startEntrance();
@@ -1167,6 +1169,13 @@ public class MainActivity extends Activity {
                 && (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
                 || keyCode == KeyEvent.KEYCODE_VOLUME_UP)) {
             LampPage.triggerShotStatic();
+            return true;
+        }
+        // ★ 0.5.62：不在灯光页时也认遥控器 / 音量键 / 媒体键。
+        //   只在真的连着相机或闪光灯时才吃掉按键；没连上照旧交给系统（用户只是在调音量）。
+        if (event != null && event.getRepeatCount() == 0
+                && AppSettings.volumeShot() && RemoteShot.isRemoteKey(keyCode) && RemoteShot.ready()) {
+            RemoteShot.fire(this);
             return true;
         }
         return super.onKeyDown(keyCode, event);

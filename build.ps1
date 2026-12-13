@@ -32,8 +32,8 @@ $HERE = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $HERE
 
 $APP_NAME = 'darkroom'
-$VER_CODE = '61'
-$VER_NAME = '0.5.61'
+$VER_CODE = '62'
+$VER_NAME = '0.5.62'
 
 function Fail($msg) { Write-Host ('[!] ' + $msg) -ForegroundColor Red; exit 1 }
 function Say($msg)  { Write-Host ''; Write-Host ('== ' + $msg + ' ==') -ForegroundColor Cyan }

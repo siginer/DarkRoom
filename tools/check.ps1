@@ -6,9 +6,10 @@ $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $HERE = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ROOT = Split-Path -Parent $HERE
-$JH = $env:JAVA_HOME; if (-not $JH) { $JH = 'C:\Program Files\Android\Android Studio\jbr' }
-$SDK = $env:ANDROID_HOME; if (-not $SDK) { $SDK = $env:ANDROID_SDK_ROOT }
-if (-not $SDK) { $SDK = (Join-Path $env:LOCALAPPDATA 'Android\Sdk') }
+$JH = $env:JAVA_HOME
+if (-not $JH) { foreach ($c in @('C:\Program Files\Java\jdk-17', 'C:\Program Files\Java\jdk-21', 'C:\Program Files\Android\Android Studio\jbr')) { if (Test-Path $c) { $JH = $c; break } } }
+$SDK = $env:ANDROID_HOME
+if (-not $SDK) { foreach ($c in @('E:\android-sdk', (Join-Path $env:LOCALAPPDATA 'Android\Sdk'))) { if (Test-Path $c) { $SDK = $c; break } } }
 $JAVAC = Join-Path $JH 'bin\javac.exe'
 $plat = Get-ChildItem (Join-Path $SDK 'platforms') -Directory -ErrorAction SilentlyContinue |
   Sort-Object { [int]($_.Name -replace '[^0-9]', '') } | Select-Object -Last 1

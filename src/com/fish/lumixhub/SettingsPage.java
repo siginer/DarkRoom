@@ -96,10 +96,18 @@ public final class SettingsPage {
         body.addView(Ui.sectionTitle(a, "操作"));
         LinearLayout cOps = Ui.card(a);
         cOps.addView(new Ui.SwitchRow(a, "音量键快门",
-                "灯光页打开时，音量键触发闪光 + 快门",
+                "连着相机或闪光灯时，音量键触发闪光 + 快门（不再限灯光页）",
                 AppSettings.volumeShot(), new CompoundButton.OnCheckedChangeListener() {
                     @Override public void onCheckedChanged(CompoundButton b, boolean v) {
                         AppSettings.setVolumeShot(v);
+                    }
+                }).view, new LinearLayout.LayoutParams(-1, -2));
+        cOps.addView(Ui.hairline(a), new LinearLayout.LayoutParams(-1, Math.max(1, Ui.dp(a, 1))));
+        cOps.addView(new Ui.SwitchRow(a, "后台 / 锁屏遥控",
+                "退到后台或锁屏后，蓝牙遥控器的媒体键与音量键照样触发快门与灯光",
+                AppSettings.remoteInBackground(), new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton b, boolean v) {
+                        AppSettings.setRemoteInBackground(v);
                     }
                 }).view, new LinearLayout.LayoutParams(-1, -2));
         cOps.addView(Ui.hairline(a), new LinearLayout.LayoutParams(-1, Math.max(1, Ui.dp(a, 1))));

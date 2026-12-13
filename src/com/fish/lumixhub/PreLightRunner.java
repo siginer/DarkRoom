@@ -3,6 +3,7 @@ package com.fish.lumixhub;
 import android.app.ActivityManager;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -329,6 +330,9 @@ public final class PreLightRunner {
     /**
      * 严格判据：true = 只有 cammode=rec 才允许点亮（相册 / 回放彻底屏蔽）；
      * false（默认）= 宽松：S9 一直报假 play 时也能用，代价是机身相册键也会触发。
+     *
+     * <p>默认值是 false（0.5.62 一度改成 true，现已改回）。手动拨过开关的人以 prefs 里存的值优先，
+     * 默认值只对「从没拨过」的人生效。</p>
      */
     public static boolean strictGate() {
         try { return sp != null && sp.getBoolean(K_STRICT, false); } catch (Throwable t) { return false; }
@@ -448,6 +452,12 @@ public final class PreLightRunner {
         if (on == v) return;
         on = v;
         if (sp != null) sp.edit().putBoolean(K_ON, v).apply();
+        // 后台 / 锁屏还要继续轮询：把常驻前台服务拉起来，免得进程被系统回收（只拉不停，
+        // 停服务归相机页自己管，这里不越权）。
+        if (v) {
+            try { CameraKeepService.start(c, "半按预亮运行中 · 后台与锁屏也在监听半按"); }
+            catch (Throwable ignored) { }
+        }
         Diag.log(TAG, "半按预亮开关 → " + (v ? "开" : "关") + " log=" + (logPath == null ? "?" : logPath));
         if (v) start(); else stop();
     }
@@ -512,6 +522,7 @@ public final class PreLightRunner {
         }
         final int my = g;
         running = true;
+        holdCpu();
         line("===== " + stamp() + " 半按预亮开始 · interval=" + INTERVAL_MS
                 + "ms · delay=" + delayMs() + "ms · auto_off=" + holdMs() + "ms · 光源="
                 + (source() == SOURCE_FLASH ? "闪光灯灯珠" : "补光灯")
@@ -529,6 +540,7 @@ public final class PreLightRunner {
     }
 
     private static void stop() {
+        releaseCpu();
         if (!running) {
             closeConn();
             return;
@@ -583,6 +595,7 @@ public final class PreLightRunner {
         while (running && my == gen) {
             long t0 = now();
             round++;
+            holdCpu();   // 每轮续一次：锁屏后 CPU 不睡，轮询才不停
             try {
                 LumixCam cam = WifiPage.currentCam();
                 if (cam == null || !cam.lab) {
@@ -606,13 +619,9 @@ public final class PreLightRunner {
                     continue;
                 }
                 hadCam = true;
-                if (!foreground()) {
-                    stateText = "App 不在前台";
-                    linkState = 4;
-                    skipLog(t0, "跳过：App 不在前台（getMyMemoryState importance > FOREGROUND）");
-                    sleep(600);
-                    continue;
-                }
+                // ★ 0.5.62：不再因为「App 不在前台」就跳过整轮。
+                // 后台 / 锁屏时半按预亮必须照常工作（用户明确要求），所以这里只负责让 CPU 别睡
+                // （见 holdCpu()），轮询与判据一路照旧。
                 if (WifiPage.isTransferring() || cam.transferInProgress) {
                     skipN++;
                     stateText = "传输中 · 已让开";
@@ -888,19 +897,31 @@ public final class PreLightRunner {
         try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
 
-    // ================= 前后台 =================
+    // ================= CPU 保活 =================
 
-    /** App 退到后台就别再打相机了（否则关屏后还在每秒 10 次敲相机）。 */
-    private static boolean foreground() {
-        Context c = app;
-        if (c == null) return true;
+    private static PowerManager.WakeLock wl;
+
+    /**
+     * 轮询期间持一把部分唤醒锁：屏幕关掉 / 锁屏后 CPU 会睡，100ms 一轮的 get-state
+     * 就跟着停，半按预亮在锁屏下永远等不到上升沿。这里每轮续一次（带超时，
+     * 就算线程意外死掉也不会永久占着锁）。
+     */
+    private static void holdCpu() {
         try {
-            ActivityManager.RunningAppProcessInfo info = new ActivityManager.RunningAppProcessInfo();
-            ActivityManager.getMyMemoryState(info);
-            return info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
-        } catch (Throwable t) {
-            return true;
-        }
+            Context c = app;
+            if (c == null) return;
+            if (wl == null) {
+                PowerManager pm = (PowerManager) c.getSystemService(Context.POWER_SERVICE);
+                if (pm == null) return;
+                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DarkRoom:prelight");
+                wl.setReferenceCounted(false);
+            }
+            if (!wl.isHeld()) wl.acquire(5000);
+        } catch (Throwable ignored) { }
+    }
+
+    private static void releaseCpu() {
+        try { if (wl != null && wl.isHeld()) wl.release(); } catch (Throwable ignored) { }
     }
 
     // ================= HTTP：一条长连接，读完不 disconnect =================
