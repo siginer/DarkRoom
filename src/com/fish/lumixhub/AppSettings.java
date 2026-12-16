@@ -10,6 +10,8 @@ public final class AppSettings {
     private static final String K_FLASH = "flash_enabled";
     private static final String K_VOLUME = "volume_shot";
     private static final String K_REMOTE_BG = "remote_bg_keys";
+    private static final String K_AUTO_TRANSFER = "auto_transfer";
+    private static final String K_DIAG_LOG = "diag_log";
 
     private static SharedPreferences sp;
 
@@ -44,4 +46,12 @@ public final class AppSettings {
     /** 后台 / 锁屏也接管蓝牙遥控器的媒体键与音量键（默认开）。 */
     public static boolean remoteInBackground() { return get(K_REMOTE_BG, true); }
     public static void setRemoteInBackground(boolean v) { put(K_REMOTE_BG, v); }
+
+    /** 自动传输新照片：相机拍完后自动下载到本机（默认开，可在「拍摄与传输」里关）。 */
+    public static boolean autoTransfer() { return get(K_AUTO_TRANSFER, true); }
+    public static void setAutoTransfer(boolean v) { put(K_AUTO_TRANSFER, v); }
+
+    /** 诊断日志：默认关闭；排查问题时在「设置 → 诊断」开启（写 diag.log + 显示页内日志）。 */
+    public static boolean diagLog() { return get(K_DIAG_LOG, false); }
+    public static void setDiagLog(boolean v) { put(K_DIAG_LOG, v); }
 }

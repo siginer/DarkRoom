@@ -109,6 +109,13 @@ public final class LumixCodesTest {
         eq("ISO AUTO", "AUTO", LumixCodes.isoLabelOf(0xFFFFFFFFL));
         eq("ISO 数值", "100", LumixCodes.isoLabelOf(100));
         eq("ISO 0 不可读", "--", LumixCodes.isoLabelOf(0));
+        eq("ISO 扩展低感 50（S9 带标记）", "50", LumixCodes.isoLabelOf(0x10000032L));
+        eq("ISO 扩展低感 64（S9 带标记）", "64", LumixCodes.isoLabelOf(0x10000040L));
+        eq("ISO 扩展低感 80（S9 带标记）", "80", LumixCodes.isoLabelOf(0x10000050L));
+        eq("ISO 带标记取低 16 位", "976", LumixCodes.isoLabelOf(0xA00003D0L));
+        eq("ISO 高感标记 0x20019000 = 102400", "102400", LumixCodes.isoLabelOf(0x20019000L));
+        eq("ISO 高感标记 0x20013880 = 80000", "80000", LumixCodes.isoLabelOf(0x20013880L));
+        eq("ISO 高感候选解码", "204800", LumixCodes.label("iso", "0x20032000", null));
     }
 
     private static void tables() {
@@ -143,6 +150,8 @@ public final class LumixCodesTest {
         eq("白平衡大小写不敏感", "阴天", LumixCodes.label("WhiteBalance", "0x8008", null));
         eq("ISO AUTO", "AUTO", LumixCodes.label("iso", "0xffffffff", null));
         eq("ISO 十六进制", "100", LumixCodes.label("iso", "0x00000064", null));
+        eq("ISO 扩展低感候选 50", "50", LumixCodes.label("iso", "0x10000032", null));
+        eq("ISO 扩展低感候选 80", "80", LumixCodes.label("iso", "0x10000050", null));
         eq("曝光补偿负档", "-0.3", LumixCodes.label("exposure", "0x8001", null));
         eq("曝光补偿正档", "+0.7", LumixCodes.label("exposure", "0x0002", null));
         eq("曝光补偿居中", "0.0", LumixCodes.label("exposure", "0x0000", null));
@@ -153,8 +162,12 @@ public final class LumixCodesTest {
         eq("测光分发", "中央", LumixCodes.label("lightmetering", "0x0002", null));
         eq("取景尺寸分发", "精细", LumixCodes.label("liveviewsize", "0x02", null));
         eq("没有标签表的类型不解", null, LumixCodes.label("afmode", "0x0001", null));
-        eq("驱动模式不解", null, LumixCodes.label("drivemode", "0x01", null));
-        eq("对焦模式不解", null, LumixCodes.label("focusmode", "0x01", null));
+        eq("驱动模式未知码不解", null, LumixCodes.label("drivemode", "0x00ff", null));
+        eq("对焦模式未知码不解", null, LumixCodes.label("focusmode", "0x00ff", null));
+        eq("对焦模式 AFS", "AFS 单次", LumixCodes.label("focusmode", "0x0004", null));
+        eq("对焦模式 AFF", "AFF 灵活", LumixCodes.label("focusmode", "0x0005", null));
+        eq("对焦模式 AFC", "AFC 连续", LumixCodes.label("focusmode", "0x0003", null));
+        eq("驱动模式包围曝光", "包围曝光", LumixCodes.label("drivemode", "0x0003", null));
         eq("类型键为 null 不解", null, LumixCodes.label(null, "0x01", null));
         eq("值为 null 不解", null, LumixCodes.label("iso", null, null));
         eq("快门角度不解", null, LumixCodes.label("shtrspeedAngle", "0x044C", null));
@@ -206,7 +219,8 @@ public final class LumixCodesTest {
         eq("无候选时单值靠吸附闸", "F2.8", LumixCodes.label("focal", "0x0300", null));
         eq("无候选时离谱值不猜", null, LumixCodes.label("focal", "0x2000", null));
         eq("无候选时 Av 极小值就是 F1", "F1", LumixCodes.label("focal", "0x0001", null));
-        eq("十进制越界不解", null, LumixCodes.label("focal", "160", null));
+        eq("光圈十进制 F16", "F16", LumixCodes.label("focal", "160", null));
+        eq("十进制越界不解", null, LumixCodes.label("focal", "1500", null));
         eq("十进制 f 值可解", "F2.8", LumixCodes.label("focal", "28", null));
     }
 

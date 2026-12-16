@@ -320,7 +320,7 @@ public final class LumixCodes {
                 }
             } else {
                 long d = word(t);
-                if (d >= 10 && d <= 99) { tenths++; distinct.add(trimNumber(d / 10.0)); }
+                if (d >= 8 && d <= 999) { tenths++; distinct.add(trimNumber(d / 10.0)); }
             }
         }
         if (total == 0) return APERTURE_UNKNOWN;
@@ -335,9 +335,9 @@ public final class LumixCodes {
         if (apertureModeOf(domain) == APERTURE_UNKNOWN) return null;
         String t = raw.trim();
         if (!isHexWord(t)) {
-            // 纯十进制 10..99：机身直接给的 f 值 ×10（f/2.8 → 28）
+            // 纯十进制 8..999：机身直接给的 f 值 ×10（f/2.8 → 28、f/16 → 160）
             long d = word(t);
-            if (d >= 10 && d <= 99) return "F" + trimNumber(d / 10.0);
+            if (d >= 8 && d <= 999) return "F" + trimNumber(d / 10.0);
             return null;
         }
         long w = word(t);
@@ -374,20 +374,34 @@ public final class LumixCodes {
         return formatEv(thirds);
     }
 
-    /** ISO 字 → 读数（{@code 0xffffffff} = AUTO）。 */
+    /**
+     * ISO 字 → 读数（{@code 0xffffffff} = AUTO）。
+     *
+     * <p>S9 等机型的扩展低感光度 / 状态值高位带标记（实测候选：{@code 0x10000032} /
+     * {@code 0x10000040} / {@code 0x10000050} = ISO 50 / 64 / 80）。直接按 32 位整数显示
+     * 会变成 268435536 这种乱值，还把取景快捷条撑到显示不全 —— 这里只认合理范围
+     * （≤ 4096000），高位带标记时取低 16 位再判断。</p>
+     */
     public static String isoLabelOf(long v) {
         long x = v & 0xFFFFFFFFL;
         if (x == 0xFFFFFFFFL) return "AUTO";
         if (x == 0) return "--";
-        return String.valueOf(x);
+        if (x <= 4096000L) return String.valueOf(x);
+        // S9 等机型用高字节带标记：0x10000032/40/50 = ISO 50/64/80；0x20000000|ISO = 64000..204800。
+        // 低 24 位才是 ISO 数值（之前只取低 16 位，把 0x20013880 解成了 14464 这种超范围乱值）。
+        long low = x & 0x00FFFFFFL;
+        if (low >= 1 && low <= 4096000L) return String.valueOf(low);
+        return "--";
     }
 
     private static String isoLabel(String raw) {
         long w = word(raw);
         if (w < 0) return null;
         if (w == 0xFFFFFFFFL) return "AUTO";
-        if (w == 0 || w > 4096000L) return null;
-        return String.valueOf(w);
+        if (w == 0) return null;
+        String s = isoLabelOf(w);
+        if (s == null || s.isEmpty() || "--".equals(s)) return null;
+        return s;
     }
 
     // ---------------- 查表类 ----------------
@@ -499,6 +513,8 @@ public final class LumixCodes {
         if (t.equals("exposure")) return exposureLabel(raw);
         if (t.equals("whitebalance")) return tableLabel(raw, WB_KEYS, WB_NAMES);
         if (t.equals("photostyle")) return photoStyleLabel(raw);
+        if (t.equals("focusmode")) return focusModeLabel(raw);
+        if (t.equals("drivemode")) return driveModeLabel(raw);
         if (t.equals("aspectratio")) return tableLabel(raw, ASPECT_KEYS, ASPECT_NAMES);
         if (t.equals("lightmetering")) return tableLabel(raw, METERING_KEYS, METERING_NAMES);
         if (t.equals("liveviewsize")) return tableLabel(raw, LVQ_KEYS, LVQ_NAMES);
@@ -512,5 +528,127 @@ public final class LumixCodes {
         long w = word(raw);
         if (w < 0 || w > 0xFFFF) return null;
         return photoStyleLabelOf((int) w);
+    }
+
+    /** 对焦模式（S9 候选：0x0004 / 0x0005 / 0x0003；Q0 当前值同编码）。 */
+    public static String focusModeLabelOf(int v) {
+        switch (v & 0xFFFF) {
+            case 0x0004: return "AFS 单次";
+            case 0x0005: return "AFF 灵活";
+            case 0x0003: return "AFC 连续";
+            case 0x0001: return "MF 手动";
+            case 0x0002: return "AF 辅助";
+            default: return null;
+        }
+    }
+
+    /** 驱动模式（S9 候选：0x0000 单张 / 0x0001 连拍 / 0x0009 预拍 / 0x0004 定时 / 0x0003 包围）。 */
+    public static String driveModeLabelOf(int v) {
+        switch (v & 0xFFFF) {
+            case 0x0000: return "单张";
+            case 0x0001: return "连拍";
+            case 0x0009: return "预拍/连拍";
+            case 0x0004: return "自拍定时";
+            case 0x0003: return "包围曝光";
+            default: return null;
+        }
+    }
+
+    private static String focusModeLabel(String raw) {
+        long w = word(raw);
+        if (w < 0 || w > 0xFFFF) return null;
+        return focusModeLabelOf((int) w);
+    }
+
+    private static String driveModeLabel(String raw) {
+        long w = word(raw);
+        if (w < 0 || w > 0xFFFF) return null;
+        return driveModeLabelOf((int) w);
+    }
+
+    /**
+     * 相机没返回候选（get-setting 超时/被拒）时的内置兜底档位：返回 {values[], labels[]}。
+     * 只覆盖编码已确证的曝光相关项，保证实时取景里点参数永远能弹出可转的拨轮而不是键盘。
+     */
+    public static String[][] fallbackOptions(String type) {
+        String t = norm(type);
+        if (t.equals("iso") || t.equals("sensitivitydb")) return isoFallback();
+        if (t.equals("exposure")) return evFallback();
+        if (t.equals("whitebalance")) return tableOptions(WB_KEYS, WB_NAMES, false);
+        if (t.equals("photostyle")) return tableOptions(PS_KEYS, PS_NAMES, false);
+        if (t.equals("aspectratio")) return tableOptions(ASPECT_KEYS, ASPECT_NAMES, false);
+        if (t.equals("lightmetering")) return tableOptions(METERING_KEYS, METERING_NAMES, false);
+        if (t.equals("liveviewsize")) return tableOptions(LVQ_KEYS, LVQ_NAMES, true);
+        if (t.equals("quality")) return tableOptions(QUALITY_KEYS, QUALITY_NAMES, false);
+        if (t.equals("focusmode")) {
+            return new String[][]{
+                    {"0x0004", "0x0005", "0x0003"},
+                    {"AFS 单次", "AFF 灵活", "AFC 连续"}};
+        }
+        if (t.equals("drivemode")) {
+            return new String[][]{
+                    {"0x0000", "0x0001", "0x0009", "0x0004", "0x0003"},
+                    {"单张", "连拍", "预拍/连拍", "自拍定时", "包围曝光"}};
+        }
+        return null;
+    }
+
+    private static String[][] tableOptions(int[] keys, String[] names, boolean byteHex) {
+        int n = Math.min(keys.length, names.length);
+        String[] values = new String[n];
+        String[] labels = new String[n];
+        for (int i = 0; i < n; i++) {
+            values[i] = byteHex
+                    ? String.format(Locale.US, "0x%02x", keys[i])
+                    : String.format(Locale.US, "0x%04x", keys[i]);
+            labels[i] = names[i];
+        }
+        return new String[][]{values, labels};
+    }
+
+    private static String[][] evFallback() {
+        int lo = -9, hi = 9;
+        String[] values = new String[hi - lo + 1];
+        String[] labels = new String[values.length];
+        for (int i = lo; i <= hi; i++) {
+            int k = i - lo;
+            int w = i < 0 ? (0x8000 | (-i)) : i;
+            values[k] = String.format(Locale.US, "0x%04x", w);
+            labels[k] = formatEv(i);
+        }
+        return new String[][]{values, labels};
+    }
+
+    private static String[][] isoFallback() {
+        long[] isos = {0xFFFFFFFFL, 50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800,
+                1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800,
+                16000, 20000, 25600, 32000, 40000, 51200, 64000, 80000, 102400, 128000,
+                160000, 204800};
+        String[] values = new String[isos.length];
+        String[] labels = new String[isos.length];
+        for (int i = 0; i < isos.length; i++) {
+            long v = isos[i];
+            if (v == 0xFFFFFFFFL) {
+                values[i] = "0xffffffff";
+                labels[i] = "AUTO";
+            } else if (v == 50) {
+                values[i] = "0x10000032";
+                labels[i] = "50";
+            } else if (v == 64) {
+                values[i] = "0x10000040";
+                labels[i] = "64";
+            } else if (v == 80) {
+                values[i] = "0x10000050";
+                labels[i] = "80";
+            } else if (v >= 64000) {
+                // 高感光度候选带 0x20000000 标记（与相机返回的原样格式一致）
+                values[i] = String.format(Locale.US, "0x%08x", 0x20000000L | v);
+                labels[i] = String.valueOf(v);
+            } else {
+                values[i] = String.format(Locale.US, "0x%08x", v);
+                labels[i] = String.valueOf(v);
+            }
+        }
+        return new String[][]{values, labels};
     }
 }

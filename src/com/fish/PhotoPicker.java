@@ -1,6 +1,7 @@
 package com.fish;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -97,8 +98,12 @@ public final class PhotoPicker {
     private boolean rotating;
     private FrameLayout previewBox;
     private ImageView bigPreview;
-    private TextView bigNameTxt, infoTxt;
+    private TextView infoTxt;
+    /** 顶部预览条：当前选中照片文件名 / 大小（三处选片页共用同一组件）。 */
+    private PickerKit.PreviewBar previewBar;
     private final View[] cells = new View[MAX_PHOTOS];
+    /** 每个格子的勾选标记（单选：仅选中项显示）。 */
+    private final TextView[] checkViews = new TextView[MAX_PHOTOS];
     private GridLayout grid;
     private View barView;
     private int cols = COLS;
@@ -163,9 +168,11 @@ public final class PhotoPicker {
             // 用 Configuration.screenWidthDp：DisplayMetrics 的像素宽度在
             // onConfigurationChanged 那一刻可能还停在旧方向，列数就会算错
             int dw = Ui.screenWidthDp(a);
-            if (Ui.sideMode(a)) return dw >= 1000 ? 5 : 4;
-            if (Ui.wide(a)) return 4;
-            return COLS;
+            int padDp = Ui.wide(a) ? PickerKit.PAD_H_WIDE : PickerKit.PAD_H_NARROW;
+            // 横屏双栏时网格只占右半边，按右半边实际可用宽度给列数；
+            // 手机 3 列，折叠屏 / 平板宽屏 5-6 列（与本地相册同一套口径）
+            int avail = Ui.sideMode(a) ? (int) (dw * 0.54f) - padDp * 2 : dw - padDp * 2;
+            return PickerKit.colsForWidthDp(Math.max(0, avail));
         } catch (Throwable t) {
             return COLS;
         }
@@ -201,32 +208,26 @@ public final class PhotoPicker {
         col.addView(barView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        // 顶部预览条：当前选中照片文件名 / 大小（三处选片页共用）
+        final int padH = PickerKit.padH(a);
+        final int padDp = Ui.wide(a) ? PickerKit.PAD_H_WIDE : PickerKit.PAD_H_NARROW;
+        previewBar = PickerKit.previewBar(a);
+        col.addView(previewBar.view, Ui.lpMargin(a, -1, -2, padDp, 0, padDp, Ui.S2));
+
         // 顶部大预览（当前选中项，长边 600）
         previewBox = new FrameLayout(a);
-        previewBox.setBackgroundColor(M3.SURFACE_CONTAINER_LOWEST);
+        previewBox.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_LOWEST, Ui.R_L));
+        previewBox.setClipToOutline(true);
         bigPreview = new ImageView(a);
         bigPreview.setScaleType(ImageView.ScaleType.FIT_CENTER);
         previewBox.addView(bigPreview, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        bigNameTxt = Ui.text(a, "", 13, M3.ON_SURFACE, false);
-        bigNameTxt.setSingleLine(true);
-        bigNameTxt.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        bigNameTxt.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S1));
-        bigNameTxt.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGHEST, Ui.R_M));
-        bigNameTxt.setVisibility(View.GONE);
-        FrameLayout.LayoutParams nlp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM);
-        nlp.leftMargin = Ui.dp(a, Ui.S3);
-        nlp.rightMargin = Ui.dp(a, Ui.S3);
-        nlp.bottomMargin = Ui.dp(a, Ui.S3);
-        previewBox.addView(bigNameTxt, nlp);
 
         // 扫描 / 选中状态
-        infoTxt = Ui.text(a, "正在扫描照片…", 13, M3.ON_SURFACE_VARIANT, false);
+        infoTxt = Ui.text(a, "正在扫描照片…", PickerKit.SP_BODY, M3.ON_SURFACE_VARIANT, false);
         infoTxt.setSingleLine(true);
         infoTxt.setEllipsize(TextUtils.TruncateAt.END);
-        infoTxt.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S2));
+        infoTxt.setPadding(padH, Ui.dp(a, Ui.S2), padH, Ui.dp(a, Ui.S2));
 
         // 缩略图网格（ScrollView + GridLayout 手排）
         ScrollView sc = new ScrollView(a);
@@ -238,9 +239,9 @@ public final class PhotoPicker {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         grid = new GridLayout(a);
-        grid.setColumnCount(COLS);
-        grid.setRowCount(1);
         cols = gridCols();
+        grid.setColumnCount(cols);
+        grid.setRowCount(1);
 
         if (Ui.sideMode(a)) {
             // 横屏且够宽：左大预览 / 右缩略图网格
@@ -249,7 +250,10 @@ public final class PhotoPicker {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.TOP);
             LinearLayout left = Ui.vbox(a);
-            left.addView(previewBox, new LinearLayout.LayoutParams(-1, 0, 1f));
+            left.setPadding(padH, 0, 0, 0);
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, 0, 1f);
+            plp.rightMargin = Ui.dp(a, Ui.S3);
+            left.addView(previewBox, plp);
             LinearLayout right = Ui.vbox(a);
             right.addView(infoTxt, new LinearLayout.LayoutParams(-1, -2));
             right.addView(sc, new LinearLayout.LayoutParams(-1, 0, 1f));
@@ -260,7 +264,10 @@ public final class PhotoPicker {
             // 窄屏：上大预览 / 下缩略图网格
             int ph = (int) (Ui.screenHeightPx(a) * 0.30f);
             ph = Math.max(Ui.dp(a, 180), Math.min(Ui.dp(a, 320), ph));
-            col.addView(previewBox, new LinearLayout.LayoutParams(-1, ph));
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, ph);
+            plp.leftMargin = padH;
+            plp.rightMargin = padH;
+            col.addView(previewBox, plp);
             col.addView(infoTxt, new LinearLayout.LayoutParams(-1, -2));
             col.addView(sc, new LinearLayout.LayoutParams(-1, 0, 1f));
         }
@@ -268,7 +275,7 @@ public final class PhotoPicker {
         // 底部操作条
         LinearLayout bottom = Ui.hbox(a);
         bottom.setBackgroundColor(M3.SURFACE);
-        bottom.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S3));
+        bottom.setPadding(padH, Ui.dp(a, Ui.S2), padH, Ui.dp(a, Ui.S3));
         TextView sys = Ui.button(a, "系统相册", Ui.BTN_GHOST, new View.OnClickListener() {
             @Override public void onClick(View v) { pickSystem(); }
         });
@@ -308,9 +315,6 @@ public final class PhotoPicker {
             rotating = true;
             try {
                 final int scY = scView != null ? scView.getScrollY() : 0;
-                final String bigName = bigNameTxt != null ? bigNameTxt.getText().toString() : "";
-                final boolean bigNameVis = bigNameTxt != null
-                        && bigNameTxt.getVisibility() == View.VISIBLE;
                 final String info = infoTxt != null ? infoTxt.getText().toString() : "";
 
                 root.removeAllViews();
@@ -319,15 +323,9 @@ public final class PhotoPicker {
                 // 照片已经扫完就按新列数重排网格，否则继续显示扫描态
                 if (listLoaded) buildGrid();
 
-                // 选中态 + 文案 + 大预览位图都接回来
-                if (bigNameTxt != null) {
-                    bigNameTxt.setText(bigName);
-                    bigNameTxt.setVisibility(bigNameVis ? View.VISIBLE : View.GONE);
-                }
+                // 选中态 + 文案 + 预览条 + 大预览位图都接回来
                 if (infoTxt != null) infoTxt.setText(info);
-                if (selected >= 0 && selected < cells.length && cells[selected] != null) {
-                    cells[selected].setBackground(borderDrawable(true));
-                }
+                updatePreviewBar();
                 if (bigBmp != null && !bigBmp.isRecycled() && bigPreview != null) {
                     bigPreview.setImageBitmap(bigBmp);
                 }
@@ -395,7 +393,8 @@ public final class PhotoPicker {
             }
             if (b <= 0) b = dimen("navigation_bar_height");
             if (body != null) {
-                body.setPadding(Ui.dp(a, Ui.S4), 0, Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S3) + b);
+                int padH = PickerKit.padH(a);
+                body.setPadding(padH, 0, padH, Ui.dp(a, Ui.S3) + b);
             }
             if (barView != null) {
                 int t = M3.statusBarInset(a);
@@ -480,6 +479,7 @@ public final class PhotoPicker {
     private void buildGrid() {
         if (body != null) body.removeAllViews();
         if (photos.isEmpty()) {
+            updatePreviewBar();
             // 空态：给出明确出口（去系统相册挑一张）
             if (body != null) {
                 body.addView(Ui.empty(a, M3Icon.PHOTO, "没找到照片",
@@ -491,21 +491,21 @@ public final class PhotoPicker {
             return;
         }
         grid.setColumnCount(cols);
+        int gap = Ui.dp(a, PickerKit.GRID_GAP);
+        int padH = PickerKit.padH(a);
         int screenW = Ui.screenWidthPx(a);
-        int availW = Ui.sideMode(a) ? (int) (screenW * 0.54f) : screenW;
-        int cellW = Math.max(Ui.dp(a, 90), (availW - Ui.dp(a, Ui.S4) * 2) / cols);
-        int imgH = (int) (cellW * 0.74f);
+        int availW = (Ui.sideMode(a) ? (int) (screenW * 0.54f) : screenW) - padH * 2;
+        // 正方形卡片：格子高度 = 格子宽度（列宽按可用宽度与间距反推）
+        int cellW = Math.max(Ui.dp(a, 72), (availW - gap * (cols - 1)) / cols);
         int rowCount = (photos.size() + cols - 1) / cols;
         grid.setRowCount(Math.max(1, rowCount));
-        SimpleDateFormat fmt = new SimpleDateFormat("MM-dd HH:mm", Locale.US);
         for (int i = 0; i < photos.size(); i++) {
             final int idx = i;
             final File f = photos.get(i);
-            LinearLayout cell = Ui.vbox(a);
+            FrameLayout cell = new FrameLayout(a);
             cell.setClickable(true);
             cell.setFocusable(true);
-            cell.setPadding(Ui.dp(a, 2), Ui.dp(a, 2), Ui.dp(a, 2), Ui.dp(a, 2));
-            cell.setBackground(borderDrawable(false));
+            cell.setClipToOutline(true);
 
             ImageView iv = new ImageView(a);
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -514,16 +514,17 @@ public final class PhotoPicker {
             if (cellBmps[i] != null && !cellBmps[i].isRecycled()) {
                 try { iv.setImageBitmap(cellBmps[i]); } catch (Throwable ignored) { }
             }
-            cell.addView(iv, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, imgH));
+            cell.addView(iv, new FrameLayout.LayoutParams(-1, -1));
 
-            TextView cap = Ui.text(a, f.getName() + " · " + fmt.format(new Date(f.lastModified())),
-                    11, M3.TEXT_3, false);
-            cap.setSingleLine(true);
-            cap.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-            cap.setPadding(Ui.dp(a, 2), Ui.dp(a, 2), Ui.dp(a, 2), 0);
-            cell.addView(cap, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            // 底部文件名 + 时间（统一遮罩文字条）
+            LinearLayout cap = PickerKit.captionBar(a, f.getName(),
+                    PickerKit.timeText(f.lastModified()));
+            cell.addView(cap, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+
+            // 左上角勾选标记（单选：只有选中项显示 + 高亮描边）
+            TextView check = PickerKit.addCheck(cell);
+            checkViews[i] = check;
+            PickerKit.applyTileState(cell, selected == i, false, check);
 
             cell.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { select(idx, false); }
@@ -533,22 +534,16 @@ public final class PhotoPicker {
             GridLayout.LayoutParams lp = new GridLayout.LayoutParams(
                     GridLayout.spec(i / cols), GridLayout.spec(i % cols, 1f));
             lp.width = 0;
-            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            lp.height = cellW;
+            lp.rightMargin = (i % cols == cols - 1) ? 0 : gap;
+            lp.bottomMargin = gap;
             grid.addView(cell, lp);
         }
         if (body != null) {
             body.addView(grid, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
-    }
-
-    private GradientDrawable borderDrawable(boolean sel) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(sel ? M3.PRIMARY_CONTAINER : M3.SURFACE_CONTAINER);
-        g.setCornerRadius(Ui.dp(a, Ui.R_M));
-        if (sel) g.setStroke(Math.max(2, Ui.dp(a, 1.5f)), M3.PRIMARY);
-        else g.setStroke(Math.max(1, Ui.dp(a, 1)), M3.OUTLINE_VARIANT);
-        return g;
+        updatePreviewBar();
     }
 
     /** 后台串行解码缩略图（缓存到 files 目录），逐张 post 到 UI */
@@ -626,19 +621,31 @@ public final class PhotoPicker {
 
     // ================= 选中 / 大预览 =================
 
+    /** 套用某个格子的选中态（高亮描边 + 勾选标记）。 */
+    private void applyCellState(int idx, boolean sel) {
+        if (idx < 0 || idx >= cells.length || cells[idx] == null) return;
+        PickerKit.applyTileState(cells[idx], sel, false, checkViews[idx]);
+    }
+
+    /** 刷新顶部预览条：当前选中照片文件名 / 大小。 */
+    private void updatePreviewBar() {
+        if (previewBar == null) return;
+        if (selected >= 0 && selected < photos.size()) {
+            File f = photos.get(selected);
+            previewBar.set(f.getName(), PickerKit.sizeText(f.length()));
+        } else {
+            previewBar.set("未选择照片", "");
+        }
+    }
+
     private void select(int idx, boolean first) {
         if (idx < 0 || idx >= photos.size()) return;
         int old = selected;
         selected = idx;
-        if (old >= 0 && old < cells.length && cells[old] != null) {
-            cells[old].setBackground(borderDrawable(false));
-        }
-        if (selected < cells.length && cells[selected] != null) {
-            cells[selected].setBackground(borderDrawable(true));
-        }
+        applyCellState(old, false);
+        applyCellState(selected, true);
         final File f = photos.get(idx);
-        bigNameTxt.setText(f.getName() + " · " + (f.length() / 1024) + "KB");
-        bigNameTxt.setVisibility(View.VISIBLE);
+        updatePreviewBar();
         if (infoTxt != null && !first) {
             infoTxt.setText("已选第 " + (idx + 1) + " / " + photos.size() + " 张：" + f.getName());
         }
@@ -763,5 +770,211 @@ public final class PhotoPicker {
                 for (int i = 0; i < g.getChildCount(); i++) noBars(g.getChildAt(i));
             }
         } catch (Throwable ignored) { }
+    }
+
+    /**
+     * 选片页统一视觉（本机相册 / 专业调色 / 相机图库共用同一套 token 与组件）。
+     *
+     * <p>尺寸 / 圆角 / 字号 / 配色全部引用 {@link Ui} 与 {@link M3} 的刻度，不另起一套：
+     * 顶部预览条（当前照片文件名 + 大小）、正方形圆角缩略图卡片（底部文件名 + 时间）、
+     * 选中态高亮描边 + 左上角勾选标记、自适应网格列数。</p>
+     */
+    public static final class PickerKit {
+        private PickerKit() { }
+
+        // ---- 共用 token（全部来自 Ui / M3） ----
+        /** 手机左右边距 16dp。 */
+        public static final int PAD_H_NARROW = Ui.S4;
+        /** 平板 / 折叠屏宽屏左右边距 24dp。 */
+        public static final int PAD_H_WIDE = Ui.S6;
+        /** 网格间距 8dp。 */
+        public static final int GRID_GAP = Ui.S2;
+        /** 缩略图卡片圆角 12dp。 */
+        public static final int TILE_RADIUS = Ui.R_M;
+        /** 预览条 / 操作条圆角 12dp。 */
+        public static final int BAR_RADIUS = Ui.R_M;
+        /** 勾选标记直径 22dp。 */
+        public static final int CHECK_SIZE = 22;
+        /** 顶部预览条高度 48dp。 */
+        public static final int PREVIEW_BAR_H = 48;
+        /** 页面标题字号（与 Ui.appBar 一致）。 */
+        public static final float SP_TITLE = 20f;
+        /** 预览条主文案 / 页面说明字号。 */
+        public static final float SP_BODY = 13f;
+        /** 预览条大小 / 辅助文字字号。 */
+        public static final float SP_META = 12f;
+        /** 缩略图文件名字号。 */
+        public static final float SP_CAPTION = 11f;
+        /** 缩略图时间字号。 */
+        public static final float SP_TIME = 10f;
+
+        /** 页面左右留白（px）：窄屏 16dp、宽屏 24dp，与 Ui.scaffold 同口径。 */
+        public static int padH(Context c) {
+            return Ui.dp(c, Ui.wide(c) ? PAD_H_WIDE : PAD_H_NARROW);
+        }
+
+        /** 按可用宽度（dp）给网格列数：手机 3 列，折叠屏 5 列，平板 / 宽屏 6 列。 */
+        public static int colsForWidthDp(int widthDp) {
+            if (widthDp >= 720) return 6;
+            if (widthDp >= 520) return 5;
+            return 3;
+        }
+
+        /** 按容器可用像素宽度算列数（密度取自 Configuration.densityDpi，旋转时不滞后）。 */
+        public static int colsForAvailPx(Context c, int availPx) {
+            try {
+                float d = c.getResources().getConfiguration().densityDpi / 160f;
+                if (d <= 0f) d = c.getResources().getDisplayMetrics().density;
+                if (d <= 0f) d = 2f;
+                return colsForWidthDp((int) (availPx / d + 0.5f));
+            } catch (Throwable t) {
+                return 3;
+            }
+        }
+
+        /** 文件大小文案：统一 KB / MB / GB；未知大小返回「—」。 */
+        public static String sizeText(long bytes) {
+            if (bytes <= 0) return "—";
+            if (bytes >= 1073741824L) return String.format(Locale.US, "%.1f GB", bytes / 1073741824.0);
+            if (bytes >= 1048576L) return String.format(Locale.US, "%.1f MB", bytes / 1048576.0);
+            return Math.max(1L, bytes / 1024L) + " KB";
+        }
+
+        /** 缩略图时间文案：MM-dd HH:mm。 */
+        public static String timeText(long lastModified) {
+            return new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(lastModified));
+        }
+
+        /** 圆角卡片底：未选中细描边，选中高亮描边（M3.PRIMARY）。 */
+        public static GradientDrawable tileBg(Context c, boolean selected) {
+            GradientDrawable g = new GradientDrawable();
+            g.setColor(selected ? M3.PRIMARY_CONTAINER : M3.SURFACE_CONTAINER_HIGH);
+            g.setCornerRadius(Ui.dp(c, TILE_RADIUS));
+            if (selected) g.setStroke(Math.max(2, Ui.dp(c, 1.5f)), M3.PRIMARY);
+            else g.setStroke(Math.max(1, Ui.dp(c, 1)), M3.OUTLINE_VARIANT);
+            return g;
+        }
+
+        /** 勾选标记：左上角圆形徽标（选中近白实心 + ✓，未选中半透明底 + 细描边）。 */
+        public static TextView newCheck(Context c) {
+            TextView v = Ui.text(c, "", 10, M3.ON_SURFACE, true);
+            v.setGravity(Gravity.CENTER);
+            v.setClickable(false);
+            v.setFocusable(false);
+            paintCheck(v, false);
+            v.setVisibility(View.GONE);
+            return v;
+        }
+
+        /** 重画勾选标记（只改标记本身，不碰卡片底）。 */
+        public static void paintCheck(TextView v, boolean on) {
+            if (v == null) return;
+            GradientDrawable g = new GradientDrawable();
+            g.setShape(GradientDrawable.OVAL);
+            if (on) {
+                g.setColor(M3.PRIMARY);
+                g.setStroke(Math.max(1, Ui.dp(v.getContext(), 1)), M3.PRIMARY);
+                v.setText("✓");
+                v.setTextColor(M3.ON_PRIMARY);
+            } else {
+                g.setColor(Ui.alpha(M3.SURFACE_CONTAINER_HIGHEST, 0.82f));
+                g.setStroke(Math.max(1, Ui.dp(v.getContext(), 1)), M3.OUTLINE);
+                v.setText("");
+                v.setTextColor(M3.ON_SURFACE);
+            }
+            v.setBackground(g);
+        }
+
+        /**
+         * 套用缩略图选中态：圆角高亮描边 + 勾选标记显隐。
+         *
+         * @param showCheck 多选模式下所有卡片都显示空心圈；单选模式只显示选中项
+         */
+        public static void applyTileState(View tile, boolean selected, boolean showCheck, TextView check) {
+            if (tile != null) {
+                tile.setBackground(tileBg(tile.getContext(), selected));
+                tile.setClipToOutline(true);
+            }
+            if (check != null) {
+                check.setVisibility((showCheck || selected) ? View.VISIBLE : View.GONE);
+                paintCheck(check, selected);
+            }
+        }
+
+        /** 把统一勾选标记加到卡片左上角，返回该标记。 */
+        public static TextView addCheck(FrameLayout tile) {
+            Context c = tile.getContext();
+            TextView check = newCheck(c);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    Ui.dp(c, CHECK_SIZE), Ui.dp(c, CHECK_SIZE), Gravity.TOP | Gravity.START);
+            int m = Ui.dp(c, Ui.S2);
+            lp.topMargin = m;
+            lp.leftMargin = m;
+            tile.addView(check, lp);
+            return check;
+        }
+
+        /** 缩略图底部遮罩文字条：文件名 + 时间（两行，统一字号 / 配色 / 渐变底）。 */
+        public static LinearLayout captionBar(Context c, String name, String time) {
+            LinearLayout box = Ui.vbox(c);
+            GradientDrawable shade = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{0x00000000, Ui.alpha(M3.BG, 0.82f)});
+            box.setBackground(shade);
+            int h = Ui.dp(c, Ui.S2);
+            int v = Ui.dp(c, Ui.S1);
+            box.setPadding(h, v, h, v);
+            TextView n = Ui.text(c, name == null ? "" : name, SP_CAPTION, M3.ON_SURFACE, true);
+            n.setSingleLine(true);
+            n.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            box.addView(n, new LinearLayout.LayoutParams(-1, -2));
+            TextView t = Ui.text(c, time == null ? "" : time, SP_TIME, M3.ON_SURFACE_VARIANT, false);
+            t.setSingleLine(true);
+            t.setEllipsize(TextUtils.TruncateAt.END);
+            box.addView(t, new LinearLayout.LayoutParams(-1, -2));
+            return box;
+        }
+
+        /** 顶部预览条：当前选中照片文件名 + 大小。 */
+        public static final class PreviewBar {
+            public final LinearLayout view;
+            public final TextView name;
+            public final TextView meta;
+            PreviewBar(LinearLayout v, TextView n, TextView m) {
+                view = v;
+                name = n;
+                meta = m;
+            }
+            public void set(String n, String m) {
+                name.setText(n == null ? "" : n);
+                meta.setText(m == null ? "" : m);
+            }
+            public String name() { return name.getText().toString(); }
+            public String meta() { return meta.getText().toString(); }
+        }
+
+        /** 构建统一顶部预览条（高度 48dp、圆角 12dp、深灰底 + 细描边）。 */
+        public static PreviewBar previewBar(Context c) {
+            LinearLayout bar = Ui.hbox(c);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(M3.SURFACE_CONTAINER);
+            bg.setCornerRadius(Ui.dp(c, BAR_RADIUS));
+            bg.setStroke(Math.max(1, Ui.dp(c, 1)), M3.OUTLINE_VARIANT);
+            bar.setBackground(bg);
+            bar.setMinimumHeight(Ui.dp(c, PREVIEW_BAR_H));
+            int h = Ui.dp(c, Ui.S3);
+            int v = Ui.dp(c, Ui.S2);
+            bar.setPadding(h, v, h, v);
+            TextView n = Ui.text(c, "未选择照片", SP_BODY, M3.ON_SURFACE, true);
+            n.setSingleLine(true);
+            n.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            bar.addView(n, new LinearLayout.LayoutParams(0, -2, 1f));
+            TextView m = Ui.text(c, "", SP_META, M3.ON_SURFACE_VARIANT, false);
+            m.setSingleLine(true);
+            m.setGravity(Gravity.END);
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-2, -2);
+            mlp.leftMargin = Ui.dp(c, Ui.S2);
+            bar.addView(m, mlp);
+            return new PreviewBar(bar, n, m);
+        }
     }
 }

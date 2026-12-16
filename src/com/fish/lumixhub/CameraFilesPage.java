@@ -18,6 +18,7 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import com.fish.NativeRes;
+import com.fish.PhotoPicker;
 import com.fish.lumixhub.wifi.CamFile;
 import com.fish.lumixhub.wifi.LumixCam;
 
@@ -49,6 +50,8 @@ public final class CameraFilesPage {
     private LumixCam cam;
     private CamGallery gallery;
     private TextView statusTv;
+    /** 顶部预览条：当前下载 / 最近操作的照片文件名 + 大小（与另两处选片页共用）。 */
+    private PhotoPicker.PickerKit.PreviewBar previewBar;
     private LinearLayout emptyBox;
     private LinearLayout loadingBox;
     private LinearLayout progressBox;
@@ -124,6 +127,10 @@ public final class CameraFilesPage {
 
     public static void open(Activity act) {
         if (act == null) return;
+        if (WifiPage.isTransferring()) {
+            UiDialog.snack(act, "相机正在连接或传照片，稍后再打开相册");
+            return;
+        }
         Diag.log("wifi", "手动相册打开：仅此时读取完整图库");
         LumixCam.manualGalleryOpen = true;
         try {
@@ -194,9 +201,17 @@ public final class CameraFilesPage {
         });
         root.addView(bar.view, new LinearLayout.LayoutParams(-1, -2));
 
-        // ★ 方向看 Ui.landscape()：主力平板竖屏也有 800dp，Ui.wide() 在竖屏同样为 true，
-        //   竖屏却照宽屏留 24dp 边距，白白少了两三张缩略图的宽度。
-        final int pad = Ui.dp(a, Ui.landscape(a) ? Ui.S6 : Ui.S4);
+        // 左右留白与「本机相册 / 专业调色」同一套口径：窄屏 16dp、宽屏 24dp
+        final int pad = PhotoPicker.PickerKit.padH(a);
+
+        // 顶部预览条：与另两处选片页共用（当前操作 / 最近下载的照片文件名 + 大小）
+        previewBar = PhotoPicker.PickerKit.previewBar(a);
+        previewBar.set("未选择照片", "");
+        LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(-1, -2);
+        pblp.leftMargin = pad;
+        pblp.rightMargin = pad;
+        pblp.topMargin = Ui.dp(a, Ui.S2);
+        root.addView(previewBar.view, pblp);
 
         // 控制卡：下载格式（分段控件）+ 手动合成入口（原来挤在顶栏第二行）
         LinearLayout ctrl = Ui.card(a);
@@ -358,11 +373,14 @@ public final class CameraFilesPage {
             final boolean boxVis = progressBox != null && progressBox.getVisibility() == View.VISIBLE;
             final boolean cancelVis = cancelBatchTv != null && cancelBatchTv.getVisibility() == View.VISIBLE;
             final String status = statusTv == null ? "" : statusTv.getText().toString();
+            final String pvName = previewBar == null ? "" : previewBar.name();
+            final String pvMeta = previewBar == null ? "" : previewBar.meta();
 
             root.removeAllViews();
             build(false);
 
             // ---- 数据接回去 ----
+            if (previewBar != null && pvName.length() > 0) previewBar.set(pvName, pvMeta);
             if (gallery != null) {
                 gallery.setCam(cam);
                 gallery.view().setVisibility(galVis ? View.VISIBLE : View.GONE);
@@ -408,6 +426,7 @@ public final class CameraFilesPage {
             emptyBox.setVisibility(View.VISIBLE);
             loadingBox.setVisibility(View.GONE);
             statusTv.setText("未连接相机");
+            if (previewBar != null) previewBar.set("未选择照片", "相机未连接");
             return;
         }
         gallery.setCam(cam);
@@ -432,6 +451,7 @@ public final class CameraFilesPage {
             emptyBox.setVisibility(View.VISIBLE);
             loadingBox.setVisibility(View.GONE);
             statusTv.setText("未连接相机");
+            if (previewBar != null) previewBar.set("未选择照片", "相机未连接");
             return;
         }
         if (busy) return;
@@ -446,6 +466,7 @@ public final class CameraFilesPage {
         emptyBox.setVisibility(View.GONE);
         loadingBox.setVisibility(View.VISIBLE);
         statusTv.setText("正在读取相机…");
+        if (previewBar != null) previewBar.set("正在读取相机图库…", "");
         worker.execute(new Runnable() {
             @Override public void run() {
                 try {
@@ -464,6 +485,7 @@ public final class CameraFilesPage {
                             loadingBox.setVisibility(View.GONE);
                             statusTv.setText(list.size() + " 张 · " + (cam.model == null ? "" : cam.model)
                                     + " · 退出相册后自动恢复拍摄");
+                            if (previewBar != null) previewBar.set("未选择照片", "共 " + list.size() + " 张");
                         }
                     });
                 } catch (Throwable t) {
@@ -473,6 +495,7 @@ public final class CameraFilesPage {
                             loadingBox.setVisibility(View.GONE);
                             gallery.view().setVisibility(View.VISIBLE);
                             statusTv.setText("读取失败：" + t.getMessage() + "（回相机页检查连接）");
+                            if (previewBar != null) previewBar.set("读取失败", "");
                         }
                     });
                 } finally {
@@ -554,6 +577,20 @@ public final class CameraFilesPage {
         if (list == null || list.isEmpty() || busy) return;
         busy = true;
         currentBatch = list;
+        if (previewBar != null) {
+            CamFile first = list.get(0);
+            long total = 0;
+            for (CamFile f : list) {
+                if (f != null) total += Math.max(0L, f.size);
+            }
+            if (first != null) {
+                String meta = list.size() > 1
+                        ? ("已选 " + list.size() + " 张"
+                            + (total > 0 ? " · " + PhotoPicker.PickerKit.sizeText(total) : ""))
+                        : PhotoPicker.PickerKit.sizeText(first.size);
+                previewBar.set(first.name, meta);
+            }
+        }
         batchTotal = list.size();
         batchIndex = 0;
         overallFloor = 0;
@@ -754,6 +791,9 @@ public final class CameraFilesPage {
         if (list == null || list.size() < 2 || busy) return;
         busy = true;
         batchTotal = list.size();
+        if (previewBar != null && list.get(0) != null) {
+            previewBar.set(list.get(0).name, "已选 " + list.size() + " 张 · 准备合成");
+        }
         batchIndex = 0;
         overallFloor = 0;
         overallPct = 0;
@@ -876,6 +916,10 @@ public final class CameraFilesPage {
         fileFraction = 0;
         progressKnown = false;
         long plan = plannedSize(f, raw);
+        if (previewBar != null) {
+            previewBar.set(f.name, PhotoPicker.PickerKit.sizeText(plan > 0 ? plan : f.size)
+                    + (raw ? " · RAW" : " · JPG"));
+        }
         fileByteMode = plan > 0;
         fileTotalBytes = plan > 0 ? plan : -1;
         worker.execute(new Runnable() {

@@ -103,6 +103,15 @@ public class MainActivity extends Activity {
         Diag.init(this);
         applySystemBars();
         try { HdrBoot.start(this); } catch (Throwable ignored) { }
+        // 本版本首次启动：自动传输后的「自动 HDR 合成」「自动美颜」默认打开一次（之后尊重两页各自的开关）
+        try {
+            android.content.SharedPreferences ap = getSharedPreferences("darkroom_auto_post", MODE_PRIVATE);
+            if (!ap.getBoolean("defaults_v1", false)) {
+                ap.edit().putBoolean("defaults_v1", true).apply();
+                HdrBoot.setAutoMerge(this, true);
+                com.fish.lumixhdr.BeautyAuto.setEnabled(this, true);
+            }
+        } catch (Throwable ignored) { }
 
         live = this;
         counter = Executors.newSingleThreadExecutor();
@@ -342,9 +351,15 @@ public class MainActivity extends Activity {
         logoWrap.addView(logo, new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
         rail.addView(logoWrap, Ui.lpMargin(this, -1, -2, 0, Ui.S4, 0, Ui.S5));
 
+        // 矮窗口（横屏手机/折叠屏半折）下导航项不能被裁掉：中间这块放进可滚动容器
+        ScrollView navScroll = new ScrollView(this);
+        navScroll.setVerticalScrollBarEnabled(false);
+        navScroll.setClipToPadding(false);
+        navScroll.setFillViewport(true);
         LinearLayout items = Ui.vbox(this);
         items.setGravity(Gravity.CENTER_HORIZONTAL);
-        rail.addView(items, new LinearLayout.LayoutParams(-1, 0, 1f));
+        navScroll.addView(items, new ScrollView.LayoutParams(-1, -2));
+        rail.addView(navScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
 
         navItems = buildNavItems();
         for (int i = 0; i < navItems.length; i++) {
@@ -1047,8 +1062,10 @@ public class MainActivity extends Activity {
         // 传输
         boolean transferring = false;
         try { transferring = WifiPage.isTransferring(); } catch (Throwable ignored) { }
+        boolean autoOn = false;
+        try { autoOn = AppSettings.autoTransfer(); } catch (Throwable ignored) { }
         rowTransfer.set(transferring ? Ui.TONE_WARN : Ui.TONE_NEUTRAL,
-                transferring ? "传输中…" : (wifiOn ? "空闲 · 手动下载" : "空闲"));
+                transferring ? "传输中…" : (wifiOn ? (autoOn ? "空闲 · 自动传输" : "空闲 · 手动下载") : "空闲"));
     }
 
     private void refreshGalleryCount() {

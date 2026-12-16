@@ -20,6 +20,7 @@ import android.widget.TextView;
 
 import com.fish.BeautyPage;
 import com.fish.HdrPage;
+import com.fish.PhotoPicker;
 import com.fish.lumixhdr.EmbeddedJpeg;
 import com.fish.lumixhub.wifi.LumixCam;
 
@@ -77,6 +78,14 @@ public final class LocalGallery {
     // 多选（和相机相册同一套外观：长按进入、点选、顶部操作条）
     private final LinearLayout selectionBar;
     private final TextView selectionTv;
+    /** 顶部预览条：当前（最后点选 / 打开）照片文件名 + 大小（与另两处选片页共用）。 */
+    private final PhotoPicker.PickerKit.PreviewBar previewBar;
+    /** 选择 / 取消入口按钮。 */
+    private final TextView selBtn;
+    /** 主操作按钮：合成所选 (N)。 */
+    private final TextView composeBtn;
+    /** 预览条当前展示的文件。 */
+    private File focusFile;
     private final java.util.Set<String> selectedPaths = new java.util.LinkedHashSet<>();
     private final Map<String, TextView> checks = new java.util.LinkedHashMap<>();
     private boolean selecting;
@@ -101,18 +110,22 @@ public final class LocalGallery {
         root = new LinearLayout(a);
         root.setOrientation(LinearLayout.VERTICAL);
 
+        // 顶部预览条：当前照片文件名 + 大小（与专业调色 / 相机图库同一套组件）
+        previewBar = PhotoPicker.PickerKit.previewBar(a);
+        root.addView(previewBar.view, Ui.lpMargin(a, -1, -2, 0, 0, 0, Ui.S2));
+
         // 头部：数量 + 选择入口
         LinearLayout top = Ui.hbox(a);
         countTv = Ui.caption(a, "0 张");
         top.addView(countTv, new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView selBtn = Ui.textAction(a, "选择", new View.OnClickListener() {
+        selBtn = Ui.textAction(a, "选择", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (selecting) exitSelection(); else enterSelection();
             }
         });
         selBtn.setMinHeight(Ui.dp(a, Ui.TOUCH));
         top.addView(selBtn, new LinearLayout.LayoutParams(-2, -2));
-        root.addView(top, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        root.addView(top, Ui.lpMargin(a, -1, -2, 0, 0, 0, 0));
 
         chipRow = new LinearLayout(a);
         chipRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -122,12 +135,13 @@ public final class LocalGallery {
         hintTv = Ui.caption(a, "Pictures/LumixHub · 长按照片可多选");
         root.addView(hintTv, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
+        // 多选操作条：与选片页操作条同一套 token；主按钮带已选数量
         selectionBar = Ui.card(a, M3.SURFACE_CONTAINER_HIGH, Ui.R_M, Ui.S3);
         selectionBar.setOrientation(LinearLayout.VERTICAL);
         selectionBar.setVisibility(View.GONE);
 
         LinearLayout selLine = Ui.hbox(a);
-        selectionTv = Ui.text(a, "已选 0", 13, M3.ON_SURFACE, true);
+        selectionTv = Ui.text(a, "已选 0", PhotoPicker.PickerKit.SP_BODY, M3.ON_SURFACE, true);
         selLine.addView(selectionTv, new LinearLayout.LayoutParams(0, -2, 1f));
         selLine.addView(action("取消", new View.OnClickListener() {
             @Override public void onClick(View v) { exitSelection(); }
@@ -135,15 +149,16 @@ public final class LocalGallery {
         selectionBar.addView(selLine, new LinearLayout.LayoutParams(-1, -2));
 
         LinearLayout selRow = Ui.hbox(a);
-        addEq(selRow, action("全选", new View.OnClickListener() {
+        addEq(selRow, Ui.button(a, "全选", Ui.BTN_GHOST, new View.OnClickListener() {
             @Override public void onClick(View v) { selectAllVisible(); }
         }), true);
-        addEq(selRow, action("今天", new View.OnClickListener() {
+        addEq(selRow, Ui.button(a, "今天", Ui.BTN_GHOST, new View.OnClickListener() {
             @Override public void onClick(View v) { selectTodayOnly(); }
         }), false);
-        addEq(selRow, action("合成所选", new View.OnClickListener() {
+        composeBtn = Ui.button(a, "合成所选", Ui.BTN_PRIMARY, new View.OnClickListener() {
             @Override public void onClick(View v) { composeSelected(); }
-        }), false);
+        });
+        addEq(selRow, composeBtn, false);
         selectionBar.addView(selRow, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         root.addView(selectionBar, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
 
@@ -301,6 +316,8 @@ public final class LocalGallery {
         for (File f : list) size += f.length();
         countTv.setText(list.size() + " 张" + (size > 0 ? " · " + fmtSize(size) : ""));
         emptyBox.setVisibility(list.isEmpty() ? View.VISIBLE : View.GONE);
+        ensureFocus(list);
+        updatePreviewBar();
         if (list.isEmpty()) return;
 
         Map<String, List<File>> groups = new LinkedHashMap<>();
@@ -314,7 +331,7 @@ public final class LocalGallery {
         int avail = availableWidth();
         int cols = columnsFor(avail);
         lastCols = cols;
-        int gap = Ui.dp(a, Ui.S2);
+        int gap = Ui.dp(a, PhotoPicker.PickerKit.GRID_GAP);
         int cell = (avail - gap * (cols - 1)) / cols;
         if (cell < Ui.dp(a, 64)) cell = Ui.dp(a, 64);
 
@@ -428,70 +445,41 @@ public final class LocalGallery {
      * 所以一行正好铺满可用宽度，右侧不留白，也不会横向溢出。
      */
     private int columnsFor(int availPx) {
-        float density = density();
-        if (density <= 0f) density = 2f;
-        int availDp = (int) (availPx / density);
-        int target = gridTargetDp();
-        int gapDp = Ui.S2;
-        int cols = (availDp + gapDp) / (target + gapDp);
-        if (cols < 2) cols = 2;
-        if (cols > 8) cols = 8;
-        return cols;
-    }
-
-    /**
-     * 网格单元的目标边长（dp）。
-     *
-     * <p>★ 不能用 {@code Ui.wide()} 判：主力平板竖屏就有 800dp，{@code wide()} 在竖屏
-     * 同样返回 true，竖屏会照宽屏的目标排，格子偏大、一行放不下几张。方向一律看
-     * {@link Ui#landscape}：横屏格子大一点看得清，竖屏格子小一点排得多。</p>
-     */
-    private int gridTargetDp() {
-        return Ui.landscape(a) ? 150 : 110;
+        // 与专业调色 / 相机图库同一套列数口径：手机 3 列，折叠屏 5 列，平板 / 宽屏 6 列
+        return PhotoPicker.PickerKit.colsForAvailPx(a, availPx);
     }
 
     private View cell(final File f, int size) {
-        FrameLayout box = new FrameLayout(a);
-        box.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGH, Ui.R_S));
+        final FrameLayout box = new FrameLayout(a);
         box.setClipToOutline(true);
 
         final ImageView iv = new ImageView(a);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         box.addView(iv, new FrameLayout.LayoutParams(-1, -1));
 
-        final TextView ph = Ui.text(a, isRaw(f) ? "RAW" : "···", 11, M3.ON_SURFACE_VARIANT, true);
+        final TextView ph = Ui.text(a, isRaw(f) ? "RAW" : "···",
+                PhotoPicker.PickerKit.SP_CAPTION, M3.ON_SURFACE_VARIANT, true);
         ph.setGravity(Gravity.CENTER);
         box.addView(ph, new FrameLayout.LayoutParams(-1, -1));
 
-        TextView name = Ui.text(a, f.getName(), 10, M3.ON_SURFACE, false);
-        name.setSingleLine(true);
-        name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        name.setPadding(Ui.dp(a, 6), Ui.dp(a, 4), Ui.dp(a, 6), Ui.dp(a, 4));
-        GradientDrawable shade = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x00000000, 0xB3000000});
-        name.setBackground(shade);
-        box.addView(name, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        // 底部：文件名 + 时间（与专业调色 / 相机图库同一套遮罩文字条）
+        LinearLayout cap = PhotoPicker.PickerKit.captionBar(a, f.getName(),
+                PhotoPicker.PickerKit.timeText(f.lastModified()));
+        box.addView(cap, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
 
         if (isRaw(f)) {
             TextView raw = Ui.badge(a, "RAW", Ui.TONE_NEUTRAL);
             FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-            rlp.topMargin = Ui.dp(a, 5);
-            rlp.rightMargin = Ui.dp(a, 5);
+            rlp.topMargin = Ui.dp(a, Ui.S2);
+            rlp.rightMargin = Ui.dp(a, Ui.S2);
             box.addView(raw, rlp);
         }
 
-        // 多选勾选圈（和相机相册一致：左上角圆点）
+        // 勾选标记（左上角圆点，选中高亮描边；与专业调色 / 相机图库一致）
         final String pathKey = f.getAbsolutePath();
-        final TextView check = Ui.text(a, "", 10, M3.ON_PRIMARY, true);
-        check.setGravity(Gravity.CENTER);
-        check.setVisibility(selecting ? View.VISIBLE : View.GONE);
-        paintCheck(check, selectedPaths.contains(pathKey));
-        FrameLayout.LayoutParams chlp = new FrameLayout.LayoutParams(
-                Ui.dp(a, 20), Ui.dp(a, 20), Gravity.TOP | Gravity.START);
-        chlp.topMargin = Ui.dp(a, 6);
-        chlp.leftMargin = Ui.dp(a, 6);
-        box.addView(check, chlp);
+        final TextView check = PhotoPicker.PickerKit.addCheck(box);
         checks.put(pathKey, check);
+        PhotoPicker.PickerKit.applyTileState(box, selectedPaths.contains(pathKey), selecting, check);
 
         box.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -511,6 +499,35 @@ public final class LocalGallery {
         return box;
     }
 
+    /** 预览条当前文件：优先保留仍在列表里的 focusFile，其次第一张已选，最后第一张。 */
+    private void ensureFocus(List<File> list) {
+        if (focusFile != null) {
+            String cur = focusFile.getAbsolutePath();
+            for (File f : list) {
+                if (f.getAbsolutePath().equals(cur)) return;
+            }
+        }
+        if (!selectedPaths.isEmpty()) {
+            String first = selectedPaths.iterator().next();
+            for (File f : list) {
+                if (f.getAbsolutePath().equals(first)) { focusFile = f; return; }
+            }
+        }
+        focusFile = list.isEmpty() ? null : list.get(0);
+    }
+
+    /** 刷新顶部预览条：当前照片文件名 + 大小。 */
+    private void updatePreviewBar() {
+        if (previewBar == null) return;
+        if (focusFile != null && focusFile.exists()) {
+            previewBar.set(focusFile.getName(), PhotoPicker.PickerKit.sizeText(focusFile.length()));
+        } else if (!all.isEmpty()) {
+            previewBar.set("未选择照片", "共 " + filtered().size() + " 张");
+        } else {
+            previewBar.set("未选择照片", "");
+        }
+    }
+
     // ---------------- 多选 + 合成所选 ----------------
 
     private void enterSelection() {
@@ -518,6 +535,7 @@ public final class LocalGallery {
         selectedPaths.clear();
         selectionBar.setVisibility(View.VISIBLE);
         hintTv.setVisibility(View.GONE);
+        if (selBtn != null) selBtn.setText("取消");
         updateSelectionUi();
         rebuild();
     }
@@ -565,29 +583,30 @@ public final class LocalGallery {
         checks.clear();
         selectionBar.setVisibility(View.GONE);
         hintTv.setVisibility(View.VISIBLE);
+        if (selBtn != null) selBtn.setText("选择");
+        updateSelectionUi();
         rebuild();
     }
 
     private void toggleSelection(File f, TextView check) {
         String k = f.getAbsolutePath();
         if (!selectedPaths.remove(k)) selectedPaths.add(k);
+        focusFile = f;
         paintCheck(check, selectedPaths.contains(k));
+        updatePreviewBar();
         updateSelectionUi();
     }
 
     private void paintCheck(TextView check, boolean on) {
         if (check == null) return;
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(on ? M3.PRIMARY : M3.SURFACE_CONTAINER_HIGHEST);
-        bg.setStroke(Math.max(1, Ui.dp(a, 1)), on ? M3.PRIMARY : M3.OUTLINE);
-        check.setBackground(bg);
-        check.setText(on ? "✓" : "");
-        check.setTextColor(M3.ON_PRIMARY);
+        View tile = check.getParent() instanceof View ? (View) check.getParent() : null;
+        PhotoPicker.PickerKit.applyTileState(tile, on, selecting, check);
     }
 
     private void updateSelectionUi() {
-        if (selectionTv != null) selectionTv.setText("已选 " + selectedPaths.size());
+        int n = selectedPaths.size();
+        if (selectionTv != null) selectionTv.setText("已选 " + n);
+        if (composeBtn != null) composeBtn.setText(n > 0 ? "合成所选 (" + n + ")" : "合成所选");
     }
 
     private void composeSelected() {
@@ -653,6 +672,8 @@ public final class LocalGallery {
 
     private void openDetail(File f) {
         closeDetail();
+        focusFile = f;
+        updatePreviewBar();
         detailFiles.clear();
         detailFiles.addAll(filtered());
         detailIndex = 0;

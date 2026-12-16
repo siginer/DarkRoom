@@ -217,6 +217,25 @@ public final class LiveParam {
         }
     }
 
+    /** 当前值在候选里的下标；没有当前值或认不上候选时返回 -1。 */
+    public static int currentIndex(Item it) {
+        if (it == null || it.values.isEmpty()) return -1;
+        return it.values.indexOf(it.current);
+    }
+
+    /**
+     * 候选步进：按相机返回的候选顺序取相邻项（曝光补偿的候选通常就是 1/3 EV 一档）。
+     * 没有当前下标（-1）时，向前一步取第一项，向后一步取最后一项。
+     *
+     * @return 新的候选下标；没有候选返回 -1
+     */
+    public static int stepIndex(Item it, int from, int dir) {
+        if (it == null || it.values.isEmpty()) return -1;
+        int n = it.values.size();
+        if (from < 0) return dir >= 0 ? 0 : n - 1;
+        return Math.max(0, Math.min(n - 1, from + (dir >= 0 ? 1 : -1)));
+    }
+
     /** 这个串是给人看的读数（不是相机内部编码）吗？ */
     private static boolean readable(String s) {
         return s != null && !s.isEmpty() && !looksLikeCode(s);
@@ -234,10 +253,146 @@ public final class LiveParam {
         for (int i = 0; i < it.values.size(); i++) {
             String v = it.values.get(i);
             String lab = it.labels.get(i);
-            if (readable(lab) && !lab.equals(v)) continue;      // 相机自己给了显示串
+            // 相机自己给了可读显示串才跳过；"0x0001/0x0003/0x0004" 这种 subitem 拼起来的编码串要解成中文
+            boolean camReadable = readable(lab) && !lab.equals(v)
+                    && !lab.contains("0x") && !lab.contains("0X");
+            if (camReadable) continue;
             String dec = LumixCodes.label(it.type, v, it.values);
             if (dec != null) it.labels.set(i, dec);
         }
+    }
+
+    // ---------------- 候选缓存 / 兜底（相机 get-setting 失败时也能转拨轮，不弹键盘） ----------------
+
+    private static final String[][] CACHE_V = new String[COUNT][];
+    private static final String[][] CACHE_L = new String[COUNT][];
+    private static final String[] CACHE_C = new String[COUNT];
+    private static final String[] CACHE_CL = new String[COUNT];
+
+    /** 记下某行一次成功的候选（进程内缓存，供下次 get-setting 失败时回填）。 */
+    public static void remember(Item it) {
+        if (it == null || it.row < 0 || it.row >= COUNT || it.values.isEmpty()) return;
+        try {
+            CACHE_V[it.row] = it.values.toArray(new String[0]);
+            CACHE_L[it.row] = it.labels.toArray(new String[0]);
+            CACHE_C[it.row] = it.current == null ? "" : it.current;
+            CACHE_CL[it.row] = it.currentLabel == null ? "" : it.currentLabel;
+        } catch (Throwable ignored) { }
+    }
+
+    /** 用上次成功的候选回填这一行；没有缓存返回 false。 */
+    public static boolean applyCache(Item it) {
+        if (it == null || it.row < 0 || it.row >= COUNT) return false;
+        String[] v = CACHE_V[it.row];
+        String[] l = CACHE_L[it.row];
+        if (v == null || l == null || v.length == 0) return false;
+        it.values.clear();
+        it.labels.clear();
+        for (int i = 0; i < v.length; i++) {
+            it.values.add(v[i]);
+            // 缓存可能来自旧版本解码（如 ISO 高感/光圈十进制曾显示错值）：按当前解码器重算一遍标签
+            String dec = null;
+            try { dec = LumixCodes.label(it.type, v[i], it.values); } catch (Throwable ignored) { }
+            it.labels.add(dec != null ? dec : (i < l.length ? l[i] : v[i]));
+        }
+        if (it.current.isEmpty() && CACHE_C[it.row] != null && !CACHE_C[it.row].isEmpty()) {
+            it.current = CACHE_C[it.row];
+            it.currentLabel = CACHE_CL[it.row] == null ? it.current : CACHE_CL[it.row];
+        }
+        it.ok = true;
+        it.error = "";
+        it.loaded = true;
+        return true;
+    }
+
+    /**
+     * 候选为空时的兜底：先用上次成功的缓存，再用内置档位表（ISO / EV / 白平衡 / 照片风格等）。
+     * 这样点参数永远有拨轮可转，不会因为 get-setting 一时失败就弹出键盘输入。
+     */
+    public static void fillFallback(Item it) {
+        if (it == null || !it.values.isEmpty()) return;
+        if (applyCache(it)) return;
+        String[][] fo = null;
+        try {
+            fo = LumixCodes.fallbackOptions(it.type);
+            if (fo == null && it.row >= 0 && it.row < COUNT) fo = LumixCodes.fallbackOptions(KEYS[it.row][0]);
+        } catch (Throwable ignored) { }
+        if (fo == null || fo.length < 2 || fo[0] == null || fo[0].length == 0) return;
+        it.values.clear();
+        it.labels.clear();
+        for (int i = 0; i < fo[0].length; i++) {
+            it.values.add(fo[0][i]);
+            it.labels.add(i < fo[1].length ? fo[1][i] : fo[0][i]);
+        }
+        if (it.current.isEmpty()) {
+            if (it.row == 3 && it.values.contains("0x0000")) {
+                it.current = "0x0000";
+                it.currentLabel = LumixCodes.formatEv(0);
+            } else if (it.row == 0 && it.values.contains("0xffffffff")) {
+                it.current = "0xffffffff";
+                it.currentLabel = "AUTO";
+            } else {
+                it.current = it.values.get(0);
+                it.currentLabel = it.labels.get(0);
+            }
+        }
+        it.ok = true;
+        it.error = "";
+        it.loaded = true;
+    }
+
+    /** 把进程内候选缓存序列化成字符串（LivePage 存进 SharedPreferences，重启后也能离线转拨轮）。 */
+    public static String exportCache() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (int r = 0; r < COUNT; r++) {
+                if (CACHE_V[r] == null || CACHE_V[r].length == 0) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(r).append('|').append(enc(CACHE_C[r])).append('|').append(enc(CACHE_CL[r]));
+                for (int i = 0; i < CACHE_V[r].length; i++) {
+                    sb.append('|').append(enc(CACHE_V[r][i])).append('|')
+                      .append(enc(CACHE_L[r] != null && i < CACHE_L[r].length ? CACHE_L[r][i] : CACHE_V[r][i]));
+                }
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static void importCache(String data) {
+        if (data == null || data.trim().isEmpty()) return;
+        try {
+            String[] rows = data.split("\n");
+            for (int k = 0; k < rows.length; k++) {
+                String[] f = rows[k].split("\\|", -1);
+                if (f.length < 4) continue;
+                int r = Integer.parseInt(f[0]);
+                if (r < 0 || r >= COUNT) continue;
+                int pairs = (f.length - 3) / 2;
+                if (pairs <= 0) continue;
+                String[] v = new String[pairs];
+                String[] l = new String[pairs];
+                for (int i = 0; i < pairs; i++) {
+                    v[i] = dec(f[3 + i * 2]);
+                    l[i] = dec(f[4 + i * 2]);
+                }
+                CACHE_V[r] = v;
+                CACHE_L[r] = l;
+                CACHE_C[r] = dec(f[1]);
+                CACHE_CL[r] = dec(f[2]);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private static String enc(String s) {
+        try { return java.net.URLEncoder.encode(s == null ? "" : s, "UTF-8"); }
+        catch (Throwable t) { return ""; }
+    }
+
+    private static String dec(String s) {
+        try { return java.net.URLDecoder.decode(s == null ? "" : s, "UTF-8"); }
+        catch (Throwable t) { return s == null ? "" : s; }
     }
 
     public static Item create(int row) {

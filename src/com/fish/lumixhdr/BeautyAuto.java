@@ -209,6 +209,15 @@ public final class BeautyAuto {
         }
     }
 
+    /** 自动传输页的「自动美颜」开关也用这一份设置（与美颜页的批量自动美颜同步）。 */
+    public static void setEnabled(Context ctx, boolean v) {
+        if (ctx == null) return;
+        try {
+            ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+                    .edit().putBoolean(KEY_AUTO, v).apply();
+        } catch (Throwable ignored) { }
+    }
+
     /** 读取「当前参数」：美化页写入的当前预设/当前滑杆值；没有就用出厂默认 */
     public static void loadCurrent(Context ctx, int[] vals, int[] flash, int[] tone, int[] presetOut) {
         loadCurrent(ctx, vals, flash, tone, null, presetOut);

@@ -266,6 +266,33 @@ public final class LumixLabClient {
         }
     }
 
+    /**
+     * 相机是否正在拍摄/处理（/remote/get-state 的 camera_operating）。
+     *
+     * <p>连拍 / 包围曝光时这个电平在整组拍完前保持 true；普通单张拍完通知到达时通常已回到 false。
+     * 自动传输用它直接区分「还在拍整组」与「普通照片可立即取图」，不再靠固定定时器猜。
+     * 读失败按 false 处理（宁可照常尝试传输，也不把用户卡住）。</p>
+     */
+    public boolean operating() {
+        try {
+            String raw = postJson("/remote/get-state", "{}");
+            JSONObject root = new JSONObject(raw);
+            JSONObject data = root.optJSONObject("Data");
+            if (data == null) return false;
+            String m = data.optString("cammode", "");
+            if (!m.isEmpty()) lastMode = m;
+            Object op = data.opt("camera_operating");
+            if (op instanceof Boolean) return (Boolean) op;
+            if (op != null) {
+                String s = String.valueOf(op).trim();
+                return "true".equalsIgnoreCase(s) || "1".equals(s);
+            }
+            return false;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /** 只检查现有会话；认证是唯一 owner 的职责，保活不得自行 /auth。 */
     public boolean state(String uuid) {
         try {

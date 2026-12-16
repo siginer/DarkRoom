@@ -7,6 +7,8 @@ import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.KeyEvent;
@@ -40,6 +42,9 @@ public final class RemoteKeys {
     private static volatile Context app;
     private static volatile boolean started;
     private static Thread th;
+    /** ★ MediaSession 必须在有 Looper 的线程上创建：统一放到主线程，否则后台线程里 new 会抛
+     *  "Can't create handler inside thread ... that has not called Looper.prepare()"（真机 20-16 实测）。 */
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static MediaSession session;
     private static PowerManager.WakeLock wl;
     private static volatile boolean armed;
@@ -143,35 +148,39 @@ public final class RemoteKeys {
 
     @SuppressWarnings("deprecation")
     private static void arm() {
-        Context c = app;
+        final Context c = app;
         if (c == null) return;
-        try {
-            if (session == null) {
-                session = new MediaSession(c, "DarkRoomRemote");
-                session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
-                        | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
-                session.setCallback(new MediaSession.Callback() {
-                    @Override public boolean onMediaButtonEvent(Intent intent) {
-                        KeyEvent e = intent == null
-                                ? null : intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
-                        return onMediaKey(e);
+        MAIN.post(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (session == null) {
+                        session = new MediaSession(c, "DarkRoomRemote");
+                        session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+                                | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+                        session.setCallback(new MediaSession.Callback() {
+                            @Override public boolean onMediaButtonEvent(Intent intent) {
+                                KeyEvent e = intent == null
+                                        ? null : intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                                return onMediaKey(e);
+                            }
+                        });
                     }
-                });
+                    session.setPlaybackState(new PlaybackState.Builder()
+                            .setActions(PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_PLAY
+                                    | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT
+                                    | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_STOP)
+                            .setState(PlaybackState.STATE_PLAYING, 0, 1f)
+                            .build());
+                    session.setMetadata(new MediaMetadata.Builder()
+                            .putString(MediaMetadata.METADATA_KEY_TITLE, "遥控快门")
+                            .putString(MediaMetadata.METADATA_KEY_ARTIST, M3.BRAND)
+                            .build());
+                    session.setActive(true);
+                } catch (Throwable t) {
+                    Diag.log(TAG, "媒体会话注册失败 " + t);
+                }
             }
-            session.setPlaybackState(new PlaybackState.Builder()
-                    .setActions(PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_PLAY
-                            | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT
-                            | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_STOP)
-                    .setState(PlaybackState.STATE_PLAYING, 0, 1f)
-                    .build());
-            session.setMetadata(new MediaMetadata.Builder()
-                    .putString(MediaMetadata.METADATA_KEY_TITLE, "遥控快门")
-                    .putString(MediaMetadata.METADATA_KEY_ARTIST, M3.BRAND)
-                    .build());
-            session.setActive(true);
-        } catch (Throwable t) {
-            Diag.log(TAG, "媒体会话注册失败 " + t);
-        }
+        });
         try {
             CameraKeepService.start(c, "遥控快门已就绪 · 后台与锁屏可用");
         } catch (Throwable ignored) { }
@@ -180,7 +189,11 @@ public final class RemoteKeys {
     }
 
     private static void disarm() {
-        try { if (session != null) session.setActive(false); } catch (Throwable ignored) { }
+        MAIN.post(new Runnable() {
+            @Override public void run() {
+                try { if (session != null) session.setActive(false); } catch (Throwable ignored) { }
+            }
+        });
         releaseCpu();
         lastMusic = lastRing = -1;
     }

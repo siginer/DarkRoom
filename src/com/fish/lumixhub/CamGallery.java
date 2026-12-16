@@ -3,7 +3,6 @@ package com.fish.lumixhub;
 import android.app.Activity;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Outline;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
@@ -13,7 +12,6 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewOutlineProvider;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -21,6 +19,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import com.fish.PhotoPicker;
 import com.fish.lumixhub.wifi.CamFile;
 import com.fish.lumixhub.wifi.LumixCam;
 
@@ -36,6 +35,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.Executors;
 
 /**
@@ -67,6 +68,9 @@ public final class CamGallery {
     private final LinearLayout content;
     private final LinearLayout selectionBar;
     private final TextView selectionTv;
+    /** 多选操作条按钮：主按钮上带已选数量（与本机相册 / 选片页同一套文案口径）。 */
+    private final TextView composeSelBtn;
+    private final TextView downloadSelBtn;
     /** 网格滚动容器：顶部工具条不跟着滚，选择操作条常驻可见。 */
     private ScrollView gridScroll;
 
@@ -136,18 +140,18 @@ public final class CamGallery {
         chipScroll.addView(chipRow, new HorizontalScrollView.LayoutParams(-2, -2));
         root.addView(chipScroll, Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
 
-        // 选择模式操作条：已选 N 张 + 明确退出入口
-        selectionBar = Ui.vbox(a);
-        selectionBar.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER, Ui.R_L));
-        selectionBar.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S3));
+        // 多选操作条：与本机相册 / 选片页同一套圆角卡片 + 主按钮（主按钮带已选数量）
+        selectionBar = Ui.card(a, M3.SURFACE_CONTAINER_HIGH, Ui.R_M, Ui.S3);
+        selectionBar.setOrientation(LinearLayout.VERTICAL);
         selectionBar.setVisibility(View.GONE);
 
         LinearLayout selHead = Ui.hbox(a);
-        selectionTv = Ui.h3(a, "已选 0 张");
+        selectionTv = Ui.text(a, "已选 0 张", PhotoPicker.PickerKit.SP_BODY, M3.ON_SURFACE, true);
         selHead.addView(selectionTv, new LinearLayout.LayoutParams(0, -2, 1f));
         TextView cancel = Ui.textAction(a, "取消选择", new View.OnClickListener() {
             @Override public void onClick(View v) { exitSelection(); }
         });
+        cancel.setMinHeight(Ui.dp(a, Ui.TOUCH));
         cancel.setTextColor(M3.ON_SURFACE_VARIANT);
         selHead.addView(cancel, new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));
         selectionBar.addView(selHead, new LinearLayout.LayoutParams(-1, -2));
@@ -162,7 +166,7 @@ public final class CamGallery {
                 Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S2, 0, 0));
 
         // 「合成所选」放在「下载所选」左边：勾几张直接合成，不用再进 HDR 页重选
-        TextView compose = Ui.button(a, "合成所选", Ui.BTN_SECONDARY, new View.OnClickListener() {
+        composeSelBtn = Ui.button(a, "合成所选", Ui.BTN_SECONDARY, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 List<CamFile> list = new ArrayList<>();
                 for (CamFile f : all) if (selected.contains(f.id)) list.add(f);
@@ -174,7 +178,7 @@ public final class CamGallery {
                 exitSelection();
             }
         });
-        TextView dl = Ui.button(a, "下载所选", Ui.BTN_PRIMARY, new View.OnClickListener() {
+        downloadSelBtn = Ui.button(a, "下载所选", Ui.BTN_PRIMARY, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 List<CamFile> list = new ArrayList<>();
                 for (CamFile f : all) if (selected.contains(f.id)) list.add(f);
@@ -182,7 +186,7 @@ public final class CamGallery {
                 exitSelection();
             }
         });
-        selectionBar.addView(Ui.buttonRow(a, compose, dl),
+        selectionBar.addView(Ui.buttonRow(a, composeSelBtn, downloadSelBtn),
                 Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S2, 0, 0));
         root.addView(selectionBar, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
@@ -308,7 +312,7 @@ public final class CamGallery {
             selected.addAll(keepSel);
             selecting = keepMode;
             selectionBar.setVisibility(keepMode ? View.VISIBLE : View.GONE);
-            if (selectionTv != null) selectionTv.setText("已选 " + selected.size() + " 张");
+            updateSelectionUi();
         } catch (Throwable t) {
             Diag.log("ui", "相机相册重排失败：" + t);
         }
@@ -427,9 +431,9 @@ public final class CamGallery {
         int cols = colsFor(avail);
         lastGridWidth = avail;
         lastCols = cols;
-        int gap = Ui.dp(a, Ui.S2);
+        int gap = Ui.dp(a, PhotoPicker.PickerKit.GRID_GAP);
         int size = (avail - gap * (cols - 1)) / cols;
-        if (size < Ui.dp(a, 72)) size = Ui.dp(a, 72);
+        if (size < Ui.dp(a, 64)) size = Ui.dp(a, 64);
 
         for (Map.Entry<String, List<CamFile>> e : groups.entrySet()) {
             // 日期分组：分组标签 + 计数
@@ -457,7 +461,9 @@ public final class CamGallery {
                         row.addView(gapView, new LinearLayout.LayoutParams(gap, 1));
                     }
                 }
-                content.addView(row, new LinearLayout.LayoutParams(-1, -2));
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                rlp.bottomMargin = gap;
+                content.addView(row, rlp);
             }
         }
         if (hasMore) {
@@ -487,68 +493,22 @@ public final class CamGallery {
             if (w > 0) return w;
         } catch (Throwable ignored) { }
         int screen = Ui.screenWidthPx(a);
-        int fallback = screen - Ui.dp(a, Ui.S4) * 2;
+        // 宿主（CameraFilesPage）左右留白与 PickerKit.padH 同口径，兜底估算保持一致
+        int fallback = screen - PhotoPicker.PickerKit.padH(a) * 2;
         return fallback > 0 ? fallback : Ui.dp(a, 320);
     }
 
     /**
-     * 列数按「实际可用宽度」算：可用宽度 ÷ 目标单元宽度，格子宽度再按实际宽度回填，
-     * 所以一行正好铺满可用宽度，右侧不留白，也不会横向溢出。
+     * 列数：与本机相册 / 专业调色选片页同一套口径（{@link PhotoPicker.PickerKit#colsForAvailPx}）：
+     * 手机 3 列，折叠屏 5 列，平板 / 宽屏 6 列；格子宽度按实际可用宽度回填，一行正好铺满。
      */
     private int colsFor(int availPx) {
-        float density = density();
-        if (density <= 0f) density = 1f;
-        int availDp = (int) (availPx / density);
-        int target = gridTargetDp();
-        int gapDp = Ui.S2;
-        // 间距算进去：cols 个格子 + (cols-1) 道间距刚好等于可用宽度
-        int cols = (availDp + gapDp) / (target + gapDp);
-        if (cols < 2) cols = 2;
-        if (cols > 8) cols = 8;
-        return cols;
-    }
-
-    /**
-     * 网格单元的目标边长（dp）。
-     *
-     * <p>★ 不能用 {@code Ui.wide()} 判：主力平板竖屏就有 800dp，{@code wide()} 在竖屏
-     * 同样返回 true，竖屏会照宽屏的目标排，格子偏大、一行放不下几张。方向一律看
-     * {@link Ui#landscape}：横屏格子大一点看得清，竖屏格子小一点排得多。</p>
-     */
-    private int gridTargetDp() {
-        return Ui.landscape(a) ? 150 : 110;
-    }
-
-    /**
-     * 屏幕密度：方向无关，取一次就够。
-     *
-     * <p>★ 不能用 {@code DisplayMetrics.widthPixels} 换算 dp：旋转那一刻它可能还停在
-     * 旧方向的像素宽度上，网格就会照旧方向排，表现为「切了一半」。</p>
-     */
-    private float density() {
-        try {
-            int dpi = a.getResources().getConfiguration().densityDpi;
-            if (dpi > 0) return dpi / 160f;
-        } catch (Throwable ignored) { }
-        try {
-            float d = a.getResources().getDisplayMetrics().density;
-            if (d > 0f) return d;
-        } catch (Throwable ignored) { }
-        return 2f;
+        return PhotoPicker.PickerKit.colsForAvailPx(a, availPx);
     }
 
     private View cell(final CamFile f, int size) {
-        FrameLayout box = new FrameLayout(a);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(M3.SURFACE_CONTAINER_HIGH);
-        bg.setCornerRadius(Ui.dp(a, Ui.R_M));
-        box.setBackground(bg);
+        final FrameLayout box = new FrameLayout(a);
         box.setClipToOutline(true);
-        box.setOutlineProvider(new ViewOutlineProvider() {
-            @Override public void getOutline(View view, Outline outline) {
-                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), Ui.dp(a, Ui.R_M));
-            }
-        });
 
         final ImageView iv = new ImageView(a);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -565,33 +525,13 @@ public final class CamGallery {
         phBox.addView(phText, Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
         box.addView(phBox, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
 
-        // 底部文件名
-        TextView name = Ui.text(a, f.name, 10, M3.ON_SURFACE, false);
-        name.setSingleLine(true);
-        name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        name.setPadding(Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S2));
-        GradientDrawable shade = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x00000000, Ui.alpha(M3.BG, 0.75f)});
-        name.setBackground(shade);
-        FrameLayout.LayoutParams nlp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        box.addView(name, nlp);
+        // 底部：文件名 + 时间/大小遮罩条（与本机相册 / 专业调色选片页同一套组件）
+        LinearLayout cap = PhotoPicker.PickerKit.captionBar(a, f.name, captionMeta(f));
+        box.addView(cap, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
 
-        if (f.rawUrl != null) {
-            TextView raw = badge("RAW");
-            FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(-2, -2,
-                    Gravity.TOP | Gravity.END);
-            rlp.topMargin = Ui.dp(a, Ui.S1);
-            rlp.rightMargin = Ui.dp(a, Ui.S1);
-            box.addView(raw, rlp);
-        } else if (f.video) {
-            TextView v = badge("视频");
-            FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(-2, -2,
-                    Gravity.TOP | Gravity.END);
-            vlp.topMargin = Ui.dp(a, Ui.S1);
-            vlp.rightMargin = Ui.dp(a, Ui.S1);
-            box.addView(v, vlp);
-        }
-
+        // 右上角角标：已下载 / RAW / 视频（避开左上角勾选标记）
+        LinearLayout topEnd = Ui.hbox(a);
+        topEnd.setGravity(Gravity.CENTER_VERTICAL);
         if (downloaded(f)) {
             TextView done = Ui.text(a, "✓", 9, M3.BG, true);
             done.setGravity(Gravity.CENTER);
@@ -599,24 +539,27 @@ public final class CamGallery {
             dg.setShape(GradientDrawable.OVAL);
             dg.setColor(M3.OK);
             done.setBackground(dg);
-            FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(Ui.dp(a, 18), Ui.dp(a, 18),
-                    Gravity.TOP | Gravity.START);
-            dlp.topMargin = Ui.dp(a, Ui.S1);
-            dlp.leftMargin = Ui.dp(a, Ui.S1);
-            box.addView(done, dlp);
+            topEnd.addView(done, new LinearLayout.LayoutParams(Ui.dp(a, 18), Ui.dp(a, 18)));
+        }
+        String tag = f.rawUrl != null ? "RAW" : (f.video ? "视频" : null);
+        if (tag != null) {
+            TextView b = Ui.badge(a, tag, Ui.TONE_NEUTRAL);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-2, -2);
+            if (topEnd.getChildCount() > 0) blp.leftMargin = Ui.dp(a, Ui.S1);
+            topEnd.addView(b, blp);
+        }
+        if (topEnd.getChildCount() > 0) {
+            FrameLayout.LayoutParams telp = new FrameLayout.LayoutParams(-2, -2,
+                    Gravity.TOP | Gravity.END);
+            telp.topMargin = Ui.dp(a, Ui.S2);
+            telp.rightMargin = Ui.dp(a, Ui.S2);
+            box.addView(topEnd, telp);
         }
 
-        final TextView check = new TextView(a);
-        check.setGravity(Gravity.CENTER);
-        check.setTextSize(10f);
-        check.setVisibility(selecting ? View.VISIBLE : View.GONE);
-        updateCheck(check, selected.contains(f.id));
-        FrameLayout.LayoutParams chlp = new FrameLayout.LayoutParams(Ui.dp(a, 22), Ui.dp(a, 22),
-                Gravity.TOP | Gravity.START);
-        chlp.topMargin = Ui.dp(a, Ui.S1);
-        chlp.leftMargin = Ui.dp(a, Ui.S1);
-        box.addView(check, chlp);
+        // 勾选标记：左上角圆形徽标；多选时未选为空心圈、选中为高亮描边 + ✓
+        final TextView check = PhotoPicker.PickerKit.addCheck(box);
         checks.put(f.id, check);
+        PhotoPicker.PickerKit.applyTileState(box, selected.contains(f.id), selecting, check);
 
         box.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -629,7 +572,7 @@ public final class CamGallery {
                 if (!selecting) {
                     selecting = true;
                     selectionBar.setVisibility(View.VISIBLE);
-                    for (TextView t : checks.values()) t.setVisibility(View.VISIBLE);
+                    refreshChecks();
                 }
                 toggle(f, check);
                 return true;
@@ -640,35 +583,41 @@ public final class CamGallery {
         return box;
     }
 
+    /** 重画勾选标记与卡片选中态（圆角高亮描边 + 左上角勾选标记，共用 PickerKit）。 */
     private void updateCheck(TextView v, boolean on) {
-        GradientDrawable g = new GradientDrawable();
-        g.setShape(GradientDrawable.OVAL);
-        if (on) {
-            g.setColor(M3.PRIMARY);
-            v.setTextColor(M3.ON_PRIMARY);
-            v.setText("✓");
-        } else {
-            g.setColor(0x66000000);
-            g.setStroke(Ui.dp(a, 1.6f), M3.OUTLINE);
-            v.setTextColor(M3.ON_SURFACE);
-            v.setText("");
+        if (v == null) return;
+        View tile = v.getParent() instanceof View ? (View) v.getParent() : null;
+        PhotoPicker.PickerKit.applyTileState(tile, on, selecting, v);
+    }
+
+    /** 按当前选中集合刷新所有已铺格子的勾选态。 */
+    private void refreshChecks() {
+        for (java.util.Map.Entry<String, TextView> e : checks.entrySet()) {
+            updateCheck(e.getValue(), selected.contains(e.getKey()));
         }
-        v.setBackground(g);
+    }
+
+    /** 多选操作条文案：已选数量 + 主按钮上的已选张数。 */
+    private void updateSelectionUi() {
+        int n = selected.size();
+        if (selectionTv != null) selectionTv.setText("已选 " + n + " 张");
+        if (composeSelBtn != null) composeSelBtn.setText(n > 0 ? "合成所选 (" + n + ")" : "合成所选");
+        if (downloadSelBtn != null) downloadSelBtn.setText(n > 0 ? "下载所选 (" + n + ")" : "下载所选");
     }
 
     private void toggle(CamFile f, TextView check) {
         if (selected.contains(f.id)) selected.remove(f.id);
         else selected.add(f.id);
         updateCheck(check, selected.contains(f.id));
-        selectionTv.setText("已选 " + selected.size() + " 张");
+        updateSelectionUi();
         if (selected.isEmpty()) exitSelection();
     }
 
     private void enterSelection() {
         selecting = true;
         selectionBar.setVisibility(View.VISIBLE);
-        selectionTv.setText("已选 0 张");
-        for (TextView t : checks.values()) t.setVisibility(View.VISIBLE);
+        updateSelectionUi();
+        refreshChecks();
     }
 
     /** v0.5.32：全选「当前筛选」下的照片（视频也勾上，下载时会自动跳过）。 */
@@ -676,10 +625,8 @@ public final class CamGallery {
         if (!selecting) enterSelection();
         selected.clear();
         for (CamFile f : filtered()) selected.add(f.id);
-        for (java.util.Map.Entry<String, TextView> e : checks.entrySet()) {
-            updateCheck(e.getValue(), selected.contains(e.getKey()));
-        }
-        selectionTv.setText("已选 " + selected.size() + " 张");
+        updateSelectionUi();
+        refreshChecks();
         if (selected.isEmpty()) {
             UiDialog.snack(a, "当前筛选下没有照片");
             exitSelection();
@@ -694,10 +641,8 @@ public final class CamGallery {
         for (CamFile f : filtered()) {
             if (isToday(f)) { selected.add(f.id); n++; }
         }
-        for (java.util.Map.Entry<String, TextView> e : checks.entrySet()) {
-            updateCheck(e.getValue(), selected.contains(e.getKey()));
-        }
-        selectionTv.setText("已选 " + selected.size() + " 张");
+        updateSelectionUi();
+        refreshChecks();
         if (n == 0) {
             UiDialog.snack(a, "相机里没有今天拍的照片");
         }
@@ -723,10 +668,8 @@ public final class CamGallery {
         selecting = false;
         selected.clear();
         selectionBar.setVisibility(View.GONE);
-        for (TextView t : checks.values()) {
-            t.setVisibility(View.GONE);
-            updateCheck(t, false);
-        }
+        updateSelectionUi();
+        refreshChecks();
     }
 
     // ---------------- 大图 ----------------
@@ -984,18 +927,6 @@ public final class CamGallery {
         ic.setRotation(rotation);
         box.addView(ic, new FrameLayout.LayoutParams(Ui.dp(a, 24), Ui.dp(a, 24), Gravity.CENTER));
         return box;
-    }
-
-    /** 网格角标：RAW / 视频。 */
-    private TextView badge(String s) {
-        TextView t = Ui.text(a, s, 9, M3.ON_PRIMARY_CONTAINER, true);
-        t.setGravity(Gravity.CENTER);
-        t.setPadding(Ui.dp(a, Ui.S1), Ui.dp(a, 1), Ui.dp(a, Ui.S1), Ui.dp(a, 1));
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(M3.PRIMARY_CONTAINER);
-        g.setCornerRadius(Ui.dp(a, 4));
-        t.setBackground(g);
-        return t;
     }
 
     private CamFile currentDetail() {
@@ -1476,6 +1407,42 @@ public final class CamGallery {
         if (s <= 0) return "";
         if (s >= 1024L * 1024) return String.format(Locale.US, "%.0f MB", s / 1048576.0);
         return (s / 1024) + " KB";
+    }
+
+    /** 缩略图遮罩条第二行：拍摄时间（MM-dd HH:mm）+ 文件大小；缺哪项就不拼哪项。 */
+    private String captionMeta(CamFile f) {
+        if (f == null) return "";
+        String time = cameraTimeText(f);
+        String size = "";
+        try {
+            if (f.size > 0) size = PhotoPicker.PickerKit.sizeText(f.size);
+        } catch (Throwable ignored) { }
+        if (time.length() > 0 && size.length() > 0) return time + " · " + size;
+        if (time.length() > 0) return time;
+        return size;
+    }
+
+    /** 相机 UPnP 日期串 → 「MM-dd HH:mm」（没有时分就只给 MM-dd）；解析失败返回空串。 */
+    private String cameraTimeText(CamFile f) {
+        if (f == null || f.date == null) return "";
+        try {
+            Matcher m = Pattern.compile("(\\d{4})\\D?(\\d{1,2})\\D?(\\d{1,2})(?:\\D?(\\d{1,2})\\D?(\\d{1,2}))?")
+                    .matcher(f.date.trim());
+            if (!m.find()) return "";
+            int mo = Integer.parseInt(m.group(2));
+            int d = Integer.parseInt(m.group(3));
+            if (mo < 1 || mo > 12 || d < 1 || d > 31) return "";
+            if (m.group(4) != null && m.group(5) != null) {
+                int h = Integer.parseInt(m.group(4));
+                int mi = Integer.parseInt(m.group(5));
+                if (h >= 0 && h <= 23 && mi >= 0 && mi <= 59) {
+                    return String.format(Locale.US, "%02d-%02d %02d:%02d", mo, d, h, mi);
+                }
+            }
+            return String.format(Locale.US, "%02d-%02d", mo, d);
+        } catch (Throwable t) {
+            return "";
+        }
     }
 
     private String dateKey(CamFile f) {

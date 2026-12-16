@@ -56,7 +56,13 @@ public final class DtlsLiveClient {
           + "000b00020100");
 
     public interface PlainHandler {
-        void onPlain(byte[] plain);
+        /**
+         * 解密后的应用数据负载。缓冲会被收包循环复用，回调返回后即失效 —— 需要保留请自行拷贝。
+         *
+         * @param plain 明文缓冲
+         * @param len   本条记录明文的实际长度
+         */
+        void onPlain(byte[] plain, int len);
     }
 
     private final DatagramSocket sock;
@@ -72,7 +78,14 @@ public final class DtlsLiveClient {
 
     private SecretKeySpec serverKey;
     private byte[] serverIv = new byte[4];
-    private long lastServerSeq = 0;
+
+    // ---- 应用数据热路径：所有对象按连接复用，收包循环里不再逐包分配 / 取 Cipher ----
+    private Cipher decryptCipher;
+    private final byte[] nonceBuf = new byte[12];
+    private final byte[] aadBuf = new byte[13];
+
+    // ---- 抗重放 + 容忍乱序的 64 位滑动窗口（纯 Java，独立单测见 DtlsSeqWindowTest）----
+    private final DtlsSeqWindow seqWindow = new DtlsSeqWindow();
 
     public DtlsLiveClient(DatagramSocket sock, String host, int port, LumixCam.Log log) throws Exception {
         this.sock = sock;
@@ -185,6 +198,7 @@ public final class DtlsLiveClient {
         byte[] clientIv = Arrays.copyOfRange(keyBlock, 32, 36);
         serverIv = Arrays.copyOfRange(keyBlock, 36, 40);
         serverKey = new SecretKeySpec(srvKey, "AES");
+        decryptCipher = Cipher.getInstance("AES/GCM/NoPadding");
 
         transcriptAdd(HS_CERTIFICATE, 2, emptyCert);
         transcriptAdd(HS_CLIENT_KEY_EXCHANGE, 3, ckeBody);
@@ -227,34 +241,74 @@ public final class DtlsLiveClient {
                 break;
             }
         }
-        lastServerSeq = 0;
+        // 服务端 epoch 1 的 Finished 占用了 seq 0：把它记为已见，应用数据从 seq 1 起收
+        seqWindow.reset(0);
         if (log != null) log.line("DTLS 1.2 握手成功 " + addr.getHostAddress() + ":" + port);
     }
 
     public void receiveLoop(PlainHandler handler) throws Exception {
         byte[] buf = new byte[65536];
+        byte[] plainBuf = new byte[65536];
+        DatagramPacket dp = new DatagramPacket(buf, buf.length);
         sock.setSoTimeout(1200);
         while (!closed && !sock.isClosed()) {
-            DatagramPacket dp = new DatagramPacket(buf, buf.length);
+            dp.setLength(buf.length);
             try {
                 sock.receive(dp);
             } catch (SocketTimeoutException te) {
                 continue;
             }
-            byte[] d = Arrays.copyOf(dp.getData(), dp.getLength());
-            List<Record> records = parseRecords(d);
-            for (Record rec : records) {
-                if (rec.type != RT_APPLICATION_DATA || rec.epoch != 1) continue;
-                if (rec.seq <= lastServerSeq) continue;
-                lastServerSeq = rec.seq;
-                try {
-                    byte[] plain = aeadDecrypt(rec);
-                    if (plain != null && plain.length > 0 && handler != null) {
-                        handler.onPlain(plain);
+            // 原地逐条记录解析：不拷贝 datagram、不为每条记录建对象 / 取 Cipher
+            int len = dp.getLength();
+            int off = 0;
+            while (off + 13 <= len) {
+                int type = buf[off] & 0xff;
+                int vMaj = buf[off + 1] & 0xff;
+                int vMin = buf[off + 2] & 0xff;
+                if (vMaj != 0xfe || (vMin != 0xfd && vMin != 0xff)) break;
+                int epoch = ((buf[off + 3] & 0xff) << 8) | (buf[off + 4] & 0xff);
+                long seq = readSeq48(buf, off + 5);
+                int recLen = ((buf[off + 11] & 0xff) << 8) | (buf[off + 12] & 0xff);
+                if (off + 13 + recLen > len) break;
+                if (type == RT_APPLICATION_DATA && epoch == 1 && seqWindow.acceptable(seq)) {
+                    try {
+                        int n = decryptRecord(buf, off + 13, recLen, epoch, seq, type, plainBuf);
+                        seqWindow.mark(seq);
+                        if (n > 0 && handler != null) handler.onPlain(plainBuf, n);
+                    } catch (Throwable ignored) {
+                        // 认证失败 / 太短的记录：不推进窗口，丢这一条
                     }
-                } catch (Throwable ignored) { }
+                }
+                off += 13 + recLen;
             }
         }
+    }
+
+    /**
+     * 热路径就地解密：密文直接从 datagram 缓冲读，明文写进调用方的 out 缓冲。
+     * 只复用 decryptCipher / nonceBuf / aadBuf，不分配大对象。
+     *
+     * @return 明文长度
+     */
+    private int decryptRecord(byte[] data, int payloadOff, int payloadLen,
+                              int epoch, long seq, int type, byte[] out) throws Exception {
+        if (payloadLen < GCM_EXPLICIT_NONCE_LEN + GCM_TAG_LEN) throw new Exception("short record");
+        int ctLen = payloadLen - GCM_EXPLICIT_NONCE_LEN;
+        int plainLen = ctLen - GCM_TAG_LEN;
+        if (plainLen > out.length) throw new Exception("record too large");
+        System.arraycopy(serverIv, 0, nonceBuf, 0, 4);
+        System.arraycopy(data, payloadOff, nonceBuf, 4, GCM_EXPLICIT_NONCE_LEN);
+        aadBuf[0] = (byte) ((epoch >> 8) & 0xff);
+        aadBuf[1] = (byte) (epoch & 0xff);
+        writeSeq48(aadBuf, 2, seq);
+        aadBuf[8] = (byte) type;
+        aadBuf[9] = (byte) 0xfe;
+        aadBuf[10] = (byte) 0xfd;
+        aadBuf[11] = (byte) ((plainLen >> 8) & 0xff);
+        aadBuf[12] = (byte) (plainLen & 0xff);
+        decryptCipher.init(Cipher.DECRYPT_MODE, serverKey, new GCMParameterSpec(128, nonceBuf));
+        decryptCipher.updateAAD(aadBuf);
+        return decryptCipher.doFinal(data, payloadOff + GCM_EXPLICIT_NONCE_LEN, ctLen, out, 0);
     }
 
     public void close() {

@@ -112,6 +112,10 @@ public final class BeautyPage {
     };
 
     static final String[] PRESET_NAMES = {"自然", "精致", "奶油", "立体"};
+    /** 预设条最前面的「无效果」芯片：一键把全部参数归零/恢复中性，预览回到原图。 */
+    static final String NO_EFFECT_NAME = "无效果";
+    /** selectedPreset 特殊值：当前处于「无效果」。负数在 BeautyAuto 里按自定义参数处理，兼容现有持久化格式。 */
+    static final int NO_EFFECT_PRESET = -2;
     /**
      * v13：预设必须**同时携带皮肤组 + 塑形组全部参数**（11 项，顺序 = P_* 下标）：
      *   磨皮 / 磨皮半径 / 美白 / 肤色均匀 / 祛斑 / 亮眼 / 瘦脸 / 下颌线 / 下巴 / 大眼 / 立体感
@@ -175,6 +179,8 @@ public final class BeautyPage {
     private int selectedUser = -1;
     private Ui.Slider[] bars = new Ui.Slider[P_COUNT];
     private Ui.Chip[] presetPills = new Ui.Chip[PRESET_NAMES.length];
+    /** 预设条最前面的「无效果」芯片（无人脸时也可点，不进 presetPills，不能被置灰） */
+    private Ui.Chip noEffectPill;
     private TextView doneBtn, resetBtn;
     /** 前后对比按钮（宽屏放侧栏、窄屏放底部操作条） */
     private TextView compareBtn;
@@ -208,6 +214,8 @@ public final class BeautyPage {
     private com.fish.lumixhdr.FlashLook.Bg prevBg;
     private Ui.Chip[] tempPills = new Ui.Chip[3];
     private Ui.Chip[] flashPresetPills = new Ui.Chip[com.fish.lumixhdr.FlashLook.PRESET_NAMES.length];
+    /** 当前高亮的闪光场景预设下标（0 = 关闭；-1 = 已手动改过滑杆） */
+    private int flashPresetSel = -1;
     /** 肤色参数（SkinTone.P_*）与 3 个连续滑杆 + 5 个预设 */
     private final int[] toneParams = new int[com.fish.lumixhdr.SkinTone.COUNT];
     private Ui.Slider[] toneBars = new Ui.Slider[5];
@@ -451,8 +459,9 @@ public final class BeautyPage {
             }
             // 底部操作条：补导航栏安全边距
             if (actionBarHost != null) {
+                // 与专业编辑页底部操作条同一套内边距（底部 S3 + 导航栏安全边距）
                 actionBarHost.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2),
-                        Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2) + padBottom);
+                        Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S3) + padBottom);
             }
         } catch (Throwable ignored) { }
     }
@@ -483,6 +492,8 @@ public final class BeautyPage {
      * （实机截图确认）。必须同时满足「横向」才分栏，竖屏一律上下堆叠。</p>
      */
     private boolean twoPane() {
+        // 右栏至少要 300dp 才放得下底栏按钮：窗口宽 < 700dp 时不分栏（折叠屏/小设备横屏走上下堆叠）
+        if (Ui.screenWidthDp(a) < 700) return false;
         try {
             int o = a.getResources().getConfiguration().orientation;
             if (o == android.content.res.Configuration.ORIENTATION_PORTRAIT) return false;
@@ -1095,7 +1106,11 @@ public final class BeautyPage {
             chips[i] = c;
         }
         tabPills = chips;
-        return Ui.chipScroll(a, chips);
+        // 与专业编辑页一致：标签行纯黑底 + 左右留白，横向滚动不挤
+        android.widget.HorizontalScrollView row = Ui.chipScroll(a, chips);
+        row.setBackgroundColor(M3.BG);
+        row.setPadding(Ui.dp(a, Ui.S3), 0, Ui.dp(a, Ui.S3), 0);
+        return row;
     }
 
     private void paintTabs() {
@@ -1138,6 +1153,7 @@ public final class BeautyPage {
                         toneSelArr, new SwatchPick() {
                             @Override public void onPick(int i) {
                                 tonePreset = i;
+                                leaveNoEffect();
                                 int[] pv = com.fish.lumixhdr.SkinTone.preset(i);
                                 System.arraycopy(pv, 0, toneParams, 0, toneParams.length);
                                 paintToneBits();
@@ -1148,13 +1164,14 @@ public final class BeautyPage {
             for (int i = 0; i < 5; i++) addToneSliderRow(card, i);
         } else if (g == 3) {
             // v22：与 HTML「闪光」Tab 完全一致的 7 项（6 根滑杆 + 色温芯片）
-            LinearLayout card = addParamCard(groupBox, "闪光模拟", "补光强度与氛围");
+            // v82：顶部先放「场景预设」芯片（关闭 / 自然补光 / 柔光 / 强闪 / 影棚感 / 夜景），下面保留原滑杆
+            LinearLayout card = addParamCard(groupBox, "闪光模拟", "一键场景预设 · 补光强度与氛围");
+            addFlashPresetRow(card);
             for (int i = 0; i < com.fish.lumixhdr.FlashLook.COUNT; i++) {
                 if (i == com.fish.lumixhdr.FlashLook.P_TEMP) continue;
                 addFlashSliderRow(card, i);
             }
             addTempRow(card);
-            addFlashPresetRow(card);
         } else if (g == 4) {
             // v13.3 化妆：口红/眼影/腮红/眉毛（478 关键点区域 + LAB 色度合成）
             // v19：色相不再用拨杆 —— 改成可直接看到颜色的色板（用户要求）
@@ -1163,6 +1180,7 @@ public final class BeautyPage {
             swatchRowOf(card, "口红", LIP_COLORS, LIP_NAMES,
                     lipSel, new SwatchPick() {
                         @Override public void onPick(int i) {
+                            leaveNoEffect();
                             makeupParams[Makeup.P_LIP_H] = i;   // v61：存色板下标
                             paintMakeupBits(); schedulePreview(200);
                             if (statusTxt != null) statusTxt.setText(
@@ -1176,6 +1194,7 @@ public final class BeautyPage {
             swatchRowOf(card, "眼影", swatchColors(EYE_HUES), EYE_NAMES,
                     eyeSel, new SwatchPick() {
                         @Override public void onPick(int i) {
+                            leaveNoEffect();
                             makeupParams[Makeup.P_EYE_H] = EYE_HUES[i];
                             paintMakeupBits(); schedulePreview(200);
                             if (statusTxt != null) statusTxt.setText(
@@ -1188,6 +1207,7 @@ public final class BeautyPage {
             swatchRowOf(card, "腮红", swatchColors(BLUSH_HUES), BLUSH_NAMES,
                     blushSel, new SwatchPick() {
                         @Override public void onPick(int i) {
+                            leaveNoEffect();
                             makeupParams[Makeup.P_BLUSH_H] = BLUSH_HUES[i];
                             paintMakeupBits(); schedulePreview(200);
                             if (statusTxt != null) statusTxt.setText(
@@ -1214,14 +1234,10 @@ public final class BeautyPage {
         }
     }
 
-    /** 参数分区：分组标签 + Ui.card（返回卡片内容容器）。 */
+    /** 参数分区：统一分区标题（Ui.sectionTitle，同 HDR 页）+ Ui.card（返回卡片内容容器）。 */
     private LinearLayout addParamCard(LinearLayout parent, String label, String hint) {
         if (label != null && label.length() > 0) {
-            TextView t = Ui.label(a, label);
-            LinearLayout.LayoutParams lp = Ui.lp(-1, -2);
-            lp.topMargin = Ui.dp(a, Ui.S3);
-            lp.bottomMargin = Ui.dp(a, Ui.S2);
-            parent.addView(t, lp);
+            parent.addView(Ui.sectionTitle(a, label));
         }
         LinearLayout card = Ui.card(a, M3.SURFACE_CONTAINER, Ui.R_L, Ui.S4);
         parent.addView(card, Ui.lp(-1, -2));
@@ -1239,7 +1255,7 @@ public final class BeautyPage {
                     @Override public void onChanged(int v, boolean fromUser) {
                         if (!fromUser || syncing) return;
                         values[idx] = v;
-                        if (idx >= SKIN_COUNT) clearPresetHighlight();
+                        if (idx >= SKIN_COUNT || selectedPreset == NO_EFFECT_PRESET) clearPresetHighlight();
                         schedulePreview(300);
                     }
                 });
@@ -1267,6 +1283,7 @@ public final class BeautyPage {
                         @Override public void onChanged(int v, boolean fromUser) {
                             if (!fromUser || syncing) return;
                             adjParams[idx] = v;
+                            leaveNoEffect();
                             schedulePreview(120);
                         }
                     });
@@ -1473,7 +1490,8 @@ public final class BeautyPage {
         LinearLayout wrap = Ui.vbox(a);
         wrap.addView(Ui.hairline(a));
         LinearLayout bar = Ui.hbox(a);
-        bar.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2));
+        // 与专业编辑页底部操作条对齐：SURFACE 底、S3/S2/S3/S3 内边距、主操作右对齐且最小宽度 112dp
+        bar.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S3));
         bar.setBackgroundColor(M3.SURFACE);
         actionBarHost = bar;
 
@@ -1482,7 +1500,7 @@ public final class BeautyPage {
         });
         bar.addView(compareBtn, Ui.lpMargin(a, -2, Ui.dp(a, Ui.TOUCH), 0, 0, Ui.S2, 0));
 
-        resetBtn = actionBtn("重置", Ui.BTN_GHOST, new View.OnClickListener() {
+        resetBtn = actionBtn("重置", Ui.BTN_TEXT, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 resetAll();
                 schedulePreview(60);
@@ -1495,7 +1513,8 @@ public final class BeautyPage {
         doneBtn = actionBtn("保存", Ui.BTN_PRIMARY, new View.OnClickListener() {
             @Override public void onClick(View v) { doSave(); }
         });
-        bar.addView(doneBtn, Ui.lp(-2, Ui.dp(a, Ui.TOUCH)));
+        doneBtn.setMinWidth(Ui.dp(a, 112));
+        bar.addView(doneBtn, Ui.lpMargin(a, -2, Ui.dp(a, Ui.TOUCH), Ui.S2, 0, 0, 0));
 
         wrap.addView(bar, Ui.lp(-1, -2));
         return wrap;
@@ -1519,7 +1538,7 @@ public final class BeautyPage {
                     "· 皮肤：磨皮、美白、祛斑、亮眼\n"
                     + "· 塑形：瘦脸、鼻子嘴唇、身体轮廓\n"
                     + "· 肤色：冷暖、亮度、饱和度\n"
-                    + "· 闪光模拟：按远近压暗背景、加暗角\n"
+                    + "· 闪光模拟：顶部场景预设一键切换（关闭 / 自然补光 / 柔光 / 强闪等），滑杆可继续细调\n"
                     + "· 化妆：口红、眼影、腮红、眉毛\n"
                     + "· 调整：曝光、对比度、高光、阴影、饱和度、色温\n\n"
                     + "拖动滑杆，预览会立刻跟着变；点「保存」按原尺寸另存为「原名-美化.jpg」，"
@@ -1528,7 +1547,7 @@ public final class BeautyPage {
                     + "「自动化」区：批量美颜开着的时候，相机传到手机的新照片会自动套用当前参数"
                     + "另存一份。点「设置」或长按「批量美颜」可以展开详细开关，"
                     + "也可以选「美化后删除手机里的原片」——只删手机上那份，相机里的不受影响。\n\n"
-                    + "预设条：内置 4 个预设 + 你自己存的（长按自定义预设可重命名 / 删除 / 覆盖）。");
+                    + "预设条：最前面「无效果」一键归零回到原图；后面是内置 4 个预设 + 你自己存的（长按自定义预设可重命名 / 删除 / 覆盖）。");
         } catch (Throwable ignored) { }
     }
 
@@ -1552,6 +1571,7 @@ public final class BeautyPage {
         // 所以切预设时闪光模拟永远是 0，用户完全看不出联动。
         // v53：预设【一律不带闪光】—— 闪光模拟还不成熟，交给用户自己加。
         for (int i = 0; i < com.fish.lumixhdr.FlashLook.COUNT; i++) flashParams[i] = 0;
+        flashPresetSel = 0;   // 闪光全 0 → 高亮「关闭」预设
         for (int i = 0; i < Makeup.COUNT; i++) {
             makeupParams[i] = p[PRESET_P_MAKEUP + i];
         }
@@ -1594,6 +1614,47 @@ public final class BeautyPage {
             selectedPreset = -1;
             paintPresetPills();
         }
+    }
+
+    /** 离开「无效果」状态：任一参数被改动后取消「无效果」芯片高亮。 */
+    private void leaveNoEffect() {
+        if (selectedPreset == NO_EFFECT_PRESET) {
+            selectedPreset = -1;
+            paintPresetPills();
+        }
+    }
+
+    /**
+     * 预设条最前面的「无效果」：一键回到原图对比。
+     *
+     * <p>皮肤 + 塑形 18 项、基础调整、闪光 7 项、肤色全部归零；化妆恢复中性默认（强度全 0 = 不生效）。
+     * 预览立即重算；持久化仍写原有键（数组全 0、KEY_PRESET = -2），BeautyAuto 读取后台参数时
+     * 负数按自定义参数处理，照常应用零效果，不会破坏现有格式。</p>
+     */
+    private void applyNoEffect() {
+        for (int i = 0; i < P_COUNT; i++) values[i] = 0;
+        for (int i = 0; i < adjParams.length; i++) adjParams[i] = 0;
+        for (int i = 0; i < flashParams.length; i++) flashParams[i] = 0;
+        for (int i = 0; i < toneParams.length; i++) toneParams[i] = 0;
+        int[] dmk = Makeup.defaults();
+        for (int i = 0; i < makeupParams.length; i++) {
+            makeupParams[i] = i < dmk.length ? dmk[i] : 0;
+        }
+        tonePreset = 0;
+        selectedPreset = NO_EFFECT_PRESET;
+        selectedUser = -1;
+        flashPresetSel = 0;   // 闪光同步落在「关闭」预设
+        paintSliders();
+        paintAdjust();
+        paintToneBits();
+        paintFlashBits();
+        paintMakeupBits();
+        paintPresetPills();
+        persistCurrent();
+        if (statusTxt != null) {
+            statusTxt.setText("已切换为「无效果」：全部参数归零，预览回到原图");
+        }
+        snack("已切换为「无效果」· 可点「前后对比」查看原图");
     }
 
     /** v13「恢复默认」：皮肤 6 + 塑形 5 + 肤色 6 + 闪光 5 全部复位到出厂默认值 */
@@ -1910,11 +1971,15 @@ public final class BeautyPage {
     /** 预设条高亮：内置按名字匹配，自定义按位置匹配。 */
     private void paintPresetPills() {
         if (presetRow == null) return;
-        // 动态预设条：第 0 个是「预设」标签，之后依次内置 4 → 自定义 → 「+」
+        // 动态预设条：第 0 个是「预设」标签，第 1 个是「无效果」，之后依次内置 4 → 自定义 → 「+」
         for (int k = 0; k < presetRow.getChildCount(); k++) {
             View v = presetRow.getChildAt(k);
             if (!(v instanceof Ui.Chip)) continue;
             Ui.Chip chip = (Ui.Chip) v;
+            if (chip == noEffectPill) {
+                chip.setOn(selectedPreset == NO_EFFECT_PRESET);
+                continue;
+            }
             String s = chip.getText() == null ? "" : chip.getText().toString();
             if ("+".equals(s)) continue;
             int bi = -1;
@@ -1925,8 +1990,8 @@ public final class BeautyPage {
             if (bi >= 0) {
                 sel = (bi == selectedPreset);
             } else {
-                // 自定义预设：只有当前应用的那个高亮（按位置）
-                int idxInCustom = k - 1 - PRESET_NAMES.length;
+                // 自定义预设：只有当前应用的那个高亮（按位置；前面多了「预设」标签 + 「无效果」芯片）
+                int idxInCustom = k - 2 - PRESET_NAMES.length;
                 sel = (selectedUser >= 0 && idxInCustom == selectedUser);
             }
             chip.setOn(sel);
@@ -1949,6 +2014,7 @@ public final class BeautyPage {
                     @Override public void onChanged(int v, boolean fromUser) {
                         if (!fromUser || syncing) return;
                         toneParams[pIdx] = v;
+                        leaveNoEffect();
                         schedulePreview(300);
                     }
                 });
@@ -1984,6 +2050,7 @@ public final class BeautyPage {
                         if (!fromUser || syncing) return;
                         flashParams[idx] = v;
                         clearFlashPresetHighlight();
+                        leaveNoEffect();
                         schedulePreview(300);
                     }
                 });
@@ -2004,6 +2071,8 @@ public final class BeautyPage {
             c.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     flashParams[com.fish.lumixhdr.FlashLook.P_TEMP] = temp;
+                    clearFlashPresetHighlight();
+                    leaveNoEffect();
                     paintFlashBits();
                     schedulePreview(40);
                 }
@@ -2016,35 +2085,45 @@ public final class BeautyPage {
         paintFlashBits();
     }
 
-    /** 闪光预设：一键填入一组补光参数（互斥芯片）。 */
+    /**
+     * 闪光场景预设（v82）：放在「闪光模拟」Tab 顶部，一键填入 7 项参数
+     * （关闭 / 自然补光 / 柔光 / 强闪 / 影棚感 / 夜景，中文标签与数值都来自 FlashLook）。
+     * 用横向可滚动的芯片行，窄屏 / 平板不挤；高亮当前选中的预设。
+     */
     private void addFlashPresetRow(LinearLayout parent) {
         LinearLayout row = Ui.vbox(a);
-        row.addView(Ui.label(a, "闪光预设"), Ui.lp(-1, -2));
-        LinearLayout chips = Ui.hbox(a);
-        for (int i = 0; i < com.fish.lumixhdr.FlashLook.PRESET_NAMES.length; i++) {
+        row.addView(Ui.label(a, "场景预设"), Ui.lp(-1, -2));
+        int n = com.fish.lumixhdr.FlashLook.PRESET_NAMES.length;
+        Ui.Chip[] chips = new Ui.Chip[n];
+        for (int i = 0; i < n; i++) {
             final int idx = i;
-            Ui.Chip c = Ui.chip(a, com.fish.lumixhdr.FlashLook.PRESET_NAMES[i], false);
+            Ui.Chip c = Ui.chip(a, com.fish.lumixhdr.FlashLook.PRESET_NAMES[i], i == flashPresetSel);
             c.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    int[] p = com.fish.lumixhdr.FlashLook.PRESETS[idx];
+                    int[] p = com.fish.lumixhdr.FlashLook.preset(idx);
                     System.arraycopy(p, 0, flashParams, 0, flashParams.length);
+                    flashPresetSel = idx;
+                    leaveNoEffect();
                     paintFlashBits();
                     if (statusTxt != null) {
-                        statusTxt.setText("闪光预设「" + com.fish.lumixhdr.FlashLook.PRESET_NAMES[idx] + "」已填入");
+                        statusTxt.setText(idx == 0
+                                ? "闪光已关闭：7 项参数全部归零"
+                                : "闪光预设「" + com.fish.lumixhdr.FlashLook.PRESET_NAMES[idx] + "」已填入");
                     }
                     schedulePreview(60);
                 }
             });
             flashPresetPills[i] = c;
-            chips.addView(c, Ui.lpMargin(a, -2, Ui.dp(a, 34), 0, 0, Ui.S2, 0));
+            chips[i] = c;
         }
-        row.addView(chips, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        row.addView(Ui.chipScroll(a, chips), Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         parent.addView(row, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
         paintFlashBits();
     }
 
-    /** 取消闪光预设的高亮（改了滑杆就说明不是预设值了）。 */
+    /** 取消闪光预设的高亮（改了滑杆 / 色温就说明不是预设值了）。 */
     private void clearFlashPresetHighlight() {
+        flashPresetSel = -1;
         for (Ui.Chip t : flashPresetPills) {
             if (t == null) continue;
             t.setOn(false);
@@ -2090,6 +2169,10 @@ public final class BeautyPage {
                 if (t == null) continue;
                 t.setOn(flashParams[com.fish.lumixhdr.FlashLook.P_TEMP] == i - 1);
             }
+            for (int i = 0; i < flashPresetPills.length; i++) {
+                Ui.Chip c = flashPresetPills[i];
+                if (c != null) c.setOn(i == flashPresetSel);
+            }
         } finally { syncing = false; }
     }
 
@@ -2134,6 +2217,7 @@ public final class BeautyPage {
             o.put("order", nextOrder(arr));
             arr.put(o);
             saveUserPresets(arr);
+            selectedPreset = -1;
             selectedUser = arr.length() - 1;
             rebuildPresetBar();
             persistCurrent();
@@ -2200,6 +2284,15 @@ public final class BeautyPage {
         presetRow.removeAllViews();
         TextView label = Ui.label(a, "预设");
         presetRow.addView(label, Ui.lpMargin(a, -2, -2, 0, 0, Ui.S2, 0));
+        // v82：最前面固定「无效果」芯片（一键归零 / 原图对比），内置 4 个预设顺延在后
+        noEffectPill = mkPresetPill(NO_EFFECT_NAME);
+        noEffectPill.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                applyNoEffect();
+                schedulePreview(60);
+            }
+        });
+        presetRow.addView(noEffectPill, Ui.lpMargin(a, -2, Ui.dp(a, 34), 0, 0, Ui.S2, 0));
         presetPills = new Ui.Chip[PRESET_NAMES.length];
         for (int i = 0; i < PRESET_NAMES.length; i++) {
             final int idx = i;
@@ -2334,6 +2427,7 @@ public final class BeautyPage {
             tonePreset = (tp >= 0 && tp < com.fish.lumixhdr.SkinTone.PRESET_NAMES.length) ? tp : 0;
             selectedPreset = (selPreset >= 0 && selPreset < PRESET_NAMES.length) ? selPreset : -1;
             selectedUser = -1;
+            flashPresetSel = com.fish.lumixhdr.FlashLook.isZero(flashParams) ? 0 : -1;
             String nm = o.optString("name", "");
             long od = o.optLong("order", 0);
             org.json.JSONArray srt = sortedUserPresets();
@@ -2773,7 +2867,9 @@ public final class BeautyPage {
         if (facePrev == null || facePrev.geom == null) {
             // v19.1：全身照没脸时，只要开了身体塑形仍然要出预览
             // v80：只调「调整」分组（曝光等）时没脸也要出预览，否则滑杆看着像坏的
-            if (!bodyOnPrev && Adjust.isOff(adjParams)) return;
+            // 「无效果」必须把预览刷回原图（无人脸的全身照也一样）
+            if (!bodyOnPrev && Adjust.isOff(adjParams)
+                    && selectedPreset != NO_EFFECT_PRESET) return;
         }
         if (previewBusy) { previewPending = true; return; }
         previewBusy = true;

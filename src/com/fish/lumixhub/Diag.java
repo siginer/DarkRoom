@@ -36,6 +36,8 @@ public final class Diag {
 
     private static volatile String path;
     private static volatile boolean started;
+    /** 诊断日志总开关：默认关闭（设置页可开）；关闭时完全不写文件、不占队列、不刷 logcat。 */
+    private static volatile boolean enabled;
 
     private static final LinkedBlockingQueue<String> QUEUE = new LinkedBlockingQueue<String>(MAX_QUEUE);
     private static volatile Thread flusher;
@@ -46,6 +48,27 @@ public final class Diag {
     public static synchronized void init(Context c) {
         if (started || c == null) return;
         started = true;
+        boolean on = false;
+        try { on = AppSettings.diagLog(); } catch (Throwable ignored) { }
+        enabled = on;
+        if (!enabled) return;      // 默认关闭：不建目录/文件，不写任何日志
+        setupPath(c);
+        log("app", "===== 启动 " + M3.BRAND + " " + version(c) + " · Android " + android.os.Build.VERSION.RELEASE
+                + " · log=" + path + " =====");
+    }
+
+    /** 设置页切换诊断日志：立即生效。 */
+    public static synchronized void setEnabled(Context c, boolean on) {
+        boolean was = enabled;
+        enabled = on;
+        if (!on) return;
+        if (c != null && path == null) setupPath(c);
+        if (!was) log("app", "===== 诊断日志已开启 =====");
+    }
+
+    public static boolean isEnabled() { return enabled; }
+
+    private static void setupPath(Context c) {
         try {
             File dir = new File(Environment.getExternalStoragePublicDirectory(
                     Environment.DIRECTORY_PICTURES), "LumixHub");
@@ -57,8 +80,6 @@ public final class Diag {
                 if (f != null) path = new File(f, "diag.log").getAbsolutePath();
             } catch (Throwable ignored) { }
         }
-        log("app", "===== 启动 " + M3.BRAND + " " + version(c) + " · Android " + android.os.Build.VERSION.RELEASE
-                + " · log=" + path + " =====");
     }
 
     private static String version(Context c) {
@@ -71,7 +92,7 @@ public final class Diag {
     public static String path() { return path == null ? "" : path; }
 
     public static void log(String tag, String msg) {
-        if (msg == null) return;
+        if (msg == null || !enabled) return;   // 诊断日志默认关闭
         android.util.Log.i("darkroom", tag + ": " + msg);
         if (path == null) return;
         String line;

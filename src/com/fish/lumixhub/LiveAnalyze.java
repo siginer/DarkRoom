@@ -79,6 +79,9 @@ public final class LiveAnalyze {
         if (argb == null || w < 3 || h < 3 || argb.length < n) return out;
         int[] l = new int[n];
         for (int i = 0; i < n; i++) l[i] = luma(argb[i]);
+        int[] gxs = new int[n];
+        int[] gys = new int[n];
+        int[] mag = new int[n];
         for (int y = 1; y < h - 1; y++) {
             int row = y * w;
             for (int x = 1; x < w - 1; x++) {
@@ -88,8 +91,27 @@ public final class LiveAnalyze {
                         - l[i + w - 1] + l[i + w + 1];
                 int gy = -l[i - w - 1] - 2 * l[i - w] - l[i - w + 1]
                         + l[i + w - 1] + 2 * l[i + w] + l[i + w + 1];
-                int m = (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
-                if (m >= threshold) out[i] = color;
+                gxs[i] = gx;
+                gys[i] = gy;
+                mag[i] = (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
+            }
+        }
+        // 细化成 1px 边（非极大值抑制）：沿梯度主轴只保留局部峰的第一个像素，解决峰值线条太粗
+        for (int y = 1; y < h - 1; y++) {
+            int row = y * w;
+            for (int x = 1; x < w - 1; x++) {
+                int i = row + x;
+                int m = mag[i];
+                if (m < threshold) continue;
+                int gx = gxs[i], gy = gys[i];
+                int agx = gx < 0 ? -gx : gx, agy = gy < 0 ? -gy : gy;
+                boolean keep;
+                if (agx >= agy) {
+                    keep = m > mag[i - 1] && m >= mag[i + 1];
+                } else {
+                    keep = m > mag[i - w] && m >= mag[i + w];
+                }
+                if (keep) out[i] = color;
             }
         }
         return out;

@@ -125,6 +125,20 @@ public final class SettingsPage {
                 }), new LinearLayout.LayoutParams(-1, -2));
         body.addView(cOps, new LinearLayout.LayoutParams(-1, -2));
 
+        // ---------------- 诊断 ----------------
+        body.addView(Ui.sectionTitle(a, "诊断"));
+        LinearLayout cDiag = Ui.card(a);
+        cDiag.addView(new Ui.SwitchRow(a, "诊断日志",
+                "记录连接 / 取景 / 自动传输日志到 Pictures/LumixHub/diag.log（默认关闭，排查问题时再开启）",
+                AppSettings.diagLog(), new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton b, boolean v) {
+                        AppSettings.setDiagLog(v);
+                        Diag.setEnabled(a, v);
+                        UiDialog.snack(a, v ? "诊断日志已开启" : "诊断日志已关闭");
+                    }
+                }).view, new LinearLayout.LayoutParams(-1, -2));
+        body.addView(cDiag, new LinearLayout.LayoutParams(-1, -2));
+
         // ---------------- 存储 ----------------
         body.addView(Ui.sectionTitle(a, "存储"));
         LinearLayout cStore = Ui.card(a);

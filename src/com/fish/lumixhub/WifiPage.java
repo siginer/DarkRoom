@@ -23,6 +23,7 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -40,6 +41,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.fish.NativeRes;
+import com.fish.lumixhub.wifi.AutoTransferLedger;
 import com.fish.lumixhub.wifi.CamBle;
 import com.fish.lumixhub.wifi.CamFile;
 import com.fish.lumixhub.wifi.CameraLine;
@@ -50,7 +52,6 @@ import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.Locale;
@@ -102,6 +103,31 @@ public final class WifiPage {
     private boolean logExpanded;
     private TextView autoStateTv;
     private volatile boolean inBatch;
+    /** 是否真的正在下载照片：只有真传输才显示「传输中」/拦开取景/进度；连接握手、建基线都不算。 */
+    private volatile boolean photoTransfer;
+    /** 用户点了实时取景但相机正忙（连接/读取信息）：等空闲后自动打开。 */
+    private volatile boolean pendingLiveOpen;
+    private volatile long pendingLiveSince;
+    private final Runnable pendingLiveOpenTask = new Runnable() {
+        @Override public void run() {
+            if (!pendingLiveOpen || closed) return;
+            if (LivePage.isOpen()) { pendingLiveOpen = false; return; }
+            if (busy || inBatch || photoTransfer) {
+                if (SystemClock.uptimeMillis() - pendingLiveSince > 90000L) {
+                    pendingLiveOpen = false;
+                    log("延迟打开实时取景超时（相机一直忙），已取消");
+                    return;
+                }
+                ui.postDelayed(this, 500);
+                return;
+            }
+            pendingLiveOpen = false;
+            if (cam == null || !camAlive) { log("延迟打开实时取景取消：相机已断开"); return; }
+            if (blockDuringTransfer("开取景")) return;
+            log("相机已空闲 → 自动打开实时取景");
+            LivePage.open(a, cam);
+        }
+    };
     /** 用户在全局进度浮层上点了「取消」：本张传完就停止本轮，别再继续怼相机。 */
     private volatile boolean cancelRequested;
     private String transferName = "";
@@ -175,28 +201,45 @@ public final class WifiPage {
     private volatile boolean closed;
     private volatile boolean autoPrimed;
     private volatile boolean autoCheckScheduled;
+    /** Lab 图库兜底基线是否已建立（连接时把图库最新 N 张记进账本，兜底只取此后新拍的）。 */
+    private volatile boolean autoGalleryBaselineReady;
+    /** 事件兜底比对时读相机图库最新的张数。 */
+    private static final int AUTO_GALLERY_N = 30;
     /**
-     * 相册/取景占用相机期间到达的快门事件。以前这种事件会被直接丢弃，
+     * 相册/取景占用相机期间到达的新照片事件。以前这种事件会被直接丢弃，
      * 用户在「相机相册」里看图的同一时刻拍照，那张照片就永远不会自动传（0.5.26 真机复现）。
      * 现在先记下，等相册/取景关闭后补查。
      */
     private volatile boolean autoEventPending;
-    /** 传完一批后「尾巴检查」的连续次数：最多补两次，避免退化成常驻轮询。 */
-    private int tailStreak;
+    /** 传完一批后「尾巴检查」的连续次数：最多补两次，避免退化成常驻轮询；每次新事件清零。 */
+    private volatile int tailStreak;
     private int lastNotifyPct = -1;
-    private final Set<String> seen = new HashSet<>();
-    /**
-     * 同一张照片的连续失败次数。相机在 err_critical 状态下对 /media/image 一律回
-     * HTTP 200 + 58 字节 JSON 错误体，此时反复请求只会把相机越打越死。
-     * 累计 3 次即放弃（进 seen），避免一张坏图拖垮整条自动传输链路。
-     * 仅由 drainPendingTransfers 所在的 worker 线程访问，无需同步。
-     */
-    private final java.util.Map<String, Integer> transferFails = new java.util.HashMap<>();
+    /** 自动传输的已处理 / 失败计数账本（规则与单测见 AutoTransferLedger）。 */
+    private final AutoTransferLedger transferLedger = new AutoTransferLedger();
+    /** 收到相机端「发送到手机」通知（通道②）后置位，由下一次自动检查消费；绝不做周期轮询。 */
+    private volatile boolean autoChannel2Pending;
+    /** 收到 AUTO_TRANSFER_OBJ 后置位：先查官方 /media/transfer/* 队列并 transfer/notify 确认（相机拍完每帧等这个）。 */
+    private volatile boolean autoObjTransferPending;
+    /** 相机整体拒绝 / 进不了回放态后的冷却截止（uptimeMillis）：冷却期内不再响应自动传输事件。 */
+    private volatile long autoCooldownUntil;
+    /** 本轮是否因相机整体拒绝 / 进不了回放态而中止：调度层看到后停止补查。 */
+    private volatile boolean autoRoundAborted;
+    /** 本轮有照片单独下载失败（非相机整体拒绝）：调度层据此不做「尾巴检查」，避免短时间反复重试同一张。 */
+    private volatile boolean autoBatchFailed;
+    /** 当前 drain 是否由自动传输调度触发（只有自动链路才在传完后触发自动 HDR / 自动美颜）。 */
+    private volatile boolean autoBatchOrigin;
+    private static final long AUTO_COOLDOWN_MS = 30000L;
+    /** 自动传输开关行；null = 页面还没建好。 */
+    private Ui.SwitchRow autoSwitchRow;
+    /** 程序改自动传输开关时别再回调监听器，否则会自己触发自己。 */
+    private boolean syncingAutoSwitch;
+    /** 「自动 HDR 合成」与「自动美颜」开关行；null = 还没建好。 */
+    private Ui.SwitchRow autoHdrRow, autoBeautyRow;
 
     private WifiPage(Activity act) {
         this.a = act;
-        // 自动传输已按用户要求整体下线：不读旧开关的 true，永远保持手动模式。
-        auto = false;
+        auto = AppSettings.autoTransfer();
+        applyAutoPostDefaultsOnce();
         this.root = new FrameLayout(act);
         this.root.setBackgroundColor(M3.BG);
         // 页面根必须自己接住触摸，否则点在空白处会穿透到下层页面
@@ -254,7 +297,7 @@ public final class WifiPage {
      */
     public static boolean isTransferring() {
         final WifiPage p = I;
-        return p != null && (p.busy || p.inBatch);
+        return p != null && (p.inBatch || p.photoTransfer);
     }
 
     /** 只退出界面，不断会话：worker / 网络绑定 / cam 都保留，后台继续保活。 */
@@ -333,8 +376,8 @@ public final class WifiPage {
         pageScroll = sc.scroll;
         pageBody = sc.body;
         wideLayout = Ui.wide(a);
-        // 宽屏上诊断日志默认展开：平板下半屏本来就空着，日志面板正好把空间用起来。
-        logExpanded = wideLayout;
+        // 诊断日志默认关闭：关闭时整个日志分组不显示、也不往页内追加；到「设置 → 诊断」开启后才出现
+        logExpanded = wideLayout && AppSettings.diagLog();
 
         wifiWanted = AppSettings.wifiOnConnect();
 
@@ -372,7 +415,7 @@ public final class WifiPage {
         // 原先进度条只长在本页 root 里，一离开这一页就整块消失 ——「看不到进度条」就是这么来的。
 
         cm = (ConnectivityManager) a.getSystemService(Context.CONNECTIVITY_SERVICE);
-        log(M3.BRAND + " 0.5.62 · 拍摄与手动传输 · 页面实例 #" + inst);
+        log(M3.BRAND + " 0.5.63 · 拍摄与手动传输 · 页面实例 #" + inst);
         log("目标 " + LumixCam.DEFAULT_IP + " · 相机握手");
         if (!hasAllFiles()) log("[注意] 未授予「所有文件访问」，下载可能写不进 Pictures/LumixHub");
 
@@ -505,7 +548,7 @@ public final class WifiPage {
         line.addView(stateTv, Ui.lp(0, -2, 1));
         col.addView(line, Ui.lp(-1, -2));
 
-        camTv = Ui.text(a, "连接后手动下载照片", 13, M3.ON_SURFACE_VARIANT, false);
+        camTv = Ui.text(a, auto ? "连接后拍完自动下载新照片（也可进相机相册手动下）" : "连接后手动下载照片", 13, M3.ON_SURFACE_VARIANT, false);
         camTv.setMaxLines(2);
         camTv.setEllipsize(TextUtils.TruncateAt.END);
         col.addView(camTv, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
@@ -651,16 +694,53 @@ public final class WifiPage {
         LinearLayout line = Ui.hbox(a);
         transferDot = Ui.dot(a, Ui.TONE_NEUTRAL, 10);
         line.addView(transferDot, Ui.lpMargin(a, Ui.dp(a, 10), Ui.dp(a, 10), 0, 0, Ui.S2, 0));
-        autoStateTv = Ui.body(a, "手动模式：照片不会自动下载");
+        autoStateTv = Ui.body(a, auto ? "自动传输已开启 · 连接相机后生效" : "手动模式：照片不会自动下载");
         autoStateTv.setMaxLines(2);
         autoStateTv.setEllipsize(TextUtils.TruncateAt.END);
         line.addView(autoStateTv, Ui.lp(0, -2, 1));
         card.addView(line, Ui.lp(-1, -2));
 
+        autoSwitchRow = new Ui.SwitchRow(a, "自动传输新照片",
+                "相机拍完自动下载到本机（JPG / HEIF）；RAW 请进相机相册手动选",
+                AppSettings.autoTransfer(), new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton b, boolean v) {
+                        if (syncingAutoSwitch) return;
+                        onAutoSwitch(v);
+                    }
+                });
+        card.addView(autoSwitchRow.view, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+
         TextView autoTip = Ui.caption(a,
-                "拍完进「相机相册」勾选照片手动下载；老机型可先选 JPG / RAW / 两者。");
+                "开启后机身按快门 / 取景拍照会自动回传；连拍/包围曝光会等整组拍完再统一传输。"
+                + "没收到通知时点「同步新照片」兜底（会短暂进入回放）。");
         autoTip.setLineSpacing(Ui.dp(a, 2), 1.15f);
         card.addView(autoTip, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+
+        boolean hdrAuto = false, beautyAuto = false;
+        try { hdrAuto = com.fish.lumixhdr.HdrBoot.isAutoMerge(a); } catch (Throwable ignored) { }
+        try { beautyAuto = com.fish.lumixhdr.BeautyAuto.isEnabled(a); } catch (Throwable ignored) { }
+        autoHdrRow = new Ui.SwitchRow(a, "自动 HDR 合成（包围曝光）",
+                "包围曝光整组传到手机后自动合成 -HDR.jpg（与 HDR 页「自动合成」同步）",
+                hdrAuto, new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton b, boolean v) {
+                        try { com.fish.lumixhdr.HdrBoot.setAutoMerge(a, v); } catch (Throwable ignored) { }
+                        log("自动处理：自动 HDR 合成 → " + (v ? "开" : "关"));
+                        if (v) {
+                            try { com.fish.lumixhdr.HdrBoot.onTransferTick(a.getApplicationContext()); } catch (Throwable ignored) { }
+                        }
+                    }
+                });
+        card.addView(autoHdrRow.view, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+
+        autoBeautyRow = new Ui.SwitchRow(a, "自动美颜（人像）",
+                "传回的人像 JPG 自动美颜并另存「-美化.jpg」，无脸自动跳过（与人像页「批量自动美颜」同步）",
+                beautyAuto, new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton b, boolean v) {
+                        try { com.fish.lumixhdr.BeautyAuto.setEnabled(a, v); } catch (Throwable ignored) { }
+                        log("自动处理：自动美颜 → " + (v ? "开" : "关"));
+                    }
+                });
+        card.addView(autoBeautyRow.view, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
         galleryStatusTv = Ui.caption(a, "未连接相机");
         card.addView(galleryStatusTv, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
@@ -675,6 +755,17 @@ public final class WifiPage {
             }
         });
         card.addView(album, Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
+
+        LinearLayout syncNow = Ui.row(a, M3Icon.REFRESH, "同步新照片",
+                "比对相机相册，补传漏掉的新照片（会短暂进入回放）",
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (cam == null || !camAlive) { log("先在「连接相机」完成握手，再同步新照片"); return; }
+                if (blockDuringTransfer("同步新照片")) return;
+                syncFromGallery();
+            }
+        });
+        card.addView(syncNow, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
         LinearLayout live = Ui.row(a, M3Icon.CAMERA, "实时取景", "打开相机的实时画面",
                 new View.OnClickListener() {
@@ -1187,6 +1278,7 @@ public final class WifiPage {
                 @Override public void onShot() {
                     if (!auto) return;
                     log("收到相机快门结果（BLE），准备自动传输…");
+                    tailStreak = 0;
                     scheduleAutoCheck(2000, 6);
                 }
             });
@@ -1231,13 +1323,14 @@ public final class WifiPage {
                     ui.post(new Runnable() {
                         @Override public void run() {
                             if (bleStateTv != null) bleStateTv.setText("已登记：" + cam.model + " / fw " + cam.firmware);
-                            if (camAlive && auto && WifiPage.this.cam != null && !WifiPage.this.cam.lab) {
-                                // 老机型补建成功：Wi-Fi 会话已经在跑，补一条自动传输启动，
-                                // 之后机身按快门就会通过 BLE 报事件，2 秒内开始取图。
+                            if (camAlive && auto && WifiPage.this.cam != null) {
+                                // Wi-Fi 会话已经在线（Lab / 老机型都算）：补发官方 AUTO_TRANSFER START_CMD=01。
+                                // 少了这一步，相机的「拍摄后自动待传」根本不会启动（S9 上表现为待传队列永远是空的）。
                                 cam.startAutoTransfer();
-                                rememberOldCamera(WifiPage.this.cam.model);   // 补上 BLE 名，下次一键重连更快
-                                log("老机型：BLE 就绪（" + cam.model + "），补发 AUTO_TRANSFER START_CMD");
-                                autoStatus("实时传输已就绪 · 机身按快门后自动传回 · " + now());
+                                String line = WifiPage.this.cam.lineName();
+                                if (!WifiPage.this.cam.lab) rememberOldCamera(WifiPage.this.cam.model);
+                                log("自动传输：BLE 就绪（" + cam.model + " · " + line + "），补发 AUTO_TRANSFER START_CMD");
+                                autoStatus("自动传输已就绪 · 机身按快门后自动传回 · " + now());
                                 return;
                             }
                             if (!wifiWanted) {
@@ -1577,7 +1670,15 @@ public final class WifiPage {
      *   所以入口必须堵死：宁可让用户等十几秒，也不能把相机打死。
      */
     private boolean blockDuringTransfer(String action) {
-        if (!inBatch && !busy) return false;
+        if (!inBatch && !busy && !photoTransfer) return false;
+        if (!inBatch && !photoTransfer) {
+            // 不是传照片，只是连接 / 握手 / 读信息占着相机：别误报「正在传照片」
+            log("已拦下「" + action + "」：相机正忙（连接/读取信息），当前并没有在传照片");
+            final String m = "相机正在连接或读取信息，请稍候再" + action + "。";
+            try { UiDialog.snack(a, m); } catch (Throwable ignored) { }
+            autoStatus("相机忙（连接/读取信息）· 暂不能" + action);
+            return true;
+        }
         log("已拦下「" + action + "」：后台正在传输照片，此时切模式会把相机锁进 err_critical");
         // ★ 只说"传完再开"会让人以为卡死了（大图一张要十几秒，一批可能几分钟）。
         //   必须告诉用户还有一条路：进度条上那个「取消」。
@@ -1587,6 +1688,28 @@ public final class WifiPage {
             UiDialog.snack(a, msg);
         } catch (Throwable ignored) { }
         autoStatus("传输中 · 暂时不能" + action + "（点进度条「取消」可提前结束）");
+        return true;
+    }
+
+    /**
+     * 供 LivePage 调用：相机正忙但不是在传照片（连接/握手/读信息）时，把打开取景排队，空闲后自动打开。
+     * @return true = 已排队（调用方别再弹失败）；false = 没排队（空闲或真正在传照片，按原逻辑处理）
+     */
+    public static boolean deferOpenLiveIfBusy() {
+        final WifiPage p = I;
+        if (p == null || p.closed) return false;
+        if (!(p.busy || p.inBatch || p.photoTransfer)) return false;
+        if (p.inBatch || p.photoTransfer) return false;
+        p.ui.post(new Runnable() {
+            @Override public void run() {
+                if (p.closed) return;
+                p.pendingLiveOpen = true;
+                p.pendingLiveSince = SystemClock.uptimeMillis();
+                p.log("实时取景请求已排队：相机正忙（连接/读取信息），空闲后自动打开");
+                p.ui.removeCallbacks(p.pendingLiveOpenTask);
+                p.ui.postDelayed(p.pendingLiveOpenTask, 400);
+            }
+        });
         return true;
     }
 
@@ -1604,6 +1727,8 @@ public final class WifiPage {
     private void onWifiSwitch(boolean on) {
         if (!on) { setCameraMode(0); return; }
         wifiWanted = true;
+        auto = AppSettings.autoTransfer();
+        syncAutoSwitch(auto);
         if (ble == null || !ble.ready()) {
             state("已开启：下次连接相机时同时开 Wi-Fi");
             log("Wi-Fi 开关：开（蓝牙未就绪，下次连接生效）");
@@ -1620,6 +1745,9 @@ public final class WifiPage {
         if (mode == 0) {
             wifiWanted = false;
             auto = false;
+            autoEventPending = false;
+            autoChannel2Pending = false;
+            syncAutoSwitch(false);
             if (ble != null) ble.openAp = false;
             final LumixCam old = cam;
             final boolean wasAlive = camAlive;
@@ -1650,6 +1778,8 @@ public final class WifiPage {
             return;
         }
         wifiWanted = true;
+        auto = AppSettings.autoTransfer();
+        syncAutoSwitch(auto);
         if (ble == null || !ble.ready()) {
             state("先扫描并连接相机蓝牙");
             return;
@@ -1667,6 +1797,16 @@ public final class WifiPage {
             // 返回拍摄页只恢复等待，不主动读取待传队列。
         }
         if (mode == 2 && cam != null && camAlive) {
+            // 相机只是在连接/读信息：排队，空闲后自动打开取景，别误报「正在传照片」
+            if (busy && !inBatch && !photoTransfer) {
+                pendingLiveOpen = true;
+                pendingLiveSince = SystemClock.uptimeMillis();
+                log("实时取景将延迟打开：相机正忙（连接/读取信息），空闲后自动打开");
+                ui.removeCallbacks(pendingLiveOpenTask);
+                ui.postDelayed(pendingLiveOpenTask, 400);
+                try { UiDialog.snack(a, "相机正在准备，就绪后自动打开实时取景"); } catch (Throwable ignored) { }
+                return;
+            }
             // ★ 取景页会发 stop-stream + recmode，绝不能和后台传输并发。
             if (blockDuringTransfer("开取景")) return;
             LivePage.open(a, cam);
@@ -1731,19 +1871,47 @@ public final class WifiPage {
                         // busy 在复合操作期间抑制保活；认证完成后再启动。
                         startKeepAlive();
                         if (cam.lab) {
-                            // 手动模式：连接后只保持机身优先与拍摄态，不再起任何自动传输会话。
                             cam.ensureBodyPriority();
                             files.clear();
-                            ui.post(new Runnable() { @Override public void run() {
-                                showFiles();
-                                state("相机已连接 · 拍摄模式");
-                                autoStatus("手动模式：拍完进「相机相册」勾选下载，不会自动传");
-                                galleryStatusTv.setText("只有手动打开相册才读图库；下载完退出相册会自动交还拍摄态");
-                            } });
-                            int seenCount;
-                            synchronized (seen) { seenCount = seen.size(); }
-                            log("Lab 连接完成：默认拍摄，自动传输已下线，seen=" + seenCount);
-                            CameraKeepService.start(a, "相机会话在线 · 手动传输");
+                            if (auto) {
+                                // 基线必须最先做：官方待传队列 + 图库最新 N 张都记为已见，只自动传连接之后新拍的。
+                                // 图库基线会短暂进回放态，所以必须放在「切回拍摄态」之前。
+                                prepareAutoBaseline(cam);
+                            }
+                            // ★ 连接后相机可能停在回放态（cammode=play）：此时 BLE 遥控 / 机身快门都不出片，
+                            //   自动待传队列也永远不会来。先确认拍摄态，不在 rec 就发 recmode 交还机身。
+                            String mode0 = cam.labCamMode();
+                            if (!"rec".equalsIgnoreCase(mode0)) {
+                                if (mode0 == null || mode0.trim().isEmpty() || "?".equals(mode0.trim())) {
+                                    log("Lab 连接后 cammode 读不到（" + mode0 + "），跳过自动切拍摄态");
+                                } else {
+                                    log("Lab 连接后 cammode=" + mode0 + "（不在拍摄态）→ 发 recmode 交还机身");
+                                    boolean recBack = cam.switchToRec();
+                                    log("Lab 连接后交还拍摄态：" + (recBack ? "ok" : "失败")
+                                            + " · cammode=" + cam.labCamMode());
+                                }
+                            }
+                            if (auto) {
+                                final int seenCount = transferLedger.seenCount();
+                                ui.post(new Runnable() { @Override public void run() {
+                                    showFiles();
+                                    state("相机已连接 · 拍摄模式");
+                                    autoStatus("自动传输已开启 · 等待新照片 · " + now());
+                                    galleryStatusTv.setText("自动传输已开启；手动打开相册下载完退出会自动交还拍摄态");
+                                } });
+                                log("Lab 连接完成：默认拍摄，自动传输已开启，seen=" + seenCount);
+                                startAutoBridge();
+                                CameraKeepService.start(a, "相机会话在线 · 自动传输");
+                            } else {
+                                ui.post(new Runnable() { @Override public void run() {
+                                    showFiles();
+                                    state("相机已连接 · 拍摄模式");
+                                    autoStatus("手动模式：拍完进「相机相册」勾选下载，不会自动传");
+                                    galleryStatusTv.setText("只有手动打开相册才读图库；下载完退出相册会自动交还拍摄态");
+                                } });
+                                log("Lab 连接完成：默认拍摄，自动传输已关闭，seen=" + transferLedger.seenCount());
+                                CameraKeepService.start(a, "相机会话在线 · 手动传输");
+                            }
                         } else {
                             // ★★★ 老机型专线（LUMIX Sync / Image App）：
                             //   这条路和新机型完全分开——不碰 /remote/*、不碰 operatepriority、
@@ -1797,15 +1965,37 @@ public final class WifiPage {
         // 记一笔：下次从「最近连接」点一下就能回来，不用再扫二维码。
         rememberOldCamera(c.model);
         files.clear();
-        ui.post(new Runnable() {
-            @Override public void run() {
-                showFiles();
-                state("相机已连接 · " + c.model + "（老机型 · 手动传输）");
-                autoStatus("手动模式：拍完进「相机相册」勾选下载，不会自动传");
-                galleryStatusTv.setText("老机型线：相机保持拍摄态；下载时临时进入回放，结束后自动交还");
-            }
-        });
-        CameraKeepService.start(a, "相机会话在线 · 手动传输");
+        if (auto) {
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    showFiles();
+                    state("相机已连接 · " + c.model + "（老机型 · 自动传输）");
+                    autoStatus("正在建立图库基线…");
+                    galleryStatusTv.setText("老机型线：相机保持拍摄态；取到新照片时临时进入回放，结束后自动交还");
+                    // BLE 不在线就自动补建（只听快门通知），否则机身快门事件永远到不了
+                    ensureAutoBleAttached();
+                }
+            });
+            // 基线必须现在建：第一次快门事件里再建会把刚拍的那张一起记成旧照片
+            primeOldLineBaseline(c);
+            startAutoBridge();
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    if (auto) autoStatus("自动传输已开启 · 等待新照片 · " + now());
+                }
+            });
+            CameraKeepService.start(a, "相机会话在线 · 自动传输");
+        } else {
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    showFiles();
+                    state("相机已连接 · " + c.model + "（老机型 · 手动传输）");
+                    autoStatus("手动模式：拍完进「相机相册」勾选下载，不会自动传");
+                    galleryStatusTv.setText("老机型线：相机保持拍摄态；下载时临时进入回放，结束后自动交还");
+                }
+            });
+            CameraKeepService.start(a, "相机会话在线 · 手动传输");
+        }
     }
 
     /**
@@ -1819,22 +2009,16 @@ public final class WifiPage {
      * 比丢第一张划算得多。</p>
      */
     private void primeOldLineBaseline(LumixCam c) {
-        int seenCount;
-        synchronized (seen) { seenCount = seen.size(); }
-        if (autoPrimed && seenCount > 0) {
+        int seenCount = transferLedger.seenCount();
+        if (autoPrimed && transferLedger.hasSeen()) {
             // 掉线重连不要重建基线：掉线期间拍的照片会因为「已在列表里」被并进基线而永久漏传。
             log("老机型：沿用已有基线（seen=" + seenCount + "），不重建");
-            galleryBaselineReady = true;
             return;
         }
         try {
             List<CamFile> list = c.listAll(20);
-            synchronized (seen) {
-                for (CamFile f : list) seen.add(f.id);
-            }
+            transferLedger.prime(list);
             autoPrimed = true;
-            // 图库监控必须认这条基线，否则它第一次运行会重建一次，把期间拍的照片全吞掉。
-            galleryBaselineReady = true;
             log("老机型基线：" + list.size() + " 张（之后新拍的才会自动传）");
             Diag.log("auto", "老机型基线建立完成：" + list.size() + " 条");
         } catch (Throwable t) {
@@ -1846,7 +2030,229 @@ public final class WifiPage {
         }
     }
 
-    private void refreshList() {
+    /**
+     * 自动传输基线（worker 线程调用，调用方已占住 busy）：
+     * Lab 线把当下官方待传队列里已有的项全部记为已见，只自动传连接之后新拍的；
+     * 老机型走图库基线 primeOldLineBaseline。
+     */
+    private void prepareAutoBaseline(final LumixCam c) {
+        if (c == null) return;
+        if (c.lab) {
+            if (!autoPrimed) {
+                try {
+                    List<CamFile> pending = c.listAutoTransfers(50);
+                    int n = pending == null ? 0 : pending.size();
+                    transferLedger.prime(pending);
+                    autoPrimed = true;
+                    log("Lab 自动传输基线：官方待传队列 " + n + " 项记为已见（只自动传之后新拍的）");
+                    Diag.log("auto", "Lab 自动传输基线完成：" + n + " 条");
+                } catch (Throwable t) {
+                    log("Lab 自动传输基线读取失败：" + t.getMessage());
+                }
+            }
+            // 图库基线不在这里做：S9 刚连上时图库接口可能连回 err_critical 并卡住十几秒，
+            // 把连接流程和取景/相册入口一起堵死（真机 21:20 实测连接后 45s 都在 busy）。
+            // 连接只建「官方待传队列」基线（一次轻量请求）；图库基线交给 startAutoBridge 里
+            // 的异步补建 scheduleGalleryBaselineRetry，失败也不影响连接完成。
+        } else if (!autoPrimed) {
+            primeOldLineBaseline(c);
+        }
+    }
+
+    /**
+     * Lab 图库基线（事件兜底比对用）：把当下图库最新 N 张记为已见。
+     * 仅由后台补建调用（worker 线程，外层已占 busy），失败由 scheduleGalleryBaselineRetry 重试。
+     */
+    private void prepareGalleryBaseline(final LumixCam c) {
+        if (c == null || !c.lab || !auto || autoGalleryBaselineReady) return;
+        boolean listed = false;
+        try {
+            // 真机实测（S9）：AUTO_TRANSFER_OBJ 通知确实会来，但 /auto-transfer/get-content-info 恒返回 0 张。
+            // 真正可靠的新照片发现方式是「图库最新 N 张比对」，所以要把已有的照片记进基线。
+            List<CamFile> latest = c.listLatest(AUTO_GALLERY_N);
+            listed = true;
+            transferLedger.prime(latest);
+            autoGalleryBaselineReady = true;
+            log("Lab 自动传输基线：图库最新 " + (latest == null ? 0 : latest.size())
+                    + " 张记为已见（兜底比对只取此后新拍的）");
+            Diag.log("auto", "Lab 图库基线完成：" + (latest == null ? 0 : latest.size()) + " 条");
+        } catch (Throwable t) {
+            log("Lab 图库基线读取失败：" + t.getMessage());
+        } finally {
+            if (listed) { try { c.returnToRec(); } catch (Throwable ignored) { } }
+        }
+    }
+
+    /**
+     * 告诉相机「自动传输已开启」：BLE 通道 CH_RCMD 写 01（官方 AUTO_TRANSFER START_CMD）。
+     * 必须在 Wi-Fi 会话在线之后发；BLE 还没就绪就等 onReady 回调里补发。UI 线程执行。
+     */
+    private void startAutoBridge() {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (!auto || !camAlive || cam == null) return;
+                try {
+                    CamBle b = ble;
+                    if (b != null && b.ready()) {
+                        b.startAutoTransfer();
+                        log("自动传输：已向相机发送 AUTO_TRANSFER START_CMD=01（" + cam.lineName() + "）");
+                    } else {
+                        log("自动传输：BLE 未就绪，等蓝牙登记完成后再发 START_CMD");
+                    }
+                } catch (Throwable t) {
+                    log("自动传输：发送 START_CMD 异常 " + t.getMessage());
+                }
+                // 连接瞬间相机可能正忙（刚重连 / 刚切模式），图库基线可能没建成；过几秒等相机空闲后补建，
+                // 否则事件兜底因缺少基线不会工作（真机 20-16 实测：重连后 playmode 被拒 → 基线跳过）。
+                if (cam != null && cam.lab && !autoGalleryBaselineReady) {
+                    scheduleGalleryBaselineRetry(3000, 6);
+                }
+            }
+        });
+    }
+
+    /** 图库基线补建（UI 线程调度，最多 attemptsLeft 次）：相机忙就等一会，建成即停。 */
+    private void scheduleGalleryBaselineRetry(final long delayMs, final int attemptsLeft) {
+        if (attemptsLeft <= 0 || !auto || closed || cam == null || !cam.lab || !camAlive
+                || autoGalleryBaselineReady) return;
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!auto || closed || cam == null || !cam.lab || !camAlive || autoGalleryBaselineReady) return;
+                // 用户要开取景 / 正在相册里：别抢相机，先让路，过会再补建基线
+                if (pendingLiveOpen || LivePage.isOpen() || CameraFilesPage.isOpen()) {
+                    scheduleGalleryBaselineRetry(3000, attemptsLeft);
+                    return;
+                }
+                if (busy) {
+                    scheduleGalleryBaselineRetry(2000, attemptsLeft);
+                    return;
+                }
+                busy = true;
+                WifiPage.this.run(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            final LumixCam c = cam;
+                            if (c != null && auto) prepareGalleryBaseline(c);
+                        } catch (Throwable t) {
+                            log("Lab 图库基线补建异常：" + t.getMessage());
+                        } finally {
+                            busy = false;
+                        }
+                        if (autoGalleryBaselineReady) {
+                            log("Lab 图库基线补建成功（兜底比对已就绪）");
+                            if (auto) autoStatus("自动传输已开启 · 等待新照片 · " + now());
+                        } else if (auto && !closed) {
+                            scheduleGalleryBaselineRetry(4000, attemptsLeft - 1);
+                        }
+                    }
+                });
+            }
+        }, Math.max(0, delayMs));
+    }
+
+    /**
+     * 老机型 Wi-Fi 已连、BLE 不在线时，自动补建一条只听快门通知的 BLE 链路。
+     * 扫到与当前热点同名的相机后由 showBleDevices 里的 autoBleAttach 分支自动连接；
+     * BLE 登记完成（onReady）会补发 AUTO_TRANSFER START_CMD。只在自动传输开启时调用（UI 线程）。
+     */
+    private void ensureAutoBleAttached() {
+        if (!auto || closed || cam == null || cam.lab || !camAlive) return;
+        CamBle b = ble;
+        if (b != null && b.ready()) return;
+        String name = lastSsid == null ? "" : lastSsid.trim();
+        if (name.isEmpty()) {
+            log("自动传输：不知道相机热点名，跳过自动补建 BLE（可用「同步新照片」兜底）");
+            return;
+        }
+        if (!blePermsGranted()) {
+            log("自动传输：缺少蓝牙权限，无法自动补建 BLE（可用「同步新照片」兜底）");
+            return;
+        }
+        autoBleName = name;
+        autoBleAttach = true;
+        log("自动传输：Wi-Fi 已连、BLE 未连 → 自动扫描补建蓝牙（目标 " + name + "）");
+        scanBle();
+    }
+
+    /** 把自动传输开关和持久化设置对齐到 on；程序触发的翻转不再回调监听器。 */
+    private void syncAutoSwitch(boolean on) {
+        if (autoSwitchRow == null || autoSwitchRow.sw == null) return;
+        if (autoSwitchRow.sw.isChecked() == on) return;
+        syncingAutoSwitch = true;
+        try { autoSwitchRow.sw.setChecked(on); } catch (Throwable ignored) { }
+        finally { syncingAutoSwitch = false; }
+    }
+
+    /** 用户拨动「自动传输新照片」开关。 */
+    private void onAutoSwitch(boolean on) {
+        AppSettings.setAutoTransfer(on);
+        auto = on;
+        log("自动传输：用户" + (on ? "开启" : "关闭"));
+        if (!on) {
+            autoEventPending = false;
+            autoChannel2Pending = false;
+            autoObjTransferPending = false;
+            tailStreak = 0;
+            try {
+                CamBle b = ble;
+                if (b != null && b.ready()) b.stopAutoTransfer();
+            } catch (Throwable ignored) { }
+            autoStatus("手动模式：照片不会自动下载");
+            if (camTv != null && !camAlive) camTv.setText("连接后手动下载照片");
+            if (camAlive) CameraKeepService.start(a, "相机会话在线 · 手动传输");
+            return;
+        }
+        if (!camAlive || cam == null) {
+            autoStatus("自动传输已开启 · 连接相机后生效");
+            if (camTv != null) camTv.setText("连接后拍完自动下载新照片（也可进相机相册手动下）");
+            return;
+        }
+        autoStatus("自动传输已开启 · 准备基线…");
+        scheduleAutoEnable(0);
+    }
+
+    /**
+     * 开启自动传输后的收尾（UI 线程调度）：等相机空闲 → 建基线 → 发 AUTO_TRANSFER START_CMD=01。
+     * 基线必须在任何新照片事件之前建好，所以这里不直接排 autoTick 检查。
+     */
+    private void scheduleAutoEnable(final long delayMs) {
+        if (!auto || closed || cam == null || !camAlive) return;
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!auto || closed || cam == null || !camAlive) return;
+                if (busy) {
+                    scheduleAutoEnable(1500);
+                    return;
+                }
+                busy = true;
+                WifiPage.this.run(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            final LumixCam c = cam;
+                            if (c != null) prepareAutoBaseline(c);
+                        } catch (Throwable t) {
+                            log("自动传输基线准备异常：" + t.getMessage());
+                        } finally {
+                            busy = false;
+                        }
+                        if (auto && camAlive) {
+                            startAutoBridge();
+                            autoStatus("自动传输已开启 · 等待新照片 · " + now());
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    if (!auto) return;
+                                    ensureAutoBleAttached();
+                                    CameraKeepService.start(a, "相机会话在线 · 自动传输");
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+        }, Math.max(0, delayMs));
+    }
+
+        private void refreshList() {
         if (cam == null) { log("先点「连接相机」"); return; }
         if (busy) { log("上一个操作还没结束"); return; }
         busy = true;
@@ -1941,12 +2347,14 @@ public final class WifiPage {
         if (selfLocked) busy = true;
         // 新一轮开始，清掉上一轮残留的取消标记
         cancelRequested = false;
+        autoRoundAborted = false;
         // ★ 取原图必须先让相机进回放态：rec 态下 /media/image 一律回
         //   HTTP 200 + 58 字节 err_critical，且相机内部要空转约 5 秒才放弃，
         //   表现就是"照片在相机屏上排队、手机这边就是传不下来"。
         //   这里只在真有照片要传时切一次，finally 里立刻交还 rec。
         String modeBefore = null;
         boolean playOk = true;
+        final List<String> donePaths = new ArrayList<String>();
         try {
             // ★ 只对 Lab 线（S9 等）做模式干预。老机型走自己那套 gallery/image 通道，
             //   从来不切模式也传得好好的，绝不能在它们的路径上多事。
@@ -1967,8 +2375,9 @@ public final class WifiPage {
                 //   这时候最糟的做法是把队列里每张都怼 3 遍 —— 12-02 13:12~13:18 就是这么
                 //   把相机越打越死的（20 项 × 3 次连轰 6 分钟）。直接放弃这一轮，
                 //   等下一次快门事件或用户手动同步再试。
+                autoRoundAborted = true;
                 log("放弃本轮传输：相机没能进入回放态，继续请求只会把它打得更死");
-                autoStatus("相机没能切到回放态 · 本轮跳过（不重试，等下一次按下快门）");
+                autoStatus("相机没能切到回放态 · 本轮跳过（冷却 30 秒后再自动重试）");
                 finishTransfer("跳过：相机未进入回放态");
             } else {
             inBatch = true;
@@ -1981,14 +2390,10 @@ public final class WifiPage {
                     autoStatus("已取消 · 剩余 " + (pending.size() - i) + " 张留到下次");
                     break;
                 }
-                // 反复失败的照片（多为相机侧 err_critical / 文件损坏）不能无限重试：
-                // 每轮快门都怼一遍会把相机越打越死。累计 3 次就放弃并记入 seen。
-                Integer prev = transferFails.get(f.id);
-                int fails = prev == null ? 0 : prev.intValue();
-                if (fails >= 3) {
-                    log("跳过反复失败的照片：" + f.name + "（已失败 " + fails + " 次，放弃）");
-                    synchronized (seen) { seen.add(f.id); }
-                    transferFails.remove(f.id);
+                // 反复失败的照片（多为文件损坏 / 相机侧单张错误）不能无限重试：
+                // 累计 3 次就放弃并记入账本；相机整体拒绝不计入这里。
+                if (transferLedger.giveUpIfHopeless(f.id)) {
+                    log("跳过反复失败的照片：" + f.name + "（已失败 " + AutoTransferLedger.MAX_ITEM_FAILS + " 次，放弃）");
                     continue;
                 }
                 startTransfer("自动传输 " + f.name);
@@ -1999,6 +2404,7 @@ public final class WifiPage {
                     cam.download(f, false, LumixCam.defaultDir(), progress());
                     ok = true;
                     n++;
+                    donePaths.add(new File(LumixCam.defaultDir(), f.name).getAbsolutePath());
                 } catch (Throwable t) {
                     String msg = t.getMessage() == null ? "" : t.getMessage();
                     log("Lab 队列传输失败 " + f.name + "：" + msg);
@@ -2009,13 +2415,13 @@ public final class WifiPage {
                     if (msg.contains("err_critical") || msg.contains("err_busy")) {
                         cameraRejected = true;
                         rejectedThis = true;
+                        autoRoundAborted = true;
                     }
                 }
                 // ★ 关键：只有成功才进 seen。旧代码无论成败都 add，导致失败的照片被永久
                 //   当成"已处理"——用户看到的症状就是"这张照片再也传不下来了"（P1090746）。
                 if (ok) {
-                    synchronized (seen) { seen.add(f.id); }
-                    transferFails.remove(f.id);
+                    transferLedger.recordSuccess(f.id);
                 } else if (rejectedThis) {
                     // ★★ 相机整体拒绝时绝不能给这张照片记失败次数。
                     //    否则相机被锁死期间来 3 次快门事件，这张照片就被判「反复失败」拉进 seen，
@@ -2023,10 +2429,12 @@ public final class WifiPage {
                     //    这不是这张照片的问题，账不能记在它头上。
                     log("相机整体拒绝，不计入 " + f.name + " 的失败次数（重启相机后仍会重试）");
                 } else {
-                    transferFails.put(f.id, fails + 1);
-                    log("保留待重试：" + f.name + "（第 " + (fails + 1) + " 次失败）");
+                    int fails = transferLedger.recordFailure(f.id);
+                    autoBatchFailed = true;
+                    log("保留待重试：" + f.name + "（第 " + fails + " 次失败）");
                 }
-                if (notifyCamera) cam.notifyTransferDone(f, ok);
+                // 相机整体拒绝时不要把这一张回执成 ng（不是它的问题，留在相机队列里下次再来）
+                if (notifyCamera && !rejectedThis) cam.notifyTransferDone(f, ok);
                 if (cameraRejected) {
                     log("相机已进入整体拒绝（err_critical/err_busy）→ 中止本轮，剩余 "
                             + (pending.size() - batchIndex) + " 张留到下次");
@@ -2064,6 +2472,11 @@ public final class WifiPage {
                     log("交还拍摄态异常：" + t.getMessage());
                 }
             }
+            // 本批全部/部分落盘后：通知 HDR 自动合成检测与自动美颜队列（只在自动传输链路里做）
+            if (autoBatchOrigin && !donePaths.isEmpty()) {
+                try { notifyAutoPostProcess(donePaths); } catch (Throwable ignored) { }
+            }
+            photoTransfer = false;
             if (selfLocked) busy = false;
             // ★ 文件已经落盘，但界面不会自己知道 —— 必须主动刷新，否则用户看到的就是
             //   「相机说在传、手机里什么都没有」（0.5.26 真机现场就是这么误判的）。
@@ -2072,39 +2485,63 @@ public final class WifiPage {
         }
     }
 
-    /** 手动相册退出后：确认相机真的回到拍摄态（自动传输已下线，不再重建会话）。 */
+    /** 手动相册退出后：恢复拍摄态；自动传输开启时把相册占用期间记录的新照片事件补做掉。 */
     public static void onGalleryClosed() {
         final WifiPage p = I;
         if (p == null) return;
         p.ui.post(new Runnable() {
+            @Override public void run() { p.afterGalleryClosed(true); }
+        });
+    }
+
+    /**
+     * 相册退出收尾（UI 线程）：先在 UI 线程占住 busy 再去 worker 恢复拍摄态，
+     * 避免和用户紧接着点「同步新照片」/自动传输检查并发操作相机（实测会互抢模式切换）。
+     */
+    private void afterGalleryClosed(final boolean first) {
+        if (closed) return;
+        if (busy) {
+            ui.postDelayed(new Runnable() {
+                @Override public void run() { afterGalleryClosed(false); }
+            }, 1500);
+            return;
+        }
+        if (first) {
+            log("手动相册已退出：恢复拍摄态");
+            autoStatus("正在恢复拍摄态…");
+        }
+        busy = true;
+        WifiPage.this.run(new Runnable() {
             @Override public void run() {
-                if (p.closed) return;
-                p.log("手动相册已退出：恢复拍摄态");
-                p.autoStatus("正在恢复拍摄态…");
-                // 相机恢复要发 HTTP，放到 worker 里做，别卡 UI。
-                p.run(new Runnable() {
+                boolean rec = true;
+                try {
+                    if (cam != null) rec = cam.ensureShootingMode();
+                } catch (Throwable t) {
+                    log("相册退出恢复拍摄态异常：" + t.getMessage());
+                } finally {
+                    busy = false;
+                }
+                final boolean recOk = rec;
+                ui.post(new Runnable() {
                     @Override public void run() {
-                        boolean rec = true;
-                        try {
-                            if (p.cam != null) rec = p.cam.ensureShootingMode();
-                        } catch (Throwable t) {
-                            p.log("相册退出恢复拍摄态异常：" + t.getMessage());
+                        if (closed) return;
+                        if (auto) {
+                            autoStatus(recOk ? "自动传输已恢复 · 等待新照片 · " + now()
+                                    : "相机仍在回放模式 · 自动传输暂缓（请在机身上切回拍照）");
+                            ui.postDelayed(new Runnable() {
+                                @Override public void run() { flushPendingAutoEvent(); }
+                            }, 1200);
+                        } else {
+                            autoStatus(recOk ? "手动模式：相机已回到拍摄态，拍完再进相册下载"
+                                    : "相机仍在回放模式 · 请在机身切回拍照");
                         }
-                        final boolean recOk = rec;
-                        p.ui.post(new Runnable() {
-                            @Override public void run() {
-                                if (p.closed) return;
-                                p.autoStatus(recOk ? "手动模式：相机已回到拍摄态，拍完再进相册下载"
-                                        : "相机仍在回放模式 · 请在机身上切回拍照");
-                            }
-                        });
                     }
                 });
             }
         });
     }
 
-    /**
+        /**
      * 相册/取景关闭后补做被记录下来的快门事件。
      * UI 线程调用，内部延迟一小会儿让相册退出流程先把相机模式恢复完。
      */
@@ -2113,6 +2550,7 @@ public final class WifiPage {
         // 已有一次检查在排队：它会读到同一个待传队列，本次事件天然被覆盖。
         if (autoCheckScheduled) return;
         autoEventPending = false;
+        tailStreak = 0;
         log("退出相册/取景，补查之前记录的新照片事件");
         scheduleAutoCheck(3000, TransferRetryPlan.MAX_RETRIES);
     }
@@ -2129,6 +2567,54 @@ public final class WifiPage {
         }, 4000);
     }
 
+    /**
+     * 自动传输落盘后的二次处理：通知 HDR 自动合成检测（整组包围曝光 → -HDR.jpg），
+     * 并把普通相机原片 JPG 入队自动美颜（包围曝光单帧跳过，交给 HDR 成片再美颜）。
+     * 两个处理器都各自尊重自己的开关（HDR 页「自动合成」/ 美颜页「批量自动美颜」）。
+     */
+    private void notifyAutoPostProcess(List<String> paths) {
+        if (paths == null || paths.isEmpty()) return;
+        try { com.fish.lumixhdr.HdrBoot.onTransferTick(a.getApplicationContext()); }
+        catch (Throwable t) { log("通知 HDR 自动合成失败：" + t); }
+        try {
+            List<String> beauty = new ArrayList<String>();
+            for (int i = 0; i < paths.size(); i++) {
+                String p = paths.get(i);
+                if (p == null) continue;
+                File f = new File(p);
+                if (!f.isFile()) continue;
+                String n = f.getName();
+                String low = n.toLowerCase(Locale.US);
+                if (!low.endsWith(".jpg") && !low.endsWith(".jpeg")) continue;
+                if (n.contains("-HDR") || n.contains("-美化")) continue;
+                if (com.fish.lumixhdr.HdrBoot.isBracketFrame(f)) continue;   // 包围曝光帧交给 HDR
+                beauty.add(p);
+            }
+            if (!beauty.isEmpty()) {
+                com.fish.lumixhdr.BeautyAuto.enqueuePaths(a.getApplicationContext(), beauty);
+            }
+            log("自动传输：已通知自动处理（HDR 检测 " + paths.size() + " 张，美颜入队 " + beauty.size() + " 张）");
+        } catch (Throwable t) {
+            log("通知自动美颜失败：" + t);
+        }
+    }
+
+    /**
+     * 本版本首次启动：把「自动 HDR 合成」「自动美颜」默认打开一次
+     * （它们分别与 HDR 页「自动合成」、人像页「批量自动美颜」共用同一个开关；
+     *  之后用户在那两页或本页把开关关掉，都不会被再次强行打开）。
+     */
+    private void applyAutoPostDefaultsOnce() {
+        try {
+            android.content.SharedPreferences flag =
+                    a.getSharedPreferences("darkroom_auto_post", Activity.MODE_PRIVATE);
+            if (flag.getBoolean("defaults_v1", false)) return;
+            flag.edit().putBoolean("defaults_v1", true).apply();
+            com.fish.lumixhdr.HdrBoot.setAutoMerge(a, true);
+            com.fish.lumixhdr.BeautyAuto.setEnabled(a, true);
+        } catch (Throwable ignored) { }
+    }
+
     /** 供取景页/外部拍照触发：App 内 HTTP 拍照不会产生 BLE 快门通知，需要主动通知自动传输。 */
     public static void onExternalShot() {
         final WifiPage p = I;
@@ -2137,6 +2623,7 @@ public final class WifiPage {
             @Override public void run() {
                 if (!p.auto) return;
                 p.log("收到新照片待传事件，准备自动传输检查");
+                p.tailStreak = 0;
                 p.scheduleAutoCheck(2500, 6);
             }
         });
@@ -2144,53 +2631,26 @@ public final class WifiPage {
 
     /**
      * 官方 IMAGE_TRANSFER_NOTIFICATION=2（通道②：用户在相机回放界面手动点“发送到手机”）。
-     * 走官方 LlcService.g -> /media/transfer/count -> /media/transfer/info -> /media/image -> /media/transfer/notify。
+     * 只做标记并交给统一调度，不再在回调里直接开 worker（原来 busy 时事件会被静默丢掉）。
      */
     public static void onCameraImageTransfer() {
         final WifiPage p = I;
         if (p == null) return;
         p.ui.post(new Runnable() {
             @Override public void run() {
-                if (p.closed || p.cam == null) return;
-                // 0.5.30：自动传输整体下线 —— 相机端「发送到手机」也不在后台自动收，
-                // 照片统一由「相机文件」里手动勾选下载。
-                if (!p.auto) return;
-                if (!p.cam.lab) {
-                    if (p.auto) p.scheduleAutoCheck(1500, 6);
-                    return;
-                }
-                p.log("收到相机端手动发图通知（通道②），读取 /media/transfer/count & info");
-                p.run(new Runnable() {
-                    @Override public void run() {
-                        if (p.cam == null || p.busy) return;
-                        p.busy = true;
-                        try {
-                            List<CamFile> pending = p.cam.listPendingTransfers(50);
-                            List<CamFile> fresh = new ArrayList<CamFile>();
-                            synchronized (p.seen) {
-                                for (CamFile f : pending) {
-                                    if (f.video || f.isRawOnly() || p.seen.contains(f.id)) continue;
-                                    fresh.add(f);
-                                }
-                            }
-                            p.log("相机手动发图队列：" + pending.size() + " 项，待下载 " + fresh.size() + " 项");
-                            if (!fresh.isEmpty()) {
-                                p.drainPendingTransfers(fresh, true);
-                            }
-                        } catch (Throwable t) {
-                            p.log("相机手动发图读取失败：" + t.getMessage());
-                        } finally {
-                            p.busy = false;
-                        }
-                    }
-                });
+                if (p.closed || !p.auto || p.cam == null) return;
+                p.log("收到相机端手动发图通知（通道②），准备读取待传队列");
+                p.autoChannel2Pending = true;
+                p.tailStreak = 0;
+                // 通道②的队列在通知到达时通常已就绪：最多补 2 次（防 busy / 页面占用），不长期轮询
+                p.scheduleAutoCheck(800, 2);
             }
         });
     }
 
     /**
      * 官方 AUTO_TRANSFER_OBJ 路径（通道①：拍摄后自动传输）：
-     * 官方 Lab 在通知后 100ms 调 POST /auto-transfer/get-content-info。
+     * 官方 Lab 在收到通知后 100ms 调 POST /auto-transfer/get-content-info。
      * 若首次返回空（照片尚未落入待传缓冲），按 TransferRetryPlan 做有界退避补查；跑完即停。
      */
     public static void onAutoTransferObject() {
@@ -2199,15 +2659,26 @@ public final class WifiPage {
         p.ui.post(new Runnable() {
             @Override public void run() {
                 if (!p.auto) return;
-                p.log("官方对象通知：100ms 后读取 /auto-transfer/get-content-info（队列为空时按退避补查，最多 "
-                        + TransferRetryPlan.MAX_RETRIES + " 次）");
-                p.scheduleAutoCheck(100, TransferRetryPlan.MAX_RETRIES);
+                p.tailStreak = 0;
+                p.autoObjTransferPending = true;
+                p.log("官方对象通知：先查官方待传队列（transfer/info）并确认，没取到再走图库兜底");
+                // 基线已就绪时一次就能走完「通道①为空 → 图库兜底」，不再空等退避；否则保留多次退避给基线留时间
+                int rr = (p.cam != null && p.cam.lab && p.autoGalleryBaselineReady)
+                        ? 1 : TransferRetryPlan.MAX_RETRIES;
+                p.scheduleAutoCheck(150, rr);
             }
         });
     }
 
     /** 统一调度自动传输检查：busy 时自动重试，不再静默丢弃。 */
     private void scheduleAutoCheck(final long delayMs, final int retries) {
+        scheduleAutoCheck(delayMs, retries, false);
+    }
+
+    /**
+     * @param quiet true = 后台兜底探测（队列为空时不刷状态、不写日志、不反复重试）
+     */
+    private void scheduleAutoCheck(final long delayMs, final int retries, final boolean quiet) {
         if (!auto || closed) return;
         synchronized (this) {
             if (autoCheckScheduled) return;
@@ -2216,186 +2687,361 @@ public final class WifiPage {
         ui.postDelayed(new Runnable() {
             @Override public void run() {
                 autoCheckScheduled = false;
-                autoEventPending = false;   // 本次检查已经覆盖相册期间记录的事件
                 if (!auto || closed) return;
                 if (cam == null) {
-                    autoStatus("后台传输：等待 Wi-Fi 连接");
+                    autoChannel2Pending = false;
+                    if (!quiet) autoStatus("后台传输：等待 Wi-Fi 连接");
+                    return;
+                }
+                if (!hasAllFiles()) {
+                    autoChannel2Pending = false;
+                    if (!quiet) autoStatus("未授权「所有文件访问」，自动传输暂停");
+                    return;
+                }
+                // 冷却期：相机刚整体拒绝过 / 没能进回放态，别继续怼（几十次连续请求会把 err_busy 打成 err_critical）
+                long nowMs = SystemClock.uptimeMillis();
+                if (nowMs < autoCooldownUntil) {
+                    autoChannel2Pending = false;
+                    if (!quiet) log("自动传输：相机冷却中，忽略本次事件（还剩 "
+                            + ((autoCooldownUntil - nowMs) / 1000) + "s）");
                     return;
                 }
                 // 手动相册和实时取景各自独占相机；退出后自动继续待传队列。
                 if (CameraFilesPage.isOpen() || LivePage.isOpen()) {
                     // ★ 不能丢事件：用户常常一边翻相机相册一边按快门。
-                    //   记下来，等页面关闭后补查（见 flushPendingAutoEvent）。
+                    //   记下来，等页面关闭后补查（见 flushPendingAutoEvent / onGalleryClosed / onLiveClosed）。
                     autoEventPending = true;
-                    autoStatus(CameraFilesPage.isOpen() ? "手动相册占用中 · 已记录本次新照片，退出后补传"
-                            : "实时取景中 · 已记录本次新照片，退出后补传");
-                    log("相册/取景占用相机，已记录本次快门事件，退出后补查");
+                    if (!quiet) {
+                        autoStatus(CameraFilesPage.isOpen() ? "手动相册占用中 · 已记录本次新照片，退出后补传"
+                                : "实时取景中 · 已记录本次新照片，退出后补传");
+                        log("相册/取景占用相机，已记录本次事件，退出后补查");
+                    }
                     return;
                 }
+                // ★ 在 UI 线程占锁：和 download()/connectCamera() 等处的 busy 判断在同一线程，
+                //   避免 worker 里判断完空闲、UI 同时启动手动操作时用锁撞车（之前 err_critical 的成因之一）。
+                if (busy) {
+                    if (retries > 0) scheduleAutoCheck(2000, retries - 1, quiet);
+                    else {
+                        autoChannel2Pending = false;
+                        if (!quiet) autoStatus("后台传输：相机忙，等待下一次事件");
+                    }
+                    return;
+                }
+                busy = true;
+                if (!quiet) autoEventPending = false;   // 本次事件检查会覆盖相册期间记录的事件
                 WifiPage.this.run(new Runnable() {
                     @Override public void run() {
-                        if (!auto || cam == null) return;
-                        if (busy) {
-                            if (retries > 0) scheduleAutoCheck(2000, retries - 1);
-                            else autoStatus("后台传输：相机忙，等待下一次快门事件");
-                            return;
-                        }
-                        // autoTick 返回 false 只代表"待传队列还空着/读失败"，
-                        // 此时按事件级退避补查；返回 true 表示已发现并下载，绝不重排。
-                        boolean handled = autoTick();
-                        if (handled) {
-                            // ★ 一批传完之后相机往往还要过一两秒才把下一张放进待传队列。
-                            //   原来这里是直接 return —— 于是「第一张传了、第二张没传」：
-                            //   第二张晚 1 秒进队列就再也无人认领，要等到下一次快门或
-                            //   60 秒一轮的图库监控才会被捡起来。
-                            //   补一次「尾巴检查」，最多连补两次，避免变成常驻轮询。
-                            if (tailStreak < 2) {
-                                tailStreak++;
-                                log("本批已传完，2.5s 后再查一次待传队列（补捞刚入队的下一张，第 "
-                                        + tailStreak + " 次）");
-                                scheduleAutoCheck(2500, 1);
+                        try {
+                            autoRoundAborted = false;
+                            autoBatchOrigin = true;
+                            boolean handled;
+                            try { handled = autoTick(quiet, retries); } finally { autoBatchOrigin = false; }
+                            boolean batchFailed = autoBatchFailed;
+                            autoBatchFailed = false;
+                            if (autoRoundAborted) {
+                                // 相机整体拒绝 / 进不了回放态：本轮立刻停，进入冷却，不再补查（尾巴也不排）
+                                tailStreak = 0;
+                                autoChannel2Pending = false;
+                                autoCooldownUntil = SystemClock.uptimeMillis() + AUTO_COOLDOWN_MS;
+                                log("自动传输：本轮中止，冷却 " + (AUTO_COOLDOWN_MS / 1000) + "s 后再响应");
+                                autoStatus("本轮中止 · " + (AUTO_COOLDOWN_MS / 1000) + " 秒后再试 · " + now());
+                                return;
                             }
-                            return;
-                        }
-                        tailStreak = 0;
-                        if (retries > 0) {
-                            long next = TransferRetryPlan.delayForRetry(
-                                    TransferRetryPlan.MAX_RETRIES - retries);
-                            log("待传队列暂为空，按退避重试 " + next + "ms（剩余 " + retries + " 次）");
-                            autoStatus("后台传输：队列暂为空 · " + next + "ms 后重查");
-                            scheduleAutoCheck(next, retries - 1);
-                        } else {
-                            log("本次事件重试结束，等待下一次新照片");
-                            autoStatus("本次事件重试结束，等待下一次新照片 · " + now());
+                            if (handled) {
+                                // ★ 一批传完后相机往往还要过一两秒才把下一张放进待传队列，补一次「尾巴检查」，
+                                //   最多连补两次，避免变成常驻轮询。仅 Lab 线需要（老机型一次 listAll 就是全量），
+                                //   且有照片单独下载失败时不做尾巴检查，避免短时间反复重试同一张。
+                                boolean lab = cam != null && cam.lab;
+                                if (lab && !batchFailed && tailStreak < 2) {
+                                    tailStreak++;
+                                    if (!quiet) log("本批已传完，2.5s 后再查一次待传队列（补捞刚入队的下一张，第 "
+                                            + tailStreak + " 次）");
+                                    scheduleAutoCheck(2500, 1, quiet);
+                                } else if (batchFailed) {
+                                    tailStreak = 0;
+                                    if (!quiet) log("本轮有照片下载失败，保留待下次事件重试（不做尾巴补查）");
+                                } else {
+                                    tailStreak = 0;
+                                }
+                                return;
+                            }
+                            if (retries > 0) {
+                                long next = TransferRetryPlan.delayForRetry(
+                                        TransferRetryPlan.MAX_RETRIES - retries);
+                                if (!quiet) {
+                                    log("待传队列暂为空，按退避重试 " + next + "ms（剩余 " + retries + " 次）");
+                                    autoStatus("后台传输：队列暂为空 · " + next + "ms 后重查");
+                                }
+                                scheduleAutoCheck(next, retries - 1, quiet);
+                            } else {
+                                tailStreak = 0;
+                                autoChannel2Pending = false;
+                                if (!quiet) {
+                                    log("本次事件重试结束，等待下一次新照片");
+                                    autoStatus("本次事件重试结束，等待下一次新照片 · " + now());
+                                }
+                            }
+                        } catch (Throwable t) {
+                            log("自动传输调度异常：" + t);
+                        } finally {
+                            busy = false;
                         }
                     }
                 });
             }
         }, Math.max(0, delayMs));
     }
+
     /**
-     * 一次自动传输检查。
+     * 事件驱动的图库兜底（仅 Lab 线，且连接时图库基线已成功建立）。
      *
-     * @return true 表示本次快门事件已处理完：Lab 路径下确实发现了新待传照片并走完下载，
-     *         或非 Lab 老相机路径（保持 0.5.22 行为）。
-     *         false 只用于 Lab 路径"待传队列还空着 / 读取异常"，调用方据此做有界退避补查。
+     * <p>官方 /auto-transfer/get-content-info 在 S9 上恒空；收到 AUTO_TRANSFER_OBJ / 快门结果等真实事件、
+     * 且通道①与通道②都没拿到照片时，比对一次相机图库最新 {@link #AUTO_GALLERY_N} 张：
+     * 只取账本没见过、且本地 Pictures/LumixHub 里还没有的 JPG / HEIF。本方法会短暂进入回放态，
+     * 没有可下载照片时在 finally 里交还拍摄态；有照片时交给 drainPendingTransfers（它负责取完交还 rec）。</p>
      */
-    private boolean autoTick() {
+    private boolean autoGalleryCatchUp() {
+        if (cam == null || !cam.lab || !camAlive || !autoGalleryBaselineReady) return false;
+        boolean listed = false;
+        boolean handedToDrain = false;
+        try {
+            log("自动传输：官方待传队列为空 → 比对相机图库最新 " + AUTO_GALLERY_N + " 张（一次性兜底）");
+            // 不强制 playmode：图库接口自己会把相机带进回放态；下载前 drainPendingTransfers 会再确认回放态
+            List<CamFile> latest = cam.listLatest(AUTO_GALLERY_N);
+            listed = true;
+            File dir = LumixCam.defaultDir();
+            List<CamFile> fresh = new ArrayList<CamFile>();
+            for (CamFile f : transferLedger.fresh(latest)) {
+                // 自动传输只传 JPG / HEIF：RAW、视频记已见跳过，需要时进相机相册手动选
+                if (f.video || f.isRawOnly()) {
+                    transferLedger.recordSuccess(f.id);
+                    continue;
+                }
+                File dest = new File(dir, f.name);
+                if (dest.exists() && dest.length() > 0) {
+                    transferLedger.recordSuccess(f.id);   // 本地已有：记已见，不重下
+                    continue;
+                }
+                fresh.add(f);
+            }
+            if (fresh.isEmpty()) {
+                log("自动传输兜底：图库最新 " + (latest == null ? 0 : latest.size()) + " 张里没有本地缺失的新照片");
+                return false;
+            }
+            log("自动传输兜底：图库发现 " + fresh.size() + " 张本地缺失的新照片");
+            handedToDrain = true;
+            drainPendingTransfers(fresh, false);
+            return true;
+        } catch (Throwable t) {
+            String msg = t.getMessage() == null ? String.valueOf(t) : t.getMessage();
+            log("自动传输图库兜底失败：" + msg);
+            if (msg.contains("err_critical") || msg.contains("err_busy")) autoRoundAborted = true;
+            return false;
+        } finally {
+            if (listed && !handedToDrain) {
+                try { cam.returnToRec(); } catch (Throwable ignored) { }
+            }
+        }
+    }
+
+    /**
+     * 取图前直接看相机的 camera_operating 状态，区分「普通单张」与「连拍/包围曝光整组」。
+     *
+     * <p>普通单张：通知到达时相机通常已拍完/空闲（false）→ 最多确认 220ms 就返回，不再等固定秒数；
+     * 连拍/包围曝光：相机还在处理后续帧时 camera_operating 持续为 true → 等它整组拍完（变 false
+     * 并连续确认两次）再统一取图，避免拍第一张就切回放把后面的曝光帧卡住。最多等 8s 兜底。</p>
+     */
+    private void waitCameraIdleBeforeDrain() {
+        if (cam == null || !cam.lab) return;
+        boolean op;
+        try { op = cam.cameraOperating(); } catch (Throwable t) { op = false; }
+        if (!op) {
+            // 再确认一次（防正好卡在两帧间隙）：仍是空闲就立刻走普通单张路径
+            try { Thread.sleep(220); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+            try { op = cam.cameraOperating(); } catch (Throwable t) { op = false; }
+            if (!op) {
+                log("自动传输：相机已空闲（普通单张）→ 立即检查传输");
+                return;
+            }
+        }
+        long start = SystemClock.uptimeMillis();
+        log("自动传输：相机仍在拍摄处理（连拍/包围曝光进行中）→ 等整组拍完再传");
+        autoStatus("自动传输已开启 · 等相机拍完整组 · " + now());
+        while (!closed && cam != null && cam.lab) {
+            if (SystemClock.uptimeMillis() - start > 8000L) {
+                log("等待相机拍完整组超时（8s）→ 不再等，继续检查");
+                return;
+            }
+            try { Thread.sleep(300); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+            boolean still;
+            try { still = cam.cameraOperating(); } catch (Throwable t) { still = false; }
+            if (!still) {
+                try { Thread.sleep(250); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+                try { still = cam.cameraOperating(); } catch (Throwable t) { still = false; }
+                if (!still) {
+                    log("自动传输：相机已拍完整组（等待 " + (SystemClock.uptimeMillis() - start) + "ms）→ 开始分组检查");
+                    return;
+                }
+            }
+        }
+    }
+
+    /**
+     * 一次自动传输检查（worker 线程；busy 已由 scheduleAutoCheck 在 UI 线程占住，本方法不碰锁）。
+     *
+     * <p>Lab 线只查官方通道：通道①「拍摄后自动待传」/auto-transfer/get-content-info；
+     * 收到相机端发图通知时才查通道② /media/transfer/*（绝不周期轮询，它会切相机模式）。
+     * 真正取图时由 drainPendingTransfers 统一切回放并在 finally 交还拍摄态。
+     * 老机型线走图库比对（BLE 快门事件触发）。</p>
+     *
+     * @param quiet 后台兜底探测：队列为空 / 正常时不刷界面状态
+     * @return true 表示本次事件已处理完（发现并处理了照片 / 老机型基线等）；
+     *         false 只用于 Lab 线待传队列还空着，调用方据此做有界退避补查。
+     */
+    private boolean autoTick(boolean quiet, int retriesRemaining) {
         if (!hasAllFiles()) {
-            // 权限缺失时重试也拿不到结果，直接结束本次事件，不消耗退避次数。
-            autoStatus("未授权「所有文件访问」，自动传输暂停");
+            if (!quiet) autoStatus("未授权「所有文件访问」，自动传输暂停");
             return true;
         }
-        // 仅由快门事件触发；一次 listAll 找新图，传完立即 recmode。
-        // 不再常驻轮询，避免周期把相机拖回图库。
-        busy = true;
-        log("自动传输：开始检查相机新照片");
-        Diag.log("auto", "开始检查");
-        autoStatus("后台传输：检查待传队列…");
+        autoBatchFailed = false;
+        if (!quiet) {
+            log("自动传输：开始检查相机新照片");
+            Diag.log("auto", "开始检查");
+            autoStatus("后台传输：检查待传队列…");
+        }
         if (cam.lab) {
-            // 查队列（/auto-transfer/get-content-info）本身不需要切模式，这一步不动机身。
-            // ★ 但真正取图（/media/image）必须在 play 态：rec 态下一律 58 字节 err_critical。
-            //   那件事由 drainPendingTransfers 统一处理（临时切 play、传完交还 rec），
-            //   别在这里混着切，否则两个地方各切一次会把相机来回甩。
+            // ★ 不再等 camera_operating：实测包围曝光时相机会在每帧后保持 true 等 App 取走/确认，
+            //   等它变 false 只会白等 8s 再切回放，反而把「拍一张卡住」拖得更久。改为直接走官方取图确认。
             boolean drained = false;
             try {
-                // 官方通道①（拍摄后自动传输）：POST /auto-transfer/get-content-info，不切 playmode，
-                // 也不调用 /media/transfer/notify。下完一批后再查一次直到队列清空（对齐官方 z5.B.b / f5.l.b）。
+                // 通道①：拍摄后自动待传队列（查询本身不切模式；真正取图由 drain 统一切 play，取完交还 rec）
                 for (int round = 0; round < 10; round++) {
+                    if (autoRoundAborted) break;
                     List<CamFile> pending = cam.listAutoTransfers(50);
-                    List<CamFile> fresh = new ArrayList<CamFile>();
-                    synchronized (seen) {
-                        for (CamFile f : pending) {
-                            if (f.video || f.isRawOnly() || seen.contains(f.id)) continue;
-                            fresh.add(f);
-                        }
+                    List<CamFile> fresh = transferLedger.fresh(pending);
+                    if (!quiet || !fresh.isEmpty()) {
+                        log("自动待传队列（第 " + (round + 1) + " 轮）：" + (pending == null ? 0 : pending.size())
+                                + " 项，待下载 " + fresh.size() + " 项");
                     }
-                    log("自动待传队列（第 " + (round + 1) + " 轮）：" + pending.size()
-                            + " 项，待下载 " + fresh.size() + " 项（不进入图库）");
                     if (fresh.isEmpty()) {
-                        if (!drained) autoStatus("后台传输已开启 · 等待新照片 · " + now());
+                        if (!drained && !quiet) autoStatus("自动传输已开启 · 等待新照片 · " + now());
                         break;
                     }
                     boolean keepGoing = drainPendingTransfers(fresh, false);
                     drained = true;
                     if (!keepGoing) {
-                        // ★ 本轮是被中止的（相机没进回放态 / 相机整体拒绝），那些照片
-                        //   一张都没进 seen，下一轮 listAutoTransfers 会原样再吐出来。
-                        //   旧代码不管结果继续转到第 10 轮 —— 每轮 ensurePlayMode 硬发 3 次
-                        //   playmode，10 轮就是 30 次，把 err_busy 升成 err_critical
-                        //   （只能关相机电源才恢复）。这里必须立刻停。
-                        log("本轮中止 → 停止继续查询待传队列，等下一次快门事件（不再怼相机）");
-                        autoStatus("本轮中止 · 不再继续请求相机 · " + now());
+                        log("本轮中止 → 停止继续查询待传队列，进入冷却（不再请求相机）");
+                        break;
+                    }
+                    if (autoBatchFailed) {
+                        // 失败的照片不会进 seen；如果继续下一轮 listAutoTransfers，它会原样再出现被反复重试
+                        log("本轮有照片下载失败 → 停止继续查询待传队列（保留待下次事件重试）");
                         break;
                     }
                 }
+                // 官方队列：AUTO_TRANSFER_OBJ（拍摄后自动传）与 IMAGE_TRANSFER_NOTIFICATION（相机端手动发图）
+                // 都走 /media/transfer/count + info 取当前待传帧；只由事件触发一次，绝不周期轮询。
+                // 下载后必须 /media/transfer/notify 确认——包围曝光时相机在每帧后等这个回执才拍下一帧。
+                if ((autoChannel2Pending || autoObjTransferPending) && !autoRoundAborted) {
+                    boolean fromObj = autoObjTransferPending && !autoChannel2Pending;
+                    autoChannel2Pending = false;
+                    autoObjTransferPending = false;
+                    List<CamFile> q = null;
+                    try {
+                        q = cam.listPendingTransfers(50);
+                    } catch (Throwable t) {
+                        log("transfer 队列读取失败：" + t.getMessage());
+                    }
+                    List<CamFile> fresh = transferLedger.fresh(q);
+                    log((fromObj ? "自动传输入队（transfer/info）" : "相机手动发图队列")
+                            + "：" + (q == null ? 0 : q.size()) + " 项，待下载 " + fresh.size() + " 项");
+                    if (!fresh.isEmpty()) {
+                        boolean keepGoing = drainPendingTransfers(fresh, true);
+                        drained = true;
+                        if (!keepGoing) log("transfer 队列本轮中止 → 进入冷却");
+                    }
+                }
+                if (!drained && !quiet && !autoRoundAborted && retriesRemaining <= 1) {
+                    // 官方通道①在 S9 上恒空（真机实测）：事件后最后一两轮（约 7 秒）改用图库最新 N 张比对兜底
+                    if (autoGalleryCatchUp()) drained = true;
+                }
             } catch (Throwable t) {
-                log("后台待传队列失败：" + t.getMessage());
-                autoStatus("后台传输失败：" + t.getMessage());
+                String msg = t.getMessage() == null ? String.valueOf(t) : t.getMessage();
+                log("后台待传队列失败：" + msg);
+                autoStatus("后台传输失败：" + msg);
+                if (msg.contains("err_critical") || msg.contains("err_busy")) autoRoundAborted = true;
             } finally {
-                busy = false;
                 // 官方待传队列不进入图库；不得用 recmode 打断 AUTO_TRANSFER 会话。
-                if (auto) CameraKeepService.start(a, "拍摄中 · 等待新照片自动传输");
+                if (auto && (!quiet || drained)) CameraKeepService.start(a, "拍摄中 · 等待新照片自动传输");
             }
             return drained;
         }
+        autoChannel2Pending = false;
         try {
             List<CamFile> list = cam.listAll(20);
             log("自动传输：相机列表返回 " + list.size() + " 条");
             autoStatus("实时传输：列表 " + list.size() + " 条，正在比对…");
-            synchronized (seen) {
-                if (!autoPrimed) {
-                    for (CamFile f : list) seen.add(f.id);
-                    autoPrimed = true;
-                    log("自动传输基线：" + list.size() + " 个文件；之后新拍的会自动下载");
-                    autoStatus("实时传输：基线 " + list.size() + " 张 · 等新照片");
-                    Diag.log("auto", "基线建立完成：" + list.size() + " 条");
-                    return true;
-                }
-                List<CamFile> fresh = new ArrayList<CamFile>();
-                for (CamFile f : list) {
-                    if (f.video || f.isRawOnly()) continue;
-                    if (seen.contains(f.id)) continue;
-                    // ★ 不能在这里就记 seen：下载失败的（相机 err_busy / 断流）会被当成
-                    //   "已处理"，这张照片就永远传不下来了。只在下成功之后才记账。
-                    fresh.add(f);
-                }
-                int n = 0;
-                if (!fresh.isEmpty()) {
-                    inBatch = true;
-                    batchTotal = fresh.size();
-                    for (int i = 0; i < fresh.size(); i++) {
-                        CamFile f = fresh.get(i);
-                        batchIndex = i + 1;
-                        startTransfer("自动传输 " + f.name);
-                        try {
-                            log("自动传输：" + f.name);
-                            cam.download(f, false, LumixCam.defaultDir(), progress());
-                            seen.add(f.id);
-                            n++;
-                        } catch (Throwable t) {
-                            log("自动传输失败 " + f.name + "：" + t.getMessage() + "（保留，下次快门事件重试）");
-                        }
+            if (!autoPrimed) {
+                transferLedger.prime(list);
+                autoPrimed = true;
+                log("自动传输基线：" + list.size() + " 个文件；之后新拍的会自动下载");
+                autoStatus("实时传输：基线 " + list.size() + " 张 · 等新照片");
+                Diag.log("auto", "基线建立完成：" + list.size() + " 条");
+                return true;
+            }
+            List<CamFile> fresh = transferLedger.fresh(list);
+            int n = 0;
+            if (!fresh.isEmpty()) {
+                inBatch = true;
+                batchTotal = fresh.size();
+                for (int i = 0; i < fresh.size(); i++) {
+                    final CamFile f = fresh.get(i);
+                    batchIndex = i + 1;
+                    if (cancelRequested) {
+                        log("用户已取消 → 本轮剩余 " + (fresh.size() - i) + " 张留到下次");
+                        autoStatus("已取消 · 剩余 " + (fresh.size() - i) + " 张留到下次");
+                        break;
                     }
-                    batchIndex = batchTotal;
-                    finishTransfer("自动传输完成：" + n + " / " + fresh.size() + " 张");
-                    inBatch = false;
+                    if (transferLedger.giveUpIfHopeless(f.id)) {
+                        log("跳过反复失败的照片：" + f.name + "（已失败 " + AutoTransferLedger.MAX_ITEM_FAILS + " 次，放弃）");
+                        continue;
+                    }
+                    startTransfer("自动传输 " + f.name);
+                    try {
+                        log("自动传输：" + f.name);
+                        cam.download(f, false, LumixCam.defaultDir(), progress());
+                        transferLedger.recordSuccess(f.id);
+                        n++;
+                    } catch (Throwable t) {
+                        String em = t.getMessage() == null ? "" : t.getMessage();
+                        log("自动传输失败 " + f.name + "：" + em + "（保留，下次事件重试）");
+                        if (em.contains("playmode") || em.contains("err_critical") || em.contains("err_busy")) {
+                            log("自动传输：相机没进回放态 / 整体拒绝 → 中止本轮");
+                            autoRoundAborted = true;
+                            break;
+                        }
+                        transferLedger.recordFailure(f.id);
+                        autoBatchFailed = true;
+                    }
                 }
-                if (n > 0) {
-                    log("自动传输完成：" + n + " 张");
-                    autoStatus("后台传输中 · 完成 " + n + " 张，保持当前拍摄态 · " + now());
-                } else {
-                    autoStatus("实时传输：没有新照片 · " + now());
-                }
+                batchIndex = batchTotal;
+                finishTransfer("自动传输完成：" + n + " / " + fresh.size() + " 张");
+                inBatch = false;
+            }
+            if (n > 0) {
+                log("自动传输完成：" + n + " 张");
+                autoStatus("后台传输中 · 完成 " + n + " 张，保持当前拍摄态 · " + now());
+            } else {
+                autoStatus("实时传输：没有新照片 · " + now());
             }
         } catch (Throwable t) {
-            log("自动传输检查失败：" + t.getMessage());
-            autoStatus("失败：" + t.getMessage() + " · 15s 后重试");
+            String msg = t.getMessage() == null ? String.valueOf(t) : t.getMessage();
+            log("自动传输检查失败：" + msg);
+            autoStatus("失败：" + msg + " · 稍后重试");
+            if (msg.contains("err_critical") || msg.contains("err_busy")) autoRoundAborted = true;
         } finally {
-            // ★★★ 交还拍摄态必须放在 finally。
-            //   旧代码把这句写在 try 的末尾：老机型 listAll() 一抛 Browse 701，
-            //   直接跳 catch，returnToRec 根本不执行 —— 相机就留在回放/远程控制，
-            //   而回放态是 listAll 自己为了 Browse 切过去的。这就是「老机型卡在远程控制」。
+            // ★★★ 交还拍摄态必须放在 finally（老机型 listAll 一抛异常也不能把相机留在回放/远程控制）。
             boolean back = false;
             try {
                 if (cam != null) back = cam.returnToRec();
@@ -2405,9 +3051,7 @@ public final class WifiPage {
                 autoStatus(back ? "实时传输就绪 · 相机已回到拍摄态 · " + now()
                         : "相机仍在回放态 · 请在机身按快门半下切回拍摄 · " + now());
             }
-            busy = false;
         }
-        // 老相机路径：行为不变，始终视为已处理，不触发退避补查。
         return true;
     }
 
@@ -2483,6 +3127,7 @@ public final class WifiPage {
     }
 
     private void startTransfer(String name) {
+        photoTransfer = true;
         transferName = name == null ? "" : name;
         lastNotifyPct = -1;
         CameraKeepService.progress(a, "正在准备 " + transferName, 0);
@@ -2539,6 +3184,7 @@ public final class WifiPage {
         }
         CameraKeepService.progress(a, msg, 100);
         if (!more) {
+            photoTransfer = false;
             ui.post(new Runnable() {
                 @Override public void run() {
                     try { a.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); }
@@ -2583,6 +3229,8 @@ public final class WifiPage {
         if (s == null) return Ui.TONE_NEUTRAL;
         if (s.contains("失败") || s.contains("中止") || s.contains("未授权") || s.contains("拒绝"))
             return Ui.TONE_ERR;
+        if (s.contains("自动传输已开启") || s.contains("自动传输已就绪")
+                || s.contains("自动传输已恢复")) return Ui.TONE_OK;
         if (s.contains("传输中") || s.contains("正在") || s.contains("检查")
                 || s.contains("比对") || s.contains("等待")) return Ui.TONE_WARN;
         if (s.contains("就绪") || s.contains("完成") || s.contains("最新")) return Ui.TONE_OK;
@@ -2613,7 +3261,7 @@ public final class WifiPage {
                         if (ok) {
                             fails = 0;
                             camAlive = true;
-                            // 自动传输已下线：这里只做心跳续活，不再轮询待传队列/图库比对
+                            // 自动传输开启时：Lab 线每隔 ~30s 安静兜底查一次官方待传队列
                             if (auto) transferWatchTick();
                         } else {
                             fails++;
@@ -2675,119 +3323,25 @@ public final class WifiPage {
     }
 
     /**
-     * 后台新照片监控：三级通道，从「最官方、最不打扰相机」到「兜底」依次尝试。
+     * 后台兜底（只对 Lab 线）：约每 30 秒安静地查一次官方待传队列（/auto-transfer/get-content-info）。
+     * 这个查询不切相机模式，只用来兜住「BLE 通知丢了 / 没连 BLE」漏掉的新照片。
      *
-     * <ol>
-     *   <li><b>通道②：相机端排队发图</b>（/media/transfer/count → info → image → notify）。
-     *       相机屏幕显示「传输中／排队」时，照片就在这个队列里。下载完必须 notify 回执，
-     *       相机的排队才会消失。这条通道不碰图库，不会把相机切到回放态。</li>
-     *   <li><b>通道①：官方后台自动待传</b>（/auto-transfer/get-content-info）。
-     *       S9 上长期返回空队列，仅作兼容保留。</li>
-     *   <li><b>图库比对</b>：每隔约 60 秒才做一次，只读最新 20 张，比基线新就下载。
-     *       这是最后兜底，代价是会短暂把相机切进回放态。</li>
-     * </ol>
+     * <p>刻意不做两件事：① 不轮询 /media/transfer/count（实测它本身会把相机从 rec 切到 play，
+     * 几秒一次就把拍摄模式踢掉）；② 不周期做图库比对（要把相机切进回放态，会打断机身拍摄）。
+     * 漏网的照片由「同步新照片」按钮手动兜底，或下一次 BLE 事件触发。</p>
      */
     private void transferWatchTick() {
-        if (!auto || closed || cam == null) return;
+        if (!auto || closed || cam == null || !cam.lab || !camAlive) return;
         if (CameraFilesPage.isOpen() || LivePage.isOpen()) return;   // 页面自己在读，别抢
         if (autoCheckScheduled || busy || inBatch) return;
+        if (SystemClock.uptimeMillis() < autoCooldownUntil) return;
         final int tick = ++fallbackTick;
-        if (tick % 4 != 0) return;              // 每 4 次心跳 ≈ 10 秒
-        final boolean doGallery = tick % 24 == 0;   // 每 24 次心跳 ≈ 60 秒才碰图库
-        run(new Runnable() {
-            @Override public void run() {
-                if (!auto || closed || cam == null || busy) return;
-                busy = true;
-                try {
-                    // ① 相机端排队发图（用户能在相机屏上看到的那个队列）
-                    List<CamFile> camQueue = cam.listPendingTransfers(50);
-                    if (camQueue != null && !camQueue.isEmpty()) {
-                        List<CamFile> fresh = new ArrayList<CamFile>();
-                        synchronized (seen) {
-                            for (CamFile f : camQueue) {
-                                if (f.video || f.isRawOnly() || seen.contains(f.id)) continue;
-                                fresh.add(f);
-                            }
-                        }
-                        if (!fresh.isEmpty()) {
-                            log("相机端排队 " + camQueue.size() + " 张，待下载 " + fresh.size() + " 张");
-                            autoStatus("相机端排队 " + fresh.size() + " 张，正在接收…");
-                            drainPendingTransfers(fresh, true);   // true：下载后回执相机，队列才清空
-                            return;
-                        }
-                    }
-                    if (!doGallery) return;
-                    watchGalleryNew();
-                } catch (Throwable t) {
-                    log("新照片监控失败：" + t.getMessage());
-                } finally {
-                    busy = false;
-                }
-            }
-        });
+        if (tick % 12 != 0) return;             // 每 12 次心跳（约 30 秒）安静查一次
+        scheduleAutoCheck(0, 0, true);
     }
 
-    /** 图库比对：只读最新 20 张，比基线新就下载（兜底通道，会短暂进入回放态）。 */
-    private void watchGalleryNew() {
-        final boolean oldLine = cam != null && !cam.lab;
-        try {
-            List<CamFile> latest = cam.listLatest(GALLERY_WATCH_N);
-            List<CamFile> fresh = new ArrayList<CamFile>();
-            boolean baselineNow = false;
-            synchronized (seen) {
-                if (!galleryBaselineReady) {
-                    if (autoPrimed && !seen.isEmpty()) {
-                        // ★ 老机型连接时 primeOldLineBaseline() 已经建过基线了。
-                        //   旧代码在这里不认那条基线，又拿"此刻最新的 20 张"重记一遍 ——
-                        //   建基线之前拍的照片（含「连上后第一张」）就全被当成旧照片，
-                        //   永远等不到下载。真机 12-04 20:58 连上、20:59 拍了 4 张、
-                        //   21:01 监控才第一次跑并把这 4 张一起记进基线，就是这么丢的。
-                        galleryBaselineReady = true;
-                        log("图库监控沿用已有基线（seen=" + seen.size() + "），不重建，避免吞掉刚拍的照片");
-                    } else {
-                        for (CamFile f : latest) seen.add(f.id);
-                        galleryBaselineReady = true;
-                        baselineNow = true;
-                    }
-                }
-                if (!baselineNow) {
-                    for (CamFile f : latest) {
-                        if (f.video || f.isRawOnly() || seen.contains(f.id)) continue;
-                        fresh.add(f);
-                    }
-                }
-            }
-            if (baselineNow) {
-                log("图库监控基线建立：记录 " + latest.size() + " 张，之后新拍的照片自动传输");
-                autoStatus("后台监控已就绪 · 等待新照片");
-                return;
-            }
-            if (fresh.isEmpty()) return;
-            log("图库监控发现新照片 " + fresh.size() + " 张");
-            autoStatus("发现 " + fresh.size() + " 张新照片，正在传输…");
-            drainPendingTransfers(fresh, false);
-        } catch (Throwable t) {
-            log("图库监控失败：" + t.getMessage());
-        } finally {
-            // ★ 老机型的 listLatest() 内部会把相机切到回放态，而 drainPendingTransfers
-            //   只在 Lab 线里交还 rec。旧代码这里什么都不做，于是每跑一次 60 秒兜底，
-            //   机身就永久停在回放/远程控制 —— 按快门没反应，用户看到的就是"不自动传"。
-            if (oldLine && cam != null) {
-                try {
-                    boolean back = cam.returnToRec();
-                    log("图库监控后交还拍摄态：" + (back ? "ok" : "失败"));
-                } catch (Throwable ignored) { }
-            }
-        }
-    }
-
-    /** 每轮图库监控读多少张：够覆盖短时间内连拍即可，不必全量。 */
-    private static final int GALLERY_WATCH_N = 20;
-
-    /** 图库监控计数：每 4 次心跳（约 10 秒）比对一次。 */
+    /** 后台兜底计数：每 12 次心跳（约 30 秒）查一次官方待传队列。 */
     private int fallbackTick;
-    /** 是否已经建立过图库基线（首次只记录，不回传旧照片）。 */
-    private volatile boolean galleryBaselineReady;
 
     private LumixCam.Progress progress() {
         return new LumixCam.Progress() {
@@ -2831,6 +3385,10 @@ public final class WifiPage {
 
     /** 诊断日志整组的显隐：标签与卡片一起收放，不留悬空的分组标题。 */
     private void applyLogVisibility() {
+        if (!AppSettings.diagLog()) {
+            if (logGroup != null) logGroup.setVisibility(View.GONE);
+            return;
+        }
         if (logCard != null) logCard.setVisibility(View.VISIBLE);
         if (logScroll != null) logScroll.setVisibility(View.VISIBLE);
         if (logGroup != null) logGroup.setVisibility(logExpanded ? View.VISIBLE : View.GONE);
@@ -2857,6 +3415,7 @@ public final class WifiPage {
 
     private void log(final String s) {
         android.util.Log.d("darkroomWifi", s);
+        if (!AppSettings.diagLog()) return;     // 诊断日志默认关闭：不写文件、不占页内日志
         Diag.log("wifi", s);
         ui.post(new Runnable() {
             @Override public void run() {

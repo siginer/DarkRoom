@@ -344,10 +344,11 @@ public final class QrScanPage {
     }
 
     /**
-     * 预览要顺时针转多少度才正（0/90/180/270）。
+     * 画面相对相机缓冲区需要顺时针转的总角度（0/90/180/270）。
      *
      * <p>后置：(传感器朝向 − 屏幕旋转) mod 360；前置：(传感器朝向 + 屏幕旋转) mod 360。
-     * 拿不到传感器朝向时返回 0 —— 保持原来的「不旋转」行为，绝不把画面转错。</p>
+     * 这个角度只用来算「转正后」的画面宽高比，不能整个施加到 TextureView 上：
+     * Camera2 的 TextureView 预览链路**已经自动按传感器朝向补偿过**，应用只需要再补屏幕旋转。</p>
      */
     private int previewRotation() {
         if (sensorOrientation < 0) return 0;
@@ -357,6 +358,20 @@ public final class QrScanPage {
         return (r / 90 * 90) % 360;
     }
 
+    /**
+     * 实际施加在 TextureView 上的旋转角（顺时针，度）：只补屏幕旋转。
+     *
+     * <p>TextureView 会自动把传感器方向的缓冲区转到「设备自然方向」，但不会处理屏幕旋转。
+     * 后置：逆时针转屏幕旋转角 → setRotation(-display)；前置方向相反 → setRotation(+display)。
+     * 如果这里再加 sensorOrientation 就是二次旋转，画面会横过来并伴随拉伸变形 ——
+     * 这正是之前「画面是扁的、而且不是正的」的原因。</p>
+     */
+    private int viewRotation() {
+        int deg = displayDegrees();
+        if (frontFacing) return deg;
+        return deg == 0 ? 0 : (360 - deg) % 360;
+    }
+
     /** 预览是否要转 90°/270°（转正后宽高要互换）。 */
     private boolean rotated() {
         int r = previewRotation();
@@ -364,24 +379,63 @@ public final class QrScanPage {
     }
 
     /**
-     * TextureView 按缓冲区比例铺、绕中心转到正：转 90°/270° 时把它的布局宽高互换，
-     * 转完正好铺满预览框（不拉伸、不裁掉一半）。
+     * 按 Camera2 官方推荐的三步法摆放 TextureView（兼容自然横屏平板）：
+     *
+     * <p>1. TextureView 的**布局尺寸必须等于预览缓冲区像素尺寸**（previewW×previewH）。
+     * TextureView 会拿测量宽高回写 SurfaceTexture#setDefaultBufferSize；布局比例一旦和
+     * 缓冲区不一致，相机画面就会被拉伸（竖着看就是「扁的」）。所以不能再靠互换布局宽高
+     * 来凑方向。</p>
+     *
+     * <p>2. 用 setScaleX/setScaleY 还原传感器朝向造成的长宽互换：传感器 90°/270°
+     * （自然竖屏）时源画面是 previewH×previewW，否则是 previewW×previewH。</p>
+     *
+     * <p>3. 只按屏幕旋转角 setRotation（后置 -display，前置 +display），再把整体等比
+     * 缩放进预览框。旋转与缩放都绕视图中心，TextureView 居中放在 previewHolder 里，
+     * 转完刚好铺满预览框，既不变形也不裁切。</p>
+     *
+     * <p>只改 TextureView 的布局参数/变换，不重建相机会话，正在扫的码不会中断。</p>
      */
     private void applyPreviewRotation(int holderW, int holderH) {
         try {
-            if (preview == null || holderW <= 0 || holderH <= 0) return;
-            int rot = previewRotation();
-            boolean swap = rot == 90 || rot == 270;
-            int tw = swap ? holderH : holderW;
-            int th = swap ? holderW : holderH;
+            if (preview == null || previewSize == null || holderW <= 0 || holderH <= 0) return;
+            int pw = previewSize.getWidth();
+            int ph = previewSize.getHeight();
+            if (pw <= 0 || ph <= 0) return;
+
+            // 1) 布局尺寸 = 相机缓冲区像素尺寸（也是 TextureView 回写给 SurfaceTexture 的缓冲区尺寸）
             ViewGroup.LayoutParams lp = preview.getLayoutParams();
-            if (lp == null || lp.width != tw || lp.height != th) {
-                preview.setLayoutParams(new FrameLayout.LayoutParams(tw, th, Gravity.CENTER));
+            if (lp == null || lp.width != pw || lp.height != ph) {
+                preview.setLayoutParams(new FrameLayout.LayoutParams(pw, ph, Gravity.CENTER));
             }
+
+            // 2) 还原传感器方向造成的长宽比（自然竖屏：源画面宽高互换）
+            int so = sensorOrientation < 0 ? 0 : sensorOrientation;
+            boolean naturalPortrait = (so == 90 || so == 270);
+            float srcW = naturalPortrait ? ph : pw;
+            float srcH = naturalPortrait ? pw : ph;
+            float scaleX = srcW / pw;
+            float scaleY = srcH / ph;
+
+            // 3) 只补屏幕旋转（TextureView 已处理传感器方向）
+            int rot = viewRotation();
+            boolean swap = rot == 90 || rot == 270;
+            float fpW = swap ? srcH : srcW;
+            float fpH = swap ? srcW : srcH;
+            // 预览框比例与 fpW:fpH 一致；取较小值兜底，宁可留一点边也不裁掉或拉伸
+            float fit = Math.min(holderW / fpW, holderH / fpH);
+            scaleX *= fit;
+            scaleY *= fit;
+
+            if (Math.abs(preview.getScaleX() - scaleX) > 0.0005f) preview.setScaleX(scaleX);
+            if (Math.abs(preview.getScaleY() - scaleY) > 0.0005f) preview.setScaleY(scaleY);
             if (appliedRotation != rot) {
                 appliedRotation = rot;
-                android.util.Log.i("QrScan", "预览旋转 sensor=" + sensorOrientation
-                        + " display=" + displayDegrees() + " front=" + frontFacing + " rot=" + rot);
+                android.util.Log.i("QrScan", "预览变换 sensor=" + sensorOrientation
+                        + " display=" + displayDegrees() + " front=" + frontFacing
+                        + " viewRot=" + rot + " buf=" + pw + "x" + ph
+                        + " src=" + (int) srcW + "x" + (int) srcH
+                        + " holder=" + holderW + "x" + holderH
+                        + " scale=" + scaleX + "," + scaleY);
             }
             if (Math.abs(preview.getRotation() - rot) > 0.5f) preview.setRotation(rot);
         } catch (Throwable ignored) { }

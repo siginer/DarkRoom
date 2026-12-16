@@ -1049,6 +1049,13 @@ public final class LumixCam {
         return (lab && labClient != null) ? labClient.camMode() : "";
     }
 
+    /** Lab 线：相机是否正在拍摄/处理（连拍、包围曝光整组拍完前为 true；非 Lab 恒 false）。 */
+    public boolean cameraOperating() {
+        synchronized (labSessionLock) {
+            return (lab && labClient != null) && labClient.operating();
+        }
+    }
+
     /** 最近一次保活读到的 cammode（不额外发请求），供 UI 看门狗判断是否需要拉回拍摄态。 */
     public String labLastMode() {
         return (lab && labClient != null) ? labClient.lastKnownMode() : "";
@@ -1109,6 +1116,13 @@ public final class LumixCam {
             }
             // 同 leaveGalleryToShootingLocked：退出只能「交还机身」，不能「手机接管」，
             // 否则相机屏显「正在受到远程控制」，机身快门失效。
+            // ★ 真机实测（S9，20-05 自动传输下载完 31 张后）：只发 recmode 会回 ok 但相机仍停在 play
+            //   （自动回放 / 菜单残留）。先发与 captureStillLocked 相同的解锁三连，再 recmode。
+            try {
+                // 只发 capture_cancel（S9 上 menu_exit / autoreviewunlock 都是 400 err_param，少两笔无效请求）
+                labClient.camCmd("capture_cancel");
+                sleep(120);
+            } catch (Throwable ignored) { }
             log.line("恢复拍摄态：当前 cammode=" + initial + "，交还机身并 stop-stream");
             labClient.bodyPriority();
             labClient.stopStreamQuiet();

@@ -482,9 +482,18 @@ public final class Ui {
         }
     }
 
-    /** 屏幕宽度是否达到平板双栏阈值（>= 720dp）。 */
+    /**
+     * 是否走平板式宽屏布局（>= 600dp）。
+     *
+     * <p>不只看传统平板：折叠屏展开后的内屏通常 600–840dp（很多机型展开竖屏宽度不到 720dp），
+     * 用 720dp 会把它们当大手机处理。600dp 是 Android 官方的「large/medium 分界」，也是
+     * 小尺寸平板与折叠屏内屏的共同下限 —— 展开后左上导航栏、双栏工作台、多列网格等平板
+     * 布局都能生效；折叠态外屏一般 360–430dp，仍保持手机单栏布局。窗口尺寸变化时
+     * &lt;activity&gt; 已声明 configChanges（含 screenSize/screenLayout/smallestScreenSize），
+     * MainActivity 会在 onConfigurationChanged 里重建外壳并让打开中的页面就地重排。</p>
+     */
     public static boolean wide(Context c) {
-        return screenWidthDp(c) >= 720;
+        return screenWidthDp(c) >= 600;
     }
 
     /**

@@ -752,8 +752,8 @@ public final class HdrPage {
         info.addView(previewBadge, new LinearLayout.LayoutParams(-2, -2));
         col.addView(info, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
 
-        // 选中组的主动作（整页唯一的主操作）
-        mergeSelBtn = Ui.button(a, "合成选中组", Ui.BTN_PRIMARY, new View.OnClickListener() {
+        // 选中组的主动作（整页唯一的主操作；按钮内边距与专业编辑 / 人像美化操作条一致）
+        mergeSelBtn = actionBtn("合成选中组", Ui.BTN_PRIMARY, new View.OnClickListener() {
             @Override public void onClick(View v) { mergeGroup(selectedGroup()); }
         });
         col.addView(mergeSelBtn, new LinearLayout.LayoutParams(-1, Ui.dp(a, Ui.TOUCH)));
@@ -799,12 +799,21 @@ public final class HdrPage {
         return box;
     }
 
-    /** 右栏下半：合成参数 + 设置 */
+    /** 右栏下半：合成参数 + 设置（分区标题统一走 Ui.sectionTitle，与人像美化 / 组列表一致） */
     private LinearLayout buildParamCol() {
         LinearLayout col = Ui.vbox(a);
+        col.addView(Ui.sectionTitle(a, "合成参数"));
         col.addView(buildParamCard(), new LinearLayout.LayoutParams(-1, -2));
-        col.addView(buildSettingsCard(), Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
+        col.addView(Ui.sectionTitle(a, "设置"));
+        col.addView(buildSettingsCard(), new LinearLayout.LayoutParams(-1, -2));
         return col;
+    }
+
+    /** 操作条按钮：与专业编辑页 / 人像美化页底部操作条同一套内边距（S3 左右）。 */
+    private TextView actionBtn(String s, int style, View.OnClickListener l) {
+        TextView t = Ui.button(a, s, style, l);
+        t.setPadding(Ui.dp(a, Ui.S3), 0, Ui.dp(a, Ui.S3), 0);
+        return t;
     }
 
     /**
@@ -821,7 +830,6 @@ public final class HdrPage {
     private LinearLayout buildParamCard() {
         final HdrState st = new HdrState(a);
         LinearLayout card = Ui.card(a);
-        card.addView(Ui.label(a, "合成参数"));
 
         sCurveSlider = new Ui.Slider(a, "S 曲线", "%", 0, 90, 1, pct(st.getSCurve()),
                 new Ui.OnSlider() {
@@ -866,7 +874,7 @@ public final class HdrPage {
         card.addView(Ui.caption(a, "默认是产品定稿配方，改动在下次合成时生效。"),
                 Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
 
-        TextView reset = Ui.button(a, "恢复默认配方", Ui.BTN_GHOST, new View.OnClickListener() {
+        TextView reset = actionBtn("恢复默认配方", Ui.BTN_GHOST, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 st.setSCurve(HdrMertens.DEFAULT_SCURVE);
                 st.setUnsharp(HdrMertens.DEFAULT_SHARPEN);
@@ -887,7 +895,6 @@ public final class HdrPage {
     private LinearLayout buildSettingsCard() {
         final HdrState st = new HdrState(a);
         LinearLayout card = Ui.card(a);
-        card.addView(Ui.label(a, "设置"));
 
         // 0.5.31：自动合成恢复，但只处理「今天拍的」组；已合成的会写进 run-log，不会重复
         Ui.SwitchRow sw1 = new Ui.SwitchRow(a, "自动合成（只处理当天）",
@@ -926,7 +933,7 @@ public final class HdrPage {
 
         // 手动选片：一个大按钮 + 一个「重算上次」次按钮（不再出现两个「手动选择照片」）
         LinearLayout row = Ui.hbox(a);
-        TextView pick = Ui.button(a, "手动选择照片合成", Ui.BTN_SECONDARY, new View.OnClickListener() {
+        TextView pick = actionBtn("手动选择照片合成", Ui.BTN_SECONDARY, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try {
                     openManualPicker();
@@ -938,7 +945,7 @@ public final class HdrPage {
         });
         row.addView(pick, new LinearLayout.LayoutParams(0, Ui.dp(a, Ui.TOUCH), 1f));
 
-        TextView redo = Ui.button(a, "重算上次", Ui.BTN_GHOST, new View.OnClickListener() {
+        TextView redo = actionBtn("重算上次", Ui.BTN_GHOST, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try {
                     if (lastManualSel == null || lastManualSel.size() < 2) {

@@ -167,12 +167,18 @@ public final class EditorPage {
     private Bitmap lastRendered;
     private ZoomImageView preview;
     private HistogramView histogram;
+    /** 直方图拖动位置（占可移动空间的比例）；<0 = 还没拖过，用默认左上角。 */
+    private float histFracX = -1f, histFracY = -1f;
+    private int histW, histH;
     private TextView status;
     private LinearLayout dynamicPanel;
     private Ui.Chip[] tabViews;
     private int currentTab = 0; // 0光影 1曲线 2HSL 3蒙版 4裁剪 5图层 6LUT 7反挤压
     private int activeHslBand = 0;
-    private boolean showMaskOverlay = false;
+    /** 蒙版红遮罩默认打开：选了径向 / 线性 / 画笔就要能直接看到作用范围。 */
+    private boolean showMaskOverlay = true;
+    /** 径向蒙版：当前手势是否在拖圆环改范围（否则是移动中心）。 */
+    private boolean maskResizing = false;
     private boolean showOriginal = false;
     private int gen;
     /** 预览渲染的单任务闸门：忙时只记 pending，跑完补跑最后一帧。 */
@@ -289,6 +295,7 @@ public final class EditorPage {
     }
 
     private void undo() {
+        Diag.log("editor", "撤销：栈=" + undoStack.size());
         if (undoStack.isEmpty()) { toast("没有可撤销步骤"); return; }
         redoStack.add(doc.copy());
         doc = undoStack.remove(undoStack.size() - 1);
@@ -341,12 +348,12 @@ public final class EditorPage {
             @Override public boolean onTouch(View v, MotionEvent ev) {
                 if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
                     showOriginal = true;
-                    if (src != null) preview.setImageBitmap(src);
+                    if (src != null) preview.setImageBitmapKeepZoom(src);
                     return true;
                 } else if (ev.getActionMasked() == MotionEvent.ACTION_UP
                         || ev.getActionMasked() == MotionEvent.ACTION_CANCEL) {
                     showOriginal = false;
-                    if (lastRendered != null) preview.setImageBitmap(lastRendered);
+                    if (lastRendered != null) preview.setImageBitmapKeepZoom(lastRendered);
                     return true;
                 }
                 return false;
@@ -376,9 +383,10 @@ public final class EditorPage {
         stage.setClickable(true);
         preview = new ZoomImageView(a);
         preview.setTapListener(new ZoomImageView.TapListener() {
-            @Override public void onDown(float nx, float ny) { handleMaskPoint(nx, ny, true); }
-            @Override public void onTap(float nx, float ny) { handleMaskPoint(nx, ny, false); }
-            @Override public void onDrag(float nx, float ny) { handleMaskPoint(nx, ny, false); }
+            @Override public void onDown(float nx, float ny) { maskDown(nx, ny); }
+            @Override public void onTap(float nx, float ny) { maskTap(nx, ny); }
+            @Override public void onDrag(float nx, float ny) { maskDrag(nx, ny); }
+            @Override public void onRelease() { maskRelease(); }
         });
         // 画面右侧留出工具槽：悬浮缩放控件（＋ / － / 适应）不再压住照片内容
         FrameLayout previewHolder = new FrameLayout(a);
@@ -390,21 +398,82 @@ public final class EditorPage {
         LinearLayout zoomBox = Ui.vbox(a);
         zoomBox.setPadding(Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S1), Ui.dp(a, Ui.S1));
         zoomBox.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGHEST, Ui.R_M));
-        zoomBox.addView(zoomBtn("＋", new Runnable() { public void run() { preview.zoomBy(1.35f); } }));
-        zoomBox.addView(zoomBtn("－", new Runnable() { public void run() { preview.zoomBy(1f / 1.35f); } }));
-        zoomBox.addView(zoomBtn("适应", new Runnable() { public void run() { preview.resetZoom(); } }));
+        zoomBox.addView(zoomBtn("＋", new Runnable() { public void run() { preview.zoomBy(1.35f); Diag.log("editor", "缩放按钮 ＋ → zoom=" + preview.zoom()); } }));
+        zoomBox.addView(zoomBtn("－", new Runnable() { public void run() { preview.zoomBy(1f / 1.35f); Diag.log("editor", "缩放按钮 － → zoom=" + preview.zoom()); } }));
+        zoomBox.addView(zoomBtn("适应", new Runnable() { public void run() { preview.resetZoom(); Diag.log("editor", "缩放按钮 适应 → zoom=" + preview.zoom()); } }));
         FrameLayout.LayoutParams zlp = new FrameLayout.LayoutParams(Ui.dp(a, 56), -2,
                 Gravity.CENTER_VERTICAL | Gravity.END);
         zlp.rightMargin = Ui.dp(a, Ui.S3);
         stage.addView(zoomBox, zlp);
 
-        // 直方图（自绘控件：逻辑不动，只换承载样式）
+        // 直方图（自绘控件）：默认放左上角，避开右侧缩放栏；手指按住可直接拖到任意位置
         histogram = new HistogramView(a);
-        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(Ui.dp(a, 124), Ui.dp(a, 58),
-                Gravity.TOP | Gravity.END);
+        histogram.setClickable(true);
+        histW = Ui.dp(a, 124);
+        histH = Ui.dp(a, 58);
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(histW, histH,
+                Gravity.TOP | Gravity.START);
+        hlp.leftMargin = Ui.dp(a, Ui.S3);
         hlp.topMargin = Ui.dp(a, Ui.S3);
-        hlp.rightMargin = Ui.dp(a, Ui.S3);
         stage.addView(histogram, hlp);
+        histogram.setOnTouchListener(new View.OnTouchListener() {
+            float downRawX, downRawY;
+            int startX, startY, startW, startH;
+            boolean resizing;
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                ViewGroup.LayoutParams lp = v.getLayoutParams();
+                if (!(lp instanceof FrameLayout.LayoutParams)) return false;
+                FrameLayout.LayoutParams fp = (FrameLayout.LayoutParams) lp;
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downRawX = ev.getRawX(); downRawY = ev.getRawY();
+                        startX = v.getLeft(); startY = v.getTop();
+                        startW = Math.max(1, v.getWidth()); startH = Math.max(1, v.getHeight());
+                        resizing = ev.getX() >= startW - Ui.dp(a, 26) && ev.getY() >= startH - Ui.dp(a, 26);
+                        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+                        return true;
+                    case MotionEvent.ACTION_MOVE: {
+                        int sw = stage.getWidth(), sh = stage.getHeight();
+                        if (resizing) {
+                            int dx = Math.round(ev.getRawX() - downRawX);
+                            int dy = Math.round(ev.getRawY() - downRawY);
+                            int minW = Ui.dp(a, 80), minH = Ui.dp(a, 46);
+                            int maxW = Math.min(Ui.dp(a, 360), Math.max(minW, sw - startX));
+                            int maxH = Math.min(Ui.dp(a, 220), Math.max(minH, sh - startY));
+                            int nw = Math.max(minW, Math.min(maxW, startW + dx));
+                            int nh = Math.max(minH, Math.min(maxH, startH + dy));
+                            histW = nw; histH = nh;
+                            fp.gravity = Gravity.TOP | Gravity.START;
+                            fp.width = nw; fp.height = nh;
+                            fp.leftMargin = startX; fp.topMargin = startY;
+                            v.setLayoutParams(fp);
+                            int maxX = Math.max(0, sw - nw), maxY = Math.max(0, sh - nh);
+                            histFracX = maxX > 0 ? startX / (float) maxX : 0f;
+                            histFracY = maxY > 0 ? startY / (float) maxY : 0f;
+                        } else {
+                            int hw = v.getWidth(), hh = v.getHeight();
+                            int maxX = Math.max(0, sw - hw), maxY = Math.max(0, sh - hh);
+                            int nx = startX + Math.round(ev.getRawX() - downRawX);
+                            int ny = startY + Math.round(ev.getRawY() - downRawY);
+                            nx = Math.max(0, Math.min(maxX, nx));
+                            ny = Math.max(0, Math.min(maxY, ny));
+                            fp.gravity = Gravity.TOP | Gravity.START;
+                            fp.leftMargin = nx; fp.topMargin = ny;
+                            v.setLayoutParams(fp);
+                            histFracX = maxX > 0 ? nx / (float) maxX : 0f;
+                            histFracY = maxY > 0 ? ny / (float) maxY : 0f;
+                        }
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        resizing = false;
+                        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
+                        return true;
+                }
+                return false;
+            }
+        });
 
         // 状态条：图层 / 参数摘要
         status = Ui.text(a, "", 12, M3.ON_SURFACE_VARIANT, false);
@@ -426,8 +495,9 @@ public final class EditorPage {
         stage.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override public void onLayoutChange(View v, int l, int t, int r, int b,
                                                   int ol, int ot, int or, int ob) {
-                boolean sizeChanged = (r - l) != (or - ob) || (b - t) != (ob - ot);
+                boolean sizeChanged = (r - l) != (or - ol) || (b - t) != (ob - ot);
                 updateStatusMaxWidth();
+                placeHistogram();
                 if (sizeChanged && preview != null) {
                     try { preview.resetZoom(); } catch (Throwable ignored) { }
                 }
@@ -547,10 +617,17 @@ public final class EditorPage {
         }
     }
 
-    /** 竖屏时参数区的高度（px）：按当前方向的高度算，夹在 200–360dp。 */
+    /**
+     * 竖屏时参数区的高度（px）：占屏高约 36%，夹在 180–340dp；
+     * 同时给画布（stage）留出至少 190dp —— 矮屏上参数区太高会把缩放栏挤出可见区。
+     */
     private int paramsHeightPx() {
-        int px = (int) (Ui.screenHeightPx(a) * 0.42f);
-        return Math.max(Ui.dp(a, 200), Math.min(Ui.dp(a, 360), px));
+        int hPx = Ui.screenHeightPx(a);
+        int px = (int) (hPx * 0.36f);
+        int out = Math.max(Ui.dp(a, 180), Math.min(Ui.dp(a, 340), px));
+        int reserve = Ui.dp(a, 56 + 48 + 56 + 190);   // 顶栏 + 精修入口 + 底栏 + 画布下限
+        int cap = Math.max(Ui.dp(a, 140), hPx - reserve);
+        return Math.min(out, cap);
     }
 
     /** 把视图从旧父容器摘下来（重排只是搬视图，不重建）。 */
@@ -586,7 +663,7 @@ public final class EditorPage {
             int total = Ui.screenWidthPx(a);
             if (total <= 0) return 0.34f;
             float f = rightColumnWidth() / (float) total;
-            return Math.max(0.22f, Math.min(0.46f, f));
+            return Math.max(0.22f, Math.min(0.56f, f));   // 600–650dp 窄横屏也给右栏留够 300dp+
         } catch (Throwable t) { return 0.34f; }
     }
 
@@ -740,6 +817,32 @@ public final class EditorPage {
     }
 
     /** 状态条文案：图层 / 参数摘要（渲染完成与旋转重排共用）。 */
+    /** 直方图位置：没拖过时放左上角（避开右侧缩放栏），拖过按比例位置并夹在画布内。 */
+    private void placeHistogram() {
+        if (histogram == null || stage == null) return;
+        ViewGroup.LayoutParams lp = histogram.getLayoutParams();
+        if (!(lp instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) lp;
+        int sw = stage.getWidth(), sh = stage.getHeight();
+        if (sw <= 0 || sh <= 0) return;
+        int hw = histW > 0 ? histW : (histogram.getWidth() > 0 ? histogram.getWidth() : Ui.dp(a, 124));
+        int hh = histH > 0 ? histH : (histogram.getHeight() > 0 ? histogram.getHeight() : Ui.dp(a, 58));
+        if (hw > sw) hw = sw;
+        if (hh > sh) hh = sh;
+        histW = hw; histH = hh;
+        int maxX = Math.max(0, sw - hw), maxY = Math.max(0, sh - hh);
+        p.gravity = Gravity.TOP | Gravity.START;
+        p.width = hw; p.height = hh;
+        if (histFracX < 0f || histFracY < 0f) {
+            p.leftMargin = Math.min(maxX, Ui.dp(a, Ui.S3));
+            p.topMargin = Math.min(maxY, Ui.dp(a, Ui.S3));
+        } else {
+            p.leftMargin = Math.round(histFracX * maxX);
+            p.topMargin = Math.round(histFracY * maxY);
+        }
+        histogram.setLayoutParams(p);
+    }
+
     private void updateStatusText() {
         try {
             if (status == null) return;
@@ -887,6 +990,7 @@ public final class EditorPage {
                         pushUndo();
                         L.maskMode = mm;
                         if (mm == 3 && L.brushMask == null) L.brushMask = new byte[128 * 128];
+                        if (mm > 0) showMaskOverlay = true;   // 切换蒙版类型时直接显示范围
                         rebuildTabPanel();
                         render();
                     }
@@ -909,8 +1013,12 @@ public final class EditorPage {
             }
             dynamicPanel.addView(chipRow(maskChips));
 
-            TextView tip = Ui.caption(a, L.maskMode == 3 ? "在画面上直接涂抹即可建立画笔蒙版"
-                    : "点击或拖动画面可移动径向/线性蒙版中心");
+            String maskTip;
+            if (L.maskMode == 1) maskTip = "拖画面移动范围；拖圆环边缘改大小；羽化用下方滑块";
+            else if (L.maskMode == 2) maskTip = "拖画面移动渐变分界；角度与羽化用下方滑块；分界线会实时显示";
+            else if (L.maskMode == 3) maskTip = "在画面上直接涂抹即可建立画笔蒙版；红色范围随涂抹实时更新";
+            else maskTip = "先选「径向蒙版」「线性渐变」或「画笔涂抹」，画面上会直接显示蒙版范围";
+            TextView tip = Ui.caption(a, maskTip);
             tip.setPadding(Ui.dp(a, Ui.S4), 0, Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S2));
             dynamicPanel.addView(tip, new LinearLayout.LayoutParams(-1, -2));
 
@@ -1469,21 +1577,112 @@ public final class EditorPage {
         return new int[]{Math.round(w * sc), Math.round(h * sc)};
     }
 
-    private void handleMaskPoint(float nx, float ny, boolean down) {
+    /** 蒙版手势按下：径向判断是拖圆环（改大小）还是拖中心；线性移动分界；画笔落笔。 */
+    private void maskDown(float nx, float ny) {
+        LayerState L = cur();
+        maskResizing = false;
+        if (L.maskMode == 0 || src == null) return;
+        Diag.log("editor", "蒙版按下 mode=" + L.maskMode + " nx=" + nx + " ny=" + ny);
+        pushUndo();
+        float x = clamp01(nx), y = clamp01(ny);
+        if (L.maskMode == 1) {
+            int w = maskW(), h = maskH();
+            float dx = (x - L.maskCx) * w, dy = (y - L.maskCy) * h;
+            float d = (float) Math.hypot(dx, dy);
+            float rad = maskRadiusPx(L, w, h);
+            if (d >= rad * 0.72f && d <= rad * 1.45f) {
+                maskResizing = true;
+                setMaskRadiusByDistance(L, d, w, h);
+                renderLive();
+                return;
+            }
+            L.maskCx = x; L.maskCy = y;
+            renderLive();
+        } else if (L.maskMode == 2) {
+            L.maskCx = x; L.maskCy = y;
+            renderLive();
+        } else if (L.maskMode == 3) {
+            if (L.brushMask == null) L.brushMask = new byte[128 * 128];
+            paintBrush(L.brushMask, x, y, Math.max(0.03f, L.maskRadius / 400f));
+            renderLive();
+        }
+    }
+
+    /** 蒙版手势拖动：连续更新用降采样快速预览，松手后再补全分辨率。 */
+    private void maskDrag(float nx, float ny) {
         LayerState L = cur();
         if (L.maskMode == 0 || src == null) return;
-        if (down) pushUndo();
-        if (L.maskMode == 1 || L.maskMode == 2) {
-            L.maskCx = nx;
-            L.maskCy = ny;
-            render();
-            return;
-        }
-        if (L.maskMode == 3) {
+        float x = clamp01(nx), y = clamp01(ny);
+        if (L.maskMode == 1) {
+            if (maskResizing) {
+                int w = maskW(), h = maskH();
+                float dx = (x - L.maskCx) * w, dy = (y - L.maskCy) * h;
+                setMaskRadiusByDistance(L, (float) Math.hypot(dx, dy), w, h);
+            } else {
+                L.maskCx = x; L.maskCy = y;
+            }
+            renderLive();
+        } else if (L.maskMode == 2) {
+            L.maskCx = x; L.maskCy = y;
+            renderLive();
+        } else if (L.maskMode == 3) {
             if (L.brushMask == null) L.brushMask = new byte[128 * 128];
-            paintBrush(L.brushMask, nx, ny, Math.max(0.03f, L.maskRadius / 400f));
-            render();
+            paintBrush(L.brushMask, x, y, Math.max(0.03f, L.maskRadius / 400f));
+            renderLive();
         }
+    }
+
+    /** 抬手落点：径向 / 线性定中心，画笔补最后一点（真正全分辨率渲染在 maskRelease 里做）。 */
+    private void maskTap(float nx, float ny) {
+        LayerState L = cur();
+        if (L.maskMode == 0 || src == null) return;
+        float x = clamp01(nx), y = clamp01(ny);
+        if (L.maskMode == 1) {
+            if (maskResizing) return;
+            L.maskCx = x; L.maskCy = y;
+        } else if (L.maskMode == 2) {
+            L.maskCx = x; L.maskCy = y;
+        } else if (L.maskMode == 3) {
+            if (L.brushMask == null) L.brushMask = new byte[128 * 128];
+            paintBrush(L.brushMask, x, y, Math.max(0.03f, L.maskRadius / 400f));
+        }
+    }
+
+    /** 手势结束：拖过圆环就把滑块同步到新范围，并补一帧全分辨率结果。 */
+    private void maskRelease() {
+        LayerState L = cur();
+        if (src == null || L.maskMode == 0) { maskResizing = false; return; }
+        boolean resized = maskResizing;
+        maskResizing = false;
+        Diag.log("editor", "蒙版抬手 mode=" + L.maskMode + " resized=" + resized + " radius=" + L.maskRadius + " c=" + L.maskCx + "," + L.maskCy);
+        if (resized) rebuildTabPanel();
+        render();
+    }
+
+    private int maskW() {
+        if (lastRendered != null && lastRendered.getWidth() > 0) return lastRendered.getWidth();
+        return src != null ? src.getWidth() : 1;
+    }
+
+    private int maskH() {
+        if (lastRendered != null && lastRendered.getHeight() > 0) return lastRendered.getHeight();
+        return src != null ? src.getHeight() : 1;
+    }
+
+    /** 径向蒙版的像素半径：必须与 applyLayer 用同一口径。 */
+    private static float maskRadiusPx(LayerState L, int w, int h) {
+        return Math.max(0.06f, L.maskRadius / 100f) * Math.min(w, h) * 0.75f;
+    }
+
+    private static void setMaskRadiusByDistance(LayerState L, float dPx, int w, int h) {
+        float base = Math.min(w, h) * 0.75f;
+        if (base <= 0.5f) return;
+        int r = Math.round(dPx / base * 100f);
+        L.maskRadius = Math.max(10, Math.min(100, r));
+    }
+
+    private static float clamp01(float v) {
+        return v < 0f ? 0f : (v > 1f ? 1f : v);
     }
 
     private static void paintBrush(byte[] mask, float nx, float ny, float radNorm) {
@@ -1675,7 +1874,7 @@ public final class EditorPage {
                         } else {
                             lastRendered = fo;
                             hideStateOverlay();
-                            if (!showOriginal) preview.setImageBitmap(fo);
+                            if (!showOriginal) preview.setImageBitmapKeepZoom(fo);
                             updateStatusText();
                         }
                         if (renderPending) {
@@ -1830,9 +2029,12 @@ public final class EditorPage {
         double ang = Math.toRadians(L.maskAngle);
         float cosA = (float) Math.cos(ang), sinA = (float) Math.sin(ang);
         float[] hsv = new float[3];
+        // 红遮罩预览：逐像素记下蒙版值，用来描出 50% 边界线（圆环 / 渐变分界 / 涂抹边缘）
+        float[] prevRowMask = drawOverlay ? new float[w] : null;
 
         for (int y = 0; y < h; y++) {
             float ny = y / (float) Math.max(1, h - 1);
+            float prevXMask = 0f;
             for (int x = 0; x < w; x++) {
                 int idx = y * w + x;
                 int argb = px[idx];
@@ -1969,11 +2171,22 @@ public final class EditorPage {
                 gg = g0 + (gg - g0) * mask;
                 b = b0 + (b - b0) * mask;
 
-                if (drawOverlay && L.maskMode > 0 && mask > 0.02f) {
-                    float a = mask * 0.45f;
-                    r = r * (1f - a) + 1f * a;
-                    gg = gg * (1f - a) + 0.15f * a;
-                    b = b * (1f - a) + 0.15f * a;
+                if (drawOverlay && L.maskMode > 0) {
+                    boolean edge = false;
+                    if (x > 0 && ((mask > 0.5f) != (prevXMask > 0.5f))) edge = true;
+                    if (y > 0 && ((mask > 0.5f) != (prevRowMask[x] > 0.5f))) edge = true;
+                    prevRowMask[x] = mask;
+                    prevXMask = mask;
+                    if (edge) {
+                        // 边界亮线：径向是圆环、线性是分界线、画笔是涂抹边缘
+                        r = 1f; gg = 0.92f; b = 0.92f;
+                    } else if (mask > 0.02f) {
+                        // 轻一点的红遮罩，能看清范围也不把画面盖死
+                        float a = mask * 0.26f;
+                        r = r * (1f - a) + 1f * a;
+                        gg = gg * (1f - a) + 0.15f * a;
+                        b = b * (1f - a) + 0.15f * a;
+                    }
                 }
                 px[idx] = 0xFF000000 | (clamp255(r) << 16) | (clamp255(gg) << 8) | clamp255(b);
             }

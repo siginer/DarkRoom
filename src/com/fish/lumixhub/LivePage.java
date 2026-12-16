@@ -1,13 +1,17 @@
 package com.fish.lumixhub;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.Uri;
@@ -21,6 +25,8 @@ import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -44,6 +50,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 实时取景 + 遥控拍摄 + 触屏对焦 + 监看辅助 + 相机参数面板：
@@ -70,7 +80,8 @@ public final class LivePage {
     private static final int PORT_TRIES = 12;
 
     /** 分析用的降采样宽度：再宽收益很小，CPU 却是线性增长。 */
-    private static final int ANALYZE_W = 320;
+    /** 分析图宽度：直接按取景原始 640 宽分析，峰值叠加层 1:1 贴回画面，不再因 320 升采样变粗。 */
+    private static final int ANALYZE_W = 640;
 
     private static final int AID_HIST = 0, AID_ZEBRA = 1, AID_PEAK = 2, AID_CENTER = 3, AID_FALSE = 4;
 
@@ -83,6 +94,32 @@ public final class LivePage {
     private final ExecutorService analyzer = Executors.newSingleThreadExecutor();
     /** 参数面板线程：get-setting / set-setting 都是同步 HTTPS，绝不能占用启动队列。 */
     private final ExecutorService paramExec = Executors.newSingleThreadExecutor();
+    /** 帧解码线程：收包线程只投 JPEG，这里按「最新帧优先」解码，忙就丢旧帧。 */
+    private final ExecutorService decoder = Executors.newSingleThreadExecutor();
+    /** 待解码的最新一帧 JPEG（收包线程写入，解码线程取走）。 */
+    private final AtomicReference<byte[]> pendingJpeg = new AtomicReference<byte[]>();
+    private final AtomicBoolean decodeQueued = new AtomicBoolean(false);
+    /** 解码耗时累计（毫秒）与解码帧数，每秒在帧信息里折算一次平均值。 */
+    private final AtomicLong decodeMsSum = new AtomicLong();
+    private final AtomicInteger decodeN = new AtomicInteger();
+    /** 管线里被「最新帧优先」顶掉的旧帧数（解码前 / 贴屏前），每秒清一次。 */
+    private final AtomicInteger framesDropped = new AtomicInteger();
+    /** 待解码帧所属世代：重连 / 关闭后旧帧不再交付。 */
+    private volatile int pendingGen;
+    // ---- 断流看门狗 / 自动重连 ----
+    /** 有画面之后，多久没有新帧算断流。 */
+    private static final long STALE_FRAME_MS = 6000;
+    /** 开始收包后等第一帧的上限。 */
+    private static final long FIRST_FRAME_MS = 12000;
+    private static final int AUTO_RETRY_MAX = 5;
+    /** 最近一帧解码完成的时间（uptimeMillis），0 表示本轮还没收到过画面。 */
+    private volatile long lastFrameAt;
+    /** 本轮开始收包的时间（uptimeMillis）：首帧超时从它算起。 */
+    private volatile long streamStartedAt;
+    /** 连续自动重连次数：成功收到画面或用户手动重连时清零。 */
+    private volatile int autoRetry;
+    /** UI 线程上是否已排了一次自动重连。 */
+    private volatile boolean retryScheduled;
     /** 取景启动/停止的世代号：旧页面的收尾任务不能覆盖新页面的启动。 */
     private static volatile int GEN;
     private volatile int gen;
@@ -111,8 +148,10 @@ public final class LivePage {
     /** 预览 + 叠加层的共同父容器：捏合放大的 scale / translation 只加在它身上。 */
     private FrameLayout canvas;
     private LiveOverlayView overlay;
-    /** 直方图叠在画面左下角（官方位置），不受捏合缩放影响。 */
+    /** 直方图叠在画面左下角（官方位置），不受捏合缩放影响；可拖动位置、拖右下角缩放。 */
     private HistogramView histogram;
+    private float lHistFracX = 0f, lHistFracY = 1f;
+    private int lHistW, lHistH;
     /** 画面左上角的小字：帧尺寸 + 当前放大倍数。 */
     private TextView frameInfo;
     /** 净画面刚进入时的自动隐藏提示。 */
@@ -166,6 +205,9 @@ public final class LivePage {
     private volatile int fpsCount;
     private long fpsAt;
     private int fpsShown;
+    /** 上一秒窗口里管线丢掉的帧数 / 平均解码耗时，只在 UI 线程读写。 */
+    private int dropShown;
+    private int decodeMsShown;
 
     // ---- 监看辅助 ----
     // 这三个开关和两个阈值会被收包线程读到（提交分析任务时抓快照），所以要 volatile
@@ -194,6 +236,18 @@ public final class LivePage {
     private Ui.Chip chipHist, chipZebra, chipPeak, chipCenter, chipFalse;
     private LinearLayout gridRow, guideRow, levelRow;
     private volatile boolean paramsLoading;
+    // ---- 参数拨盘写回：防抖 + 最小间隔 + err_critical 熔断 ----
+    /** 滚轮吸附稳定后等这么久才自动写回，连续拨动只发最后一次。 */
+    private static final long PARAM_SETTLE_MS = 420;
+    /** 两次 set-setting 的最小间隔：避免连续吸附把相机打成 err_busy / err_critical。 */
+    private static final long PARAM_MIN_GAP_MS = 800;
+    /** 最近一次 set-setting 开始的时间（uptimeMillis），用于限速。 */
+    private volatile long paramWriteAt;
+    /** 相机回过 err_critical / err_busy 后置位：本次取景内暂停拨盘自动写回，只保留「确定」显式写入。 */
+    private volatile boolean paramAutoBlocked;
+    /** 当前打开的参数拨盘弹窗（退出取景时先收起，避免写回落在已关闭的页面上）。 */
+    private Dialog paramDialog;
+    private ParamDial activeParamDial;
     // ---- 参数诊断：候选类型键只读探测（只在第一次打开「查看诊断信息」时跑）----
     private volatile boolean probed;
     private volatile String probeReport = "";
@@ -258,11 +312,21 @@ public final class LivePage {
         this.root.setClickable(true);
         this.root.setFocusable(true);
         for (int i = 0; i < LiveParam.COUNT; i++) params.add(LiveParam.create(i));
+        restoreParamCache();
     }
 
     public static void open(Activity act, LumixCam cam) {
         if (act == null || cam == null) {
             UiDialog.snack(act, "先连接相机");
+            return;
+        }
+        // 相机只是在连接/读信息：排队，空闲后自动打开取景；真正在传照片才提示稍后再试
+        if (WifiPage.deferOpenLiveIfBusy()) {
+            UiDialog.snack(act, "相机正在准备（连接/读取信息），就绪后自动打开实时取景");
+            return;
+        }
+        if (WifiPage.isTransferring()) {
+            UiDialog.snack(act, "正在传照片，暂时不能打开取景；可等本轮传完或点进度条取消");
             return;
         }
         try {
@@ -299,6 +363,9 @@ public final class LivePage {
      *  收尾线程带世代号检查，不会反向覆盖用户马上重新打开的取景会话。 */
     private void closeAndRestore() {
         stop(false);
+        // 先收起参数拨盘：取消还没发出的自动写回，避免 paramExec 关闭后还有任务排队
+        try { if (paramDialog != null) paramDialog.dismiss(); } catch (Throwable ignored) { }
+        if (activeParamDial != null) { activeParamDial.onClosed(); activeParamDial = null; }
         final int myGen = GEN;
         new Thread(new Runnable() {
             @Override public void run() {
@@ -331,6 +398,7 @@ public final class LivePage {
         try { analyzer.shutdownNow(); } catch (Throwable ignored) { }
         try { paramExec.shutdownNow(); } catch (Throwable ignored) { }
         try { lutExec.shutdownNow(); } catch (Throwable ignored) { }
+        try { decoder.shutdownNow(); } catch (Throwable ignored) { }
         M3.clearRotatable(root);
         try {
             ViewGroup p = (ViewGroup) root.getParent();
@@ -412,11 +480,82 @@ public final class LivePage {
 
         histogram = new HistogramView(a);
         histogram.setVisibility(View.GONE);
+        lHistW = Ui.dp(a, 168);
+        lHistH = Ui.dp(a, 104);
         FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
-                Ui.dp(a, 168), Ui.dp(a, 104), Gravity.BOTTOM | Gravity.START);
-        hlp.leftMargin = Ui.dp(a, Ui.S3);
-        hlp.bottomMargin = Ui.dp(a, Ui.S3);
+                lHistW, lHistH, Gravity.TOP | Gravity.START);
         stage.addView(histogram, hlp);
+        histogram.setClickable(true);
+        histogram.setOnTouchListener(new View.OnTouchListener() {
+            float downRawX, downRawY;
+            int startX, startY, startW, startH;
+            boolean resizing;
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                ViewGroup.LayoutParams lp = v.getLayoutParams();
+                if (!(lp instanceof FrameLayout.LayoutParams)) return false;
+                FrameLayout.LayoutParams fp = (FrameLayout.LayoutParams) lp;
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downRawX = ev.getRawX(); downRawY = ev.getRawY();
+                        startX = v.getLeft(); startY = v.getTop();
+                        startW = Math.max(1, v.getWidth()); startH = Math.max(1, v.getHeight());
+                        float cx = ev.getX(), cy = ev.getY();
+                        // 右下角 30dp 内按下 = 改大小，其余区域 = 拖动移动
+                        resizing = cx >= startW - Ui.dp(a, 30) && cy >= startH - Ui.dp(a, 30);
+                        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+                        return true;
+                    case MotionEvent.ACTION_MOVE: {
+                        int sw = stage.getWidth(), sh = stage.getHeight();
+                        if (resizing) {
+                            int dx = Math.round(ev.getRawX() - downRawX);
+                            int dy = Math.round(ev.getRawY() - downRawY);
+                            int minW = Ui.dp(a, 96), minH = Ui.dp(a, 56);
+                            int maxW = Math.min(Ui.dp(a, 360), Math.max(minW, sw - startX));
+                            int maxH = Math.min(Ui.dp(a, 220), Math.max(minH, sh - startY));
+                            int nw = Math.max(minW, Math.min(maxW, startW + dx));
+                            int nh = Math.max(minH, Math.min(maxH, startH + dy));
+                            lHistW = nw; lHistH = nh;
+                            fp.gravity = Gravity.TOP | Gravity.START;
+                            fp.width = nw; fp.height = nh;
+                            fp.leftMargin = startX; fp.topMargin = startY;
+                            v.setLayoutParams(fp);
+                            histFracFrom(startX, startY);
+                        } else {
+                            int maxX = Math.max(0, sw - v.getWidth());
+                            int maxY = Math.max(0, sh - v.getHeight());
+                            int nx = startX + Math.round(ev.getRawX() - downRawX);
+                            int ny = startY + Math.round(ev.getRawY() - downRawY);
+                            nx = Math.max(0, Math.min(maxX, nx));
+                            ny = Math.max(0, Math.min(maxY, ny));
+                            fp.gravity = Gravity.TOP | Gravity.START;
+                            fp.leftMargin = nx; fp.topMargin = ny;
+                            v.setLayoutParams(fp);
+                            lHistFracX = maxX > 0 ? nx / (float) maxX : 0f;
+                            lHistFracY = maxY > 0 ? ny / (float) maxY : 0f;
+                        }
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        resizing = false;
+                        if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(false);
+                        return true;
+                }
+                return false;
+            }
+            private void histFracFrom(int left, int top) {
+                int maxX = Math.max(0, stage.getWidth() - lHistW);
+                int maxY = Math.max(0, stage.getHeight() - lHistH);
+                lHistFracX = maxX > 0 ? left / (float) maxX : 0f;
+                lHistFracY = maxY > 0 ? top / (float) maxY : 0f;
+            }
+        });
+        stage.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b,
+                                                  int ol, int ot, int or, int ob) {
+                placeLiveHistogram();
+            }
+        });
 
         cleanHint = buildCleanHint();
         stage.addView(cleanHint, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
@@ -785,7 +924,14 @@ public final class LivePage {
             int row = QUICK_ROWS[i];
             TextView t = quickVal[row];
             if (t == null) continue;
-            try { t.setText(quickText(params.get(row))); } catch (Throwable ignored) { }
+            try {
+                String s = quickText(params.get(row));
+                // 读数长时分级收小字号，但不再截断文字：格子按内容自适应宽度，整条可横滑看全
+                int len = s == null ? 0 : s.length();
+                float sp = len > 10 ? 10f : (len > 7 ? 11f : (len > 5 ? 12.5f : 14f));
+                t.setTextSize(sp);
+                t.setText(s);
+            } catch (Throwable ignored) { }
         }
     }
 
@@ -802,7 +948,8 @@ public final class LivePage {
         if (!it.ok && !hasMeta) return "—";
         String s = it.display();
         if (s == null || s.isEmpty()) return "—";
-        return s.length() <= 12 ? s : s.substring(0, 11) + "…";
+        // 不再按长度截断：快捷条横滑 + 字号自适应，长读数也要完整可读
+        return s;
     }
 
     /** 横屏侧栏宽度：按屏宽取 28%，夹在 300–380dp 之间，不再写死 320dp。 */
@@ -1224,7 +1371,35 @@ public final class LivePage {
         if (!it.ok && LiveParam.rotateKey(it)) {
             LiveParam.parse(it, api.getSettingRaw(LiveParam.keyOf(it)));
         }
+        if (it.ok && !it.values.isEmpty()) {
+            LiveParam.remember(it);
+            saveParamCache();
+        } else if (it.values.isEmpty()) {
+            // 读失败 / 空候选：用上次成功缓存或内置档位兜底，拨轮照样能转，不弹键盘
+            LiveParam.fillFallback(it);
+        }
         postParamRow(it);
+    }
+
+    private void saveParamCache() {
+        try {
+            if (a != null) a.getSharedPreferences("live_param_cache", android.content.Context.MODE_PRIVATE)
+                    .edit().putString("cache", LiveParam.exportCache()).apply();
+        } catch (Throwable ignored) { }
+    }
+
+    private void restoreParamCache() {
+        try {
+            if (a == null) return;
+            String s = a.getSharedPreferences("live_param_cache", android.content.Context.MODE_PRIVATE)
+                    .getString("cache", "");
+            if (s == null || s.isEmpty()) return;
+            LiveParam.importCache(s);
+            for (int i = 0; i < params.size(); i++) {
+                LiveParam.Item it = params.get(i);
+                if (it != null && it.values.isEmpty()) LiveParam.applyCache(it);
+            }
+        } catch (Throwable ignored) { }
     }
 
     /**
@@ -1311,20 +1486,117 @@ public final class LivePage {
         });
     }
 
-    /** 参数行点开：拨杆选值。滑动只改高亮，点「确定」才发回相机。 */
+    /**
+     * 参数行 / 快捷条点开：底部大拨盘（参考 Lumix Flow）。
+     *
+     * <p>拖动、惯性和两侧箭头只改 UI 读数；吸附稳定后经防抖 + 最小间隔自动写回，
+     * 点「确定」时如果最终值还没写回就立刻按原路径写一次。写入路径仍是
+     * {@code paramExec} 单线程里的 {@code setSetting → readParam}，并保留 err_critical /
+     * err_busy 熔断：相机一旦整体拒绝，本次取景内不再自动写回，只保留用户显式确认。</p>
+     *
+     * <p>「手动输入」收在拨盘右下角：有候选列表的参数不再弹键盘，只有没有候选
+     * （{@link #manualInput}）或用户主动点角落按钮时才弹输入框。</p>
+     */
     private void showParamOptions(final LiveParam.Item it) {
+        if (it.values.isEmpty()) LiveParam.fillFallback(it);
         final int n = it.values.size();
-        if (n == 0) { manualInput(it); return; }
-        int cur = it.values.indexOf(it.current);
+        if (n == 0) {
+            // 不默认弹键盘：没候选就先提示并重读，拨轮永远是主入口
+            UiDialog.snack(a, it.title + " 暂时没读到候选档位，请稍后再点一次");
+            try { loadParams(); } catch (Throwable ignored) { }
+            return;
+        }
+        if (a == null || a.isFinishing() || a.isDestroyed()) return;
+        // 同一时间只留一个参数拨盘：旧的先收起（onDismiss 会取消它的待发写回）
+        if (paramDialog != null) {
+            try { paramDialog.dismiss(); } catch (Throwable ignored) { }
+            paramDialog = null;
+        }
+        if (activeParamDial != null) {
+            activeParamDial.onClosed();
+            activeParamDial = null;
+        }
+
+        final int cur = it.values.indexOf(it.current);
         final UiDial dial = new UiDial(a, it.labels.toArray(new String[0]), cur < 0 ? 0 : cur);
-        UiDialog.custom(a, it.title, dial, "确定", new Runnable() {
-            @Override public void run() {
-                int idx = dial.selected();
-                if (idx >= 0 && idx < n) applyParam(it, it.values.get(idx));
+        if (it.row == 3) dial.setHint("两侧箭头 ±1/3 EV · 松手吸附");
+        else if (it.row == 0) dial.setHint("两侧箭头切换 ISO 档位 · 松手吸附");
+        else dial.setHint("滑动或箭头切换 · 松手吸附");
+
+        final String initial = cur >= 0 ? it.values.get(cur) : it.current;
+        final ParamDial session = new ParamDial(it, initial);
+        activeParamDial = session;
+        dial.setOnSettled(new UiDial.OnSettled() {
+            @Override public void onSettled(int index, String label) {
+                session.onSettled(index);
             }
-        }, "手动输入", new Runnable() {
-            @Override public void run() { manualInput(it); }
         });
+
+        final Dialog d = new Dialog(a);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = Ui.vbox(a);
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(M3.SURFACE_CONTAINER);
+        float r = Ui.dp(a, Ui.R_XL);
+        g.setCornerRadii(new float[]{r, r, r, r, 0f, 0f, 0f, 0f});
+        box.setBackground(g);
+        box.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S6));
+
+        View handle = new View(a);
+        GradientDrawable hg = new GradientDrawable();
+        hg.setColor(M3.OUTLINE);
+        hg.setCornerRadius(Ui.dp(a, 2));
+        handle.setBackground(hg);
+        LinearLayout handleWrap = Ui.vbox(a);
+        handleWrap.setGravity(Gravity.CENTER_HORIZONTAL);
+        handleWrap.addView(handle, new LinearLayout.LayoutParams(Ui.dp(a, 36), Ui.dp(a, 4)));
+        box.addView(handleWrap, new LinearLayout.LayoutParams(-1, -2));
+
+        box.addView(Ui.text(a, it.title, 18, M3.ON_SURFACE, true),
+                Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
+        box.addView(dial, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+
+        LinearLayout btns = Ui.hbox(a);
+        btns.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        btns.addView(Ui.button(a, "关闭", Ui.BTN_TEXT, new View.OnClickListener() {
+            @Override public void onClick(View v) { d.dismiss(); }
+        }), Ui.lpMargin(a, -2, Ui.dp(a, Ui.TOUCH), 0, 0, Ui.S2, 0));
+        btns.addView(Ui.button(a, "确定", Ui.BTN_PRIMARY, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                session.confirm(dial.selected());
+                d.dismiss();
+            }
+        }), new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));
+        box.addView(btns, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
+
+        d.setContentView(box);
+        d.setCanceledOnTouchOutside(true);
+        d.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface di) {
+                session.onClosed();
+                if (paramDialog == d) paramDialog = null;
+            }
+        });
+        paramDialog = d;
+        try {
+            d.show();
+            Window w = d.getWindow();
+            if (w != null) {
+                w.setBackgroundDrawable(new ColorDrawable(0x00000000));
+                int screenW = a.getResources().getDisplayMetrics().widthPixels;
+                int width = Math.min(Ui.dp(a, 560), screenW);
+                w.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                w.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT);
+                WindowManager.LayoutParams lp = w.getAttributes();
+                lp.dimAmount = 0.6f;
+                w.setAttributes(lp);
+                w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            }
+        } catch (Throwable t) {
+            Diag.log("live", "打开参数拨盘失败：" + t);
+            session.onClosed();
+            if (paramDialog == d) paramDialog = null;
+        }
     }
 
     private void manualInput(final LiveParam.Item it) {
@@ -1336,28 +1608,170 @@ public final class LivePage {
                 });
     }
 
+    /** 一次参数写入的结果回调（UI 线程）。 */
+    private interface ParamDone {
+        void onDone(boolean ok, String err);
+    }
+
+    /** 相机整体拒绝（err_critical / err_busy）：不能再继续自动写回，否则会把相机越打越死。 */
+    private static boolean isCameraBusy(String err) {
+        if (err == null) return false;
+        String s = err.toLowerCase(Locale.US);
+        return s.contains("err_critical") || s.contains("err_busy");
+    }
+
+    /**
+     * 两次 set-setting 之间至少留 PARAM_MIN_GAP_MS，只在 paramExec 单线程里调用。
+     *
+     * @return true 可以继续写；false 线程在等待中被中断（页面退出 / 线程池关闭），本次写入作罢
+     */
+    private boolean waitParamGap() {
+        long wait = PARAM_MIN_GAP_MS - (SystemClock.uptimeMillis() - paramWriteAt);
+        if (wait > 0) {
+            try { Thread.sleep(wait); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        paramWriteAt = SystemClock.uptimeMillis();
+        return true;
+    }
+
     /** 写一个参数；无论成败都重读一次，让读数回到相机的真实值。 */
     private void applyParam(final LiveParam.Item it, final String value) {
+        applyParam(it, value, null);
+    }
+
+    /**
+     * 写一个参数（带完成回调）：沿用原有 set-setting → 重读 → 状态提示路径；
+     * 写入前做最小间隔限速，err_critical / err_busy 时熔断拨盘自动写回。
+     */
+    private void applyParam(final LiveParam.Item it, final String value, final ParamDone done) {
         setStatus("正在设置 " + it.title + " = " + value + " …");
-        paramExec.execute(new Runnable() {
-            @Override public void run() {
-                LumixLabClient api = cam.labApi();
-                boolean ok = api != null && api.setSetting(it.type, value);
-                final String err = api == null ? "相机未连接" : api.lastError;
-                try { readParam(it); } catch (Throwable ignored) { }
-                final boolean fOk = ok;
-                ui.post(new Runnable() {
-                    @Override public void run() {
-                        if (fOk) {
-                            setStatus(it.title + " 已设为 " + value);
-                        } else {
-                            setStatus(it.title + " 设置被拒：" + err);
-                            toast(it.title + " 没设置成功");
-                        }
+        try {
+            paramExec.execute(new Runnable() {
+                @Override public void run() {
+                    if (!waitParamGap()) return;
+                    LumixLabClient api = cam.labApi();
+                    boolean ok = api != null && api.setSetting(it.type, value);
+                    final String err = api == null ? "相机未连接" : api.lastError;
+                    final boolean busy = !ok && isCameraBusy(err);
+                    if (!ok) {
+                        if (busy) paramAutoBlocked = true;
+                        Diag.log("live", "参数写入失败 " + it.title + " = " + value + "：" + err);
                     }
-                });
+                    // 相机整体拒绝时不再追加一次重读，避免继续加负载；普通失败仍按原逻辑重读
+                    if (!busy) {
+                        try { readParam(it); } catch (Throwable ignored) { }
+                    }
+                    final boolean fOk = ok;
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (fOk) {
+                                setStatus(it.title + " 已设为 " + value);
+                            } else {
+                                setStatus(it.title + " 设置被拒：" + err);
+                                toast(it.title + " 没设置成功");
+                            }
+                            if (done != null) done.onDone(fOk, err);
+                        }
+                    });
+                }
+            });
+        } catch (Throwable t) {
+            Diag.log("live", "参数写入排队失败：" + t);
+        }
+    }
+
+    /**
+     * 一次拨盘会话：只在 UI 线程使用。
+     * 吸附稳定后 PARAM_SETTLE_MS 防抖写回；两次写回至少间隔 PARAM_MIN_GAP_MS；
+     * 相机回 err_critical / err_busy 后自动写回熔断；弹窗关闭即取消还没发出的写回。
+     */
+    private final class ParamDial {
+        final LiveParam.Item item;
+        String lastGood;
+        String queued = "";
+        String inFlight = "";
+        Runnable pending;
+        boolean closed;
+
+        ParamDial(LiveParam.Item it, String initial) {
+            item = it;
+            lastGood = initial == null ? "" : initial;
+        }
+
+        void onSettled(int idx) {
+            if (closed || paramAutoBlocked) return;
+            int n = item.values.size();
+            if (idx < 0 || idx >= n) return;
+            final String value = item.values.get(idx);
+            if (value == null || value.isEmpty()) return;
+            // 先撤掉上一次待发：连续拨动只保留最后一次
+            cancelPending();
+            if (value.equals(lastGood) || value.equals(inFlight)) return;
+            queued = value;
+            pending = new Runnable() {
+                @Override public void run() {
+                    pending = null;
+                    if (closed || paramAutoBlocked || I != LivePage.this) {
+                        if (value.equals(queued)) queued = "";
+                        return;
+                    }
+                    if (value.equals(lastGood)) {
+                        if (value.equals(queued)) queued = "";
+                        return;
+                    }
+                    long gap = PARAM_MIN_GAP_MS - (SystemClock.uptimeMillis() - paramWriteAt);
+                    if (gap > 0) {
+                        pending = this;
+                        ui.postDelayed(this, gap);
+                        return;
+                    }
+                    if (value.equals(queued)) queued = "";
+                    inFlight = value;
+                    applyParam(item, value, new ParamDone() {
+                        @Override public void onDone(boolean ok, String err) {
+                            if (value.equals(inFlight)) inFlight = "";
+                            if (ok) lastGood = value;
+                            if (!closed) refreshQuickStrip();
+                        }
+                    });
+                }
+            };
+            ui.postDelayed(pending, PARAM_SETTLE_MS);
+        }
+
+        void cancelPending() {
+            if (pending != null) {
+                ui.removeCallbacks(pending);
+                pending = null;
             }
-        });
+            queued = "";
+        }
+
+        /** 点「确定」：最终值若还没写回，按原路径立即补一次。 */
+        void confirm(int idx) {
+            cancelPending();
+            if (idx < 0 || idx >= item.values.size()) return;
+            final String value = item.values.get(idx);
+            if (value == null || value.isEmpty()) return;
+            if (value.equals(lastGood) || value.equals(inFlight)) return;
+            inFlight = value;
+            applyParam(item, value, new ParamDone() {
+                @Override public void onDone(boolean ok, String err) {
+                    if (value.equals(inFlight)) inFlight = "";
+                    if (ok) lastGood = value;
+                }
+            });
+        }
+
+        void onClosed() {
+            closed = true;
+            cancelPending();
+            if (activeParamDial == this) activeParamDial = null;
+            refreshQuickStrip();
+        }
     }
 
     // ---------------- 画面与叠加层 ----------------
@@ -1469,6 +1883,7 @@ public final class LivePage {
             q0Row(2, Integer.MIN_VALUE, q.apertureLabel, "Av", now);
             if (!q.hasSettings) return true;
             q0Row(0, (int) q.iso, q.isoLabel, "ISO", now);
+            q0Row(5, q.focusMode, LumixCodes.focusModeLabelOf(q.focusMode), "FocusMode", now);
             q0Row(3, Integer.MIN_VALUE, q.evLabel, "EV", now);
             q0Row(4, q.wb, q.wbLabel, "WB", now);
             q0Row(8, q.photoStyle, q.photoStyleLabel, "PhotoStyle", now);
@@ -1563,12 +1978,14 @@ public final class LivePage {
         return sb.toString();
     }
 
-    /** 帧解码完的统一出口：更新预览 + 叠加层几何 + 交给分析线程。 */
+    /** 帧解码完的统一出口：更新预览 + 叠加层几何 + 交给分析线程。只在解码线程调用。 */
     private void deliver(Bitmap bm) {
         frameW = bm.getWidth();
         frameH = bm.getHeight();
         lastFrame = bm;
         hasFrame = true;
+        lastFrameAt = SystemClock.uptimeMillis();
+        autoRetry = 0;                       // 画面真的来了，自动重连计数清零
         fpsCount++;
         final CubeLut l = lutOn ? lut : null;
         if (l == null) {
@@ -1579,22 +1996,108 @@ public final class LivePage {
         submitAnalysis(bm);
     }
 
-    /** 把一帧贴到预览上（叠加层几何、帧信息、显隐一起跟上）。 */
-    private void showFrame(final Bitmap f, final int sw, final int sh) {
-        ui.post(new Runnable() {
-            @Override public void run() {
-                try {
-                    shownW = sw;
-                    shownH = sh;
-                    if (view != null) view.setImageBitmap(f);
-                    if (overlay != null) overlay.setFrame(frameW, frameH);
-                    hideStageHint();
-                    updateFrameInfo();
-                    syncVisibility();
-                } catch (Throwable ignored) { }
+    /**
+     * 收包线程入口：把一帧 JPEG 投给解码线程，立刻返回（收包线程绝不做解码）。
+     *
+     * <p>「最新帧优先」：解码线程还没取走上一帧时，新帧直接顶掉它并记一次丢弃。
+     * 世代号 / streaming 用来挡住重连或关闭之后才跑完的旧解码任务。</p>
+     */
+    private void submitFrame(byte[] jpeg, int myGen) {
+        if (jpeg == null || myGen != GEN || !streaming) return;
+        pendingGen = myGen;
+        if (pendingJpeg.getAndSet(jpeg) != null) framesDropped.incrementAndGet();
+        if (decodeQueued.compareAndSet(false, true)) {
+            try {
+                decoder.execute(decodeTask);
+            } catch (Throwable t) {
+                decodeQueued.set(false);
+                Diag.log("live", "提交解码任务失败：" + t);
             }
-        });
+        }
     }
+
+    /** 解码线程主循环：取最新一帧 → 解码 → deliver；队列空就退出，下帧再排。 */
+    private final Runnable decodeTask = new Runnable() {
+        @Override public void run() {
+            try {
+                while (true) {
+                    final byte[] jpeg = pendingJpeg.getAndSet(null);
+                    if (jpeg == null) {
+                        decodeQueued.set(false);
+                        // 收包线程可能刚好在清空之后塞进新帧并看到 decodeQueued=false：
+                        // 这里再看一眼，避免那一帧没人解。
+                        if (pendingJpeg.get() != null && decodeQueued.compareAndSet(false, true)) continue;
+                        return;
+                    }
+                    final int fg = pendingGen;
+                    if (fg != GEN || !streaming) continue;
+                    long t0 = SystemClock.uptimeMillis();
+                    Bitmap bm = null;
+                    try {
+                        bm = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+                    } catch (Throwable t) {
+                        Diag.log("live", "帧解码失败：" + t);
+                    }
+                    long dt = SystemClock.uptimeMillis() - t0;
+                    if (bm == null) continue;
+                    if (fg != GEN || !streaming) continue;   // 解完发现已经重连 / 关闭：丢掉
+                    decodeMsSum.addAndGet(dt);
+                    decodeN.incrementAndGet();
+                    deliver(bm);
+                }
+            } catch (Throwable t) {
+                decodeQueued.set(false);
+                if (streaming) Diag.log("live", "解码线程异常：" + t);
+            }
+        }
+    };
+
+    /**
+     * 把一帧贴到预览上（叠加层几何、帧信息、显隐一起跟上）。
+     *
+     * <p>UI 线程只保留「最新待贴帧」：一次最多挂一个贴帧任务，主线程忙的时候旧帧直接
+     * 被新帧顶掉，不会排队回放。布局逻辑与原来一致。</p>
+     */
+    private void showFrame(final Bitmap f, final int sw, final int sh) {
+        synchronized (showLock) {
+            if (showPending != null && showPending != f) framesDropped.incrementAndGet();
+            showPending = f;
+            showPendingW = sw;
+            showPendingH = sh;
+            if (showPosted) return;
+            showPosted = true;
+        }
+        ui.post(showRunnable);
+    }
+
+    private final Object showLock = new Object();
+    private Bitmap showPending;
+    private int showPendingW, showPendingH;
+    private boolean showPosted;
+
+    private final Runnable showRunnable = new Runnable() {
+        @Override public void run() {
+            final Bitmap f;
+            final int sw, sh;
+            synchronized (showLock) {
+                f = showPending;
+                sw = showPendingW;
+                sh = showPendingH;
+                showPending = null;
+                showPosted = false;
+            }
+            if (f == null) return;
+            try {
+                shownW = sw;
+                shownH = sh;
+                if (view != null) view.setImageBitmap(f);
+                if (overlay != null) overlay.setFrame(frameW, frameH);
+                hideStageHint();
+                updateFrameInfo();
+                syncVisibility();
+            } catch (Throwable ignored) { }
+        }
+    };
 
     /**
      * 本机 LUT 还原：在独立线程里把这一帧套上 .cube 再贴到预览上。
@@ -1737,13 +2240,20 @@ public final class LivePage {
         if (frameInfo == null) return;
         long now = SystemClock.uptimeMillis();
         if (fpsAt == 0) fpsAt = now;
-        if (now - fpsAt >= 1000) {
-            fpsShown = Math.round(fpsCount * 1000f / (now - fpsAt));
+        long span = now - fpsAt;
+        if (span >= 1000) {
+            fpsShown = Math.round(fpsCount * 1000f / span);
             fpsCount = 0;
+            dropShown = framesDropped.getAndSet(0);
+            int dn = decodeN.getAndSet(0);
+            long dms = decodeMsSum.getAndSet(0);
+            decodeMsShown = dn > 0 ? Math.round((float) dms / dn) : 0;
             fpsAt = now;
         }
         String s = frameW + "×" + frameH;
         if (fpsShown > 0) s += " · " + fpsShown + " fps";
+        if (dropShown > 0) s += " · 丢 " + dropShown;
+        if (decodeMsShown > 0) s += " · 解 " + decodeMsShown + "ms";
         // 套 LUT 时为了保帧率会降分辨率：实际显示尺寸必须如实标出来，
         // 不能让人以为屏幕上看到的就是相机原始分辨率
         if (shownW > 0 && (shownW != frameW || shownH != frameH)) {
@@ -1753,6 +2263,27 @@ public final class LivePage {
         }
         if (zoom > 1.01f) s += " · " + String.format(Locale.US, "%.1f", zoom) + "×";
         frameInfo.setText(s);
+    }
+
+    /** 直方图位置：按 lHistFracX/Y 放在画布内（默认左下），改大小/旋转后重新夹紧。 */
+    private void placeLiveHistogram() {
+        if (histogram == null || stage == null) return;
+        ViewGroup.LayoutParams lp = histogram.getLayoutParams();
+        if (!(lp instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams fp = (FrameLayout.LayoutParams) lp;
+        int sw = stage.getWidth(), sh = stage.getHeight();
+        if (sw <= 0 || sh <= 0) return;
+        int w = lHistW > 0 ? lHistW : Ui.dp(a, 168);
+        int h = lHistH > 0 ? lHistH : Ui.dp(a, 104);
+        if (w > sw) w = sw;
+        if (h > sh) h = sh;
+        lHistW = w; lHistH = h;
+        int maxX = Math.max(0, sw - w), maxY = Math.max(0, sh - h);
+        fp.gravity = Gravity.TOP | Gravity.START;
+        fp.width = w; fp.height = h;
+        fp.leftMargin = Math.round(Math.max(0f, Math.min(1f, lHistFracX)) * maxX);
+        fp.topMargin = Math.round(Math.max(0f, Math.min(1f, lHistFracY)) * maxY);
+        histogram.setLayoutParams(fp);
     }
 
     // ---------------- 捏合放大 / 触屏对焦 ----------------
@@ -2142,6 +2673,7 @@ public final class LivePage {
     /** 重连取景：先中止当前启动/收包，再重新走一遍完整启动。 */
     private void restart() {
         Diag.log("live", "用户点「重连取景」");
+        autoRetry = 0;
         abortForRestart();
         start();
     }
@@ -2151,6 +2683,9 @@ public final class LivePage {
         ++GEN;
         starting = false;
         streaming = false;
+        pendingJpeg.set(null);
+        ui.removeCallbacks(autoRetryRunnable);
+        retryScheduled = false;
         if (dtls != null) { dtls.close(); dtls = null; }
         try { if (rxThread != null) rxThread.interrupt(); } catch (Throwable ignored) { }
         try { if (socket != null) socket.close(); } catch (Throwable ignored) { }
@@ -2160,6 +2695,43 @@ public final class LivePage {
         updatePortKv();
     }
 
+    /**
+     * 排一次自动重连（断流 / 启动失败 / 接收中断）。同一时间只排一个；
+     * 连续失败到 {@link #AUTO_RETRY_MAX} 次就停手，让用户点「重连」。
+     */
+    private void scheduleAutoReconnect(final String reason) {
+        if (I != this) return;
+        final int atGen = GEN;
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (I != LivePage.this || retryScheduled || atGen != GEN) return;
+                if (autoRetry >= AUTO_RETRY_MAX) {
+                    setStatus("取景中断（" + reason + "），已停止自动重连，点「重连」");
+                    return;
+                }
+                autoRetry++;
+                int delaySec = Math.min(8, 1 << (autoRetry - 1));
+                retryScheduled = true;
+                setStatus("取景中断（" + reason + "），" + delaySec + " 秒后自动重连（"
+                        + autoRetry + "/" + AUTO_RETRY_MAX + "）");
+                Diag.log("live", "自动重连 " + autoRetry + "/" + AUTO_RETRY_MAX
+                        + "，" + delaySec + "s 后重试：" + reason);
+                ui.postDelayed(autoRetryRunnable, delaySec * 1000L);
+            }
+        });
+    }
+
+    private final Runnable autoRetryRunnable = new Runnable() {
+        @Override public void run() {
+            retryScheduled = false;
+            if (I != LivePage.this) return;
+            if (streaming || starting) return;
+            Diag.log("live", "自动重连：开始第 " + autoRetry + " 次重试");
+            abortForRestart();
+            start();
+        }
+    };
+
     private void start() {
         if (starting || streaming) {
             Diag.log("live", "已经在启动/取景中，忽略重复启动");
@@ -2167,6 +2739,7 @@ public final class LivePage {
         }
         starting = true;
         gen = ++GEN;
+        lastFrameAt = 0;
         setStatus("正在启动取景…");
         worker.execute(new Runnable() {
             @Override public void run() {
@@ -2215,6 +2788,7 @@ public final class LivePage {
     }
 
     private void startLabDtls() {
+        final int myGen = gen;
         try {
             final LumixLabClient api = cam.labApi();
             Diag.log("live", "开始取景：清理旧流");
@@ -2231,7 +2805,11 @@ public final class LivePage {
             setStatus("2/4 初始化取景参数…");            api.primePipeline();
 
             DatagramSocket s = bindWifiUdp(PORT_LAB_BASE, 2);
-            if (s == null) { setStatus("无法绑定本地 UDP 1235+ 端口"); return; }
+            if (s == null) {
+                setStatus("无法绑定本地 UDP 1235+ 端口");
+                scheduleAutoReconnect("端口被占用");
+                return;
+            }
             socket = s;
 
             setStatus("3/4 请求相机推流（UDP " + port + "）…");
@@ -2243,6 +2821,7 @@ public final class LivePage {
                 if (!api.startStream(port)) {
                     setStatus("start-stream 被拒：" + api.lastError);
                     s.close(); socket = null;
+                    scheduleAutoReconnect("相机拒绝推流");
                     return;
                 }
             }
@@ -2255,12 +2834,12 @@ public final class LivePage {
             client.handshake();
 
             streaming = true;
+            streamStartedAt = SystemClock.uptimeMillis();
             setStatus("取景中 · DTLS 1.2 (" + cam.ip() + ":" + lvPort + " → :" + port + ") · 点击画面对焦");
 
             final LumixFrameAssembler assembler = new LumixFrameAssembler(new LumixFrameAssembler.FrameHandler() {
                 @Override public void onFrame(byte[] jpeg) {
-                    final Bitmap bm = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
-                    if (bm != null) deliver(bm);
+                    submitFrame(jpeg, myGen);      // 收包线程只投递，解码交给 decoder 线程
                 }
             });
             assembler.setMetaHandler(new LumixFrameAssembler.MetaHandler() {
@@ -2271,110 +2850,160 @@ public final class LivePage {
                 @Override public void run() {
                     try {
                         client.receiveLoop(new DtlsLiveClient.PlainHandler() {
-                            @Override public void onPlain(byte[] plain) {
-                                assembler.feed(plain);
+                            @Override public void onPlain(byte[] plain, int len) {
+                                assembler.feed(plain, len);
                             }
                         });
                     } catch (Throwable t) {
-                        if (streaming) setStatus("DTLS 接收中断：" + t.getMessage());
+                        if (streaming && myGen == GEN) {
+                            Diag.log("live", "DTLS 接收中断：" + t);
+                            abortForRestart();
+                            scheduleAutoReconnect("接收中断");
+                        }
                     }
                 }
             }, "lumix-dtls-live");
             rxThread.setDaemon(true);
             rxThread.start();
 
-            new Thread(new Runnable() {
-                @Override public void run() {
-                    while (streaming && dtls == client) {
-                        try { Thread.sleep(1200); } catch (InterruptedException e) { break; }
-                        if (!streaming) break;
-                        try { cam.keepAlive(); } catch (Throwable ignored) { }
-                    }
-                }
-            }, "lumix-dtls-keep").start();
+            startKeepAlive(myGen);
 
             // 推流链路已经立起来了，这时才去读参数面板，绝不插在启动序列中间
             loadParams();
 
         } catch (Throwable t) {
-            setStatus("DTLS 取景失败：" + t.getMessage());
-            stop(false);
+            final String msg = "DTLS 取景失败：" + t.getMessage();
+            Diag.log("live", msg);
+            stop(false, msg);
+            scheduleAutoReconnect("画面连接失败");
         }
     }
 
     private void startClassicUdp() {
+        final int myGen = gen;
         try {
             DatagramSocket s = bindWifiUdp(PORT_SYNC_BASE, 1);
-            if (s == null) { setStatus("没有空闲 UDP 端口"); return; }
+            if (s == null) {
+                setStatus("没有空闲 UDP 端口");
+                scheduleAutoReconnect("端口被占用");
+                return;
+            }
             socket = s;
             if (!cam.recMode()) {
                 setStatus("相机没进入拍摄模式（可能在看菜单/回放）");
                 s.close(); socket = null;
+                scheduleAutoReconnect("相机未进入拍摄模式");
                 return;
             }
             LumixCam.Reply r = cam.cgi("startstream", null, String.valueOf(port), null, 10000);
             if (!r.ok()) {
                 setStatus("startstream → " + r.result);
                 s.close(); socket = null;
+                scheduleAutoReconnect("相机拒绝推流");
                 return;
             }
             streaming = true;
+            streamStartedAt = SystemClock.uptimeMillis();
             setStatus("取景中 · UDP " + port);
-            rxThread = new Thread(new Runnable() { @Override public void run() { receiveClassicLoop(); } }, "lumix-live");
+            rxThread = new Thread(new Runnable() { @Override public void run() { receiveClassicLoop(myGen); } }, "lumix-live");
             rxThread.setDaemon(true);
             rxThread.start();
+            startKeepAlive(myGen);
         } catch (Throwable t) {
-            setStatus("启动失败：" + t);
+            final String msg = "启动失败：" + t;
+            Diag.log("live", msg);
+            stop(false, msg);
+            scheduleAutoReconnect("画面连接失败");
         }
     }
 
-    private void receiveClassicLoop() {
+    private void receiveClassicLoop(final int myGen) {
+        final DatagramSocket s = socket;
+        if (s == null) return;
         byte[] buf = new byte[65536];
-        long lastPacket = System.currentTimeMillis();
-        long lastKeep = 0;
+        final DatagramPacket p = new DatagramPacket(buf, buf.length);
         final LumixFrameAssembler assembler = new LumixFrameAssembler(new LumixFrameAssembler.FrameHandler() {
             @Override public void onFrame(byte[] jpeg) {
-                final Bitmap bm = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
-                if (bm != null) deliver(bm);
+                submitFrame(jpeg, myGen);
             }
         });
         assembler.setMetaHandler(new LumixFrameAssembler.MetaHandler() {
             @Override public void onMeta(byte[] packet, int metaLen) { onFrameMeta(packet, metaLen); }
         });
-        while (streaming && socket != null && !socket.isClosed()) {
+        while (streaming && myGen == GEN && !s.isClosed()) {
             try {
-                DatagramPacket p = new DatagramPacket(buf, buf.length);
-                socket.receive(p);
-                lastPacket = System.currentTimeMillis();
-                byte[] pkt = java.util.Arrays.copyOf(buf, p.getLength());
-                assembler.feed(pkt);
+                p.setLength(buf.length);
+                s.receive(p);
+                final int plen = p.getLength();
+                assembler.feed(buf, plen);       // 原地喂分片，不再整包拷贝
                 int start = -1, end = -1;
-                for (int i = 0; i + 1 < p.getLength(); i++) {
+                for (int i = 0; i + 1 < plen; i++) {
                     if (start < 0 && (buf[i] & 0xFF) == 0xFF && (buf[i + 1] & 0xFF) == 0xD8) start = i;
                     if ((buf[i] & 0xFF) == 0xFF && (buf[i + 1] & 0xFF) == 0xD9) end = i + 2;
                 }
                 if (start >= 0 && end > start) {
-                    final Bitmap bm = BitmapFactory.decodeByteArray(buf, start, end - start);
-                    if (bm != null) deliver(bm);
+                    // 整帧就在这一个数据报里的老格式：拷出这一帧再投解码线程
+                    submitFrame(java.util.Arrays.copyOfRange(buf, start, end), myGen);
                 }
             } catch (java.net.SocketTimeoutException te) {
-                if (System.currentTimeMillis() - lastPacket > 5000) {
-                    setStatus("5s 没收到画面，点「重连」");
-                }
+                // 1.2s 没包是正常的；断流由 startKeepAlive 的看门狗统一检测并自动重连
             } catch (Throwable t) {
-                if (streaming) setStatus("接收失败：" + t.getMessage());
+                if (streaming && myGen == GEN) {
+                    Diag.log("live", "老机型取景接收中断：" + t);
+                    abortForRestart();
+                    scheduleAutoReconnect("接收中断");
+                }
                 break;
-            }
-            long now = System.currentTimeMillis();
-            if (now - lastKeep > 1800) {
-                lastKeep = now;
-                try { cam.cgi("getstate", null, null, null, 4000); } catch (Throwable ignored) { }
             }
         }
     }
 
+    /**
+     * 保活 + 断流看门狗（Lab / 老机型共用）。
+     *
+     * <p>每 0.5s 看一眼有没有新画面：首帧超过 {@link #FIRST_FRAME_MS} 或中途超过
+     * {@link #STALE_FRAME_MS} 没新帧，就中止本轮并按退避自动重连。保活 HTTP 仍按约
+     * 1.8s 一次的节奏走，且只在本线程里做 —— 绝不占收包线程。</p>
+     */
+    private void startKeepAlive(final int myGen) {
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                long lastKeep = 0;
+                while (streaming && myGen == GEN) {
+                    try { Thread.sleep(500); } catch (InterruptedException e) { break; }
+                    if (!streaming || myGen != GEN) break;
+                    long now = SystemClock.uptimeMillis();
+                    if (now - lastKeep >= 1800) {
+                        lastKeep = now;
+                        try { cam.keepAlive(); } catch (Throwable ignored) { }
+                        if (!streaming || myGen != GEN) break;
+                        now = SystemClock.uptimeMillis();
+                    }
+                    long last = lastFrameAt;
+                    long limit = last == 0 ? FIRST_FRAME_MS : STALE_FRAME_MS;
+                    long idle = now - Math.max(last, streamStartedAt);
+                    if (idle > limit) {
+                        Diag.log("live", "看门狗：" + idle + "ms 没有新画面（"
+                                + (last == 0 ? "首帧未到" : "中途断流") + "），自动重连");
+                        abortForRestart();
+                        scheduleAutoReconnect(last == 0 ? "迟迟没有画面" : "画面超时");
+                        break;
+                    }
+                }
+            }
+        }, "lumix-live-keep");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /** 停止取景：本地收包立即停；相机侧 stop-stream 用独立线程发，绝不占用启动/停止队列。 */
-    private void stop(boolean leavePlay) {
+    private void stop(boolean leavePlay) { stop(leavePlay, null); }
+
+    /**
+     * @param finalStatus 收尾后显示的状态；null 表示正常的「已停止」。
+     *                    失败路径把自己的原因传进来，免得被「已停止」盖掉。
+     */
+    private void stop(boolean leavePlay, String finalStatus) {
         abortForRestart();
         if (cam.lab && cam.labApi() != null) {
             new Thread(new Runnable() {
@@ -2391,7 +3020,7 @@ public final class LivePage {
                 try { cam.playMode(); } catch (Throwable ignored) { }
             }
         }
-        setStatus("已停止");
+        setStatus(finalStatus != null ? finalStatus : "已停止");
     }
 
     private void shoot() {
@@ -2466,8 +3095,9 @@ public final class LivePage {
     /**
      * 把推流链路里的技术文案换成人话。
      *
-     * <p>★ {@code startLabDtls()} / {@code startClassicUdp()} 与 0.5.44 基线逐行一致是交付保证项，
-     * 所以推流代码一行不动，只在这里把显示层翻译一遍：日志照旧记原文，界面只给人话。</p>
+     * <p>推流协议时序（stop-stream → recmode ×3 → prime → start-stream → get-lvport → DTLS 握手）
+     * 沿用 0.5.44 基线；0.5.63 的 P0 链路改造只动了收包 / 解码 / 看门狗与收尾状态，
+     * 显示层仍然只在这里翻译：日志照旧记原文，界面只给人话。</p>
      */
     private static String humanize(String s) {
         if (s == null || s.isEmpty()) return "";

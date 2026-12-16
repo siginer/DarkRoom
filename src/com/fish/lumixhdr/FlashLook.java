@@ -365,12 +365,31 @@ public final class FlashLook {
         return v < lo ? lo : (v > hi ? hi : v);
     }
 
-    // ---- 3 个闪光预设（补光强度 / 背景压暗 / 光衰范围 / 暗角 / 色温）----
-    public static final String[] PRESET_NAMES = {"自然补光", "影棚感", "夜景"};
+    // ---- 6 个闪光预设（补光强度 / 背景压暗 / 光衰范围 / 暗角 / 色温）----
+    // 第 0 个固定是「关闭」（7 项全 0），方便一键回到无闪光；其余沿用/扩展原预设标签。
+    public static final String[] PRESET_NAMES = {"关闭", "自然补光", "柔光", "强闪", "影棚感", "夜景"};
     public static final int[][] PRESETS = {
             // fill, darken, fexp, bgatten, feather, vignette, temp
+            {0, 0, 0, 0, 0, 0, 0},          // 关闭：7 项全 0（无效果）
             {45, 30, 55, 20, 60, 25, 0},    // 自然补光：中性
+            {35, 18, 45, 10, 75, 8, 0},     // 柔光：补光更轻、羽化更长、暗角更淡
+            {90, 70, 50, 35, 45, 35, 1},    // 强闪：补光更强、背景压暗更深、略暖
             {70, 55, 35, 28, 60, 15, 1},    // 影棚感：暖一点
             {55, 50, 70, 36, 65, 45, 0},    // 夜景：中性
     };
+
+    /** 安全取预设副本（下标越界回落到「关闭」）。 */
+    public static int[] preset(int idx) {
+        if (idx < 0 || idx >= PRESETS.length) idx = 0;
+        int[] out = new int[COUNT];
+        System.arraycopy(PRESETS[idx], 0, out, 0, COUNT);
+        return out;
+    }
+
+    /** 7 项是否全部为 0（对应「关闭」预设）。 */
+    public static boolean isZero(int[] p) {
+        if (p == null) return true;
+        for (int i = 0; i < COUNT; i++) if (p[i] != 0) return false;
+        return true;
+    }
 }
