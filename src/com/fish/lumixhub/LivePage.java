@@ -431,10 +431,10 @@ public final class LivePage {
         bar.addIcon(M3Icon.INFO, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 UiDialog.info(a, "实时取景 · 说明",
-                        "点击画面可以触屏对焦；双指捏合放大到 4×，双击复位。\n"
+                        "点击画面可触发对焦；双指捏合放大至 4×，双击复位。\n"
                       + "监看辅助：直方图 / 斑马 / 峰值对焦 / 假色 / 网格线 / 画幅框 / 中心标记。\n"
-                      + "拍摄参数：点一行弹出拨杆，左右滑动选好再确定。\n"
-                      + "顶栏右侧可以收起面板，让画面占满；全屏图标进入净画面，点一下画面退出。\n"
+                      + "拍摄参数：点按一行弹出调节杆，左右滑动选择后确认。\n"
+                      + "顶栏右侧可收起面板，使画面占满屏幕；全屏图标进入净画面，点击画面退出。\n"
                       + "「拍照」直接触发快门，拍完继续取景。");
             }
         });
@@ -952,10 +952,9 @@ public final class LivePage {
         return s;
     }
 
-    /** 横屏侧栏宽度：按屏宽取 28%，夹在 300–380dp 之间，不再写死 320dp。 */
+    /** 横屏侧栏宽度：与人像 / 专业调色 / HDR / 灯光统一走 Ui.rightColumnWidth（30%，夹 320–420dp）。 */
     private int sideWidth() {
-        int w = Math.round(Ui.screenWidthDp(a) * 0.28f);
-        return Ui.dp(a, Math.max(300, Math.min(380, w)));
+        return Ui.rightColumnWidth(a);
     }
 
     /** 窄屏的「参数」按钮：把监看辅助 + 参数面板一起放进一个可滚动弹窗。 */
@@ -2352,6 +2351,11 @@ public final class LivePage {
         if (!streaming || !cam.lab || cam.labApi() == null) return;
         final int[] xy = mapTouch(v, tx, ty);
         if (overlay != null) overlay.showAf(xy[0], xy[1]);
+        // 松下 camctrl 的 touch 坐标是 0..1000 归一化取景坐标（画面宽、高各自归一化到 1000），
+        // 不是取景帧像素。以前直接把帧像素（如 640×432）送过去：相机把 431 当成「全幅 43%」，
+        // 于是点最下面只到屏幕一半、x 方向也被压到 64%。这里换算成 0..1000 再发。
+        final int nx = norm1000(xy[0], frameW);
+        final int ny = norm1000(xy[1], frameH);
         final LumixLabClient api = cam.labApi();
         worker.execute(new Runnable() {
             @Override public void run() {
@@ -2359,17 +2363,24 @@ public final class LivePage {
                 // 只发「按下→抬起」两帧时相机当成一次轻触：对焦框动画照动，焦点并不真的改。
                 int ok = 0;
                 for (int i = 0; i < 2; i++) {
-                    if (api.touchAf(xy[0], xy[1], true)) ok++;
+                    if (api.touchAf(nx, ny, true)) ok++;
                     try { Thread.sleep(60); } catch (Throwable ignored) { }
-                    if (api.touchAf(xy[0], xy[1], false)) ok++;
+                    if (api.touchAf(nx, ny, false)) ok++;
                     if (i == 0) {
                         try { Thread.sleep(60); } catch (Throwable ignored) { }
                     }
                 }
-                if (ok == 0) Diag.log("live", "触屏对焦四帧全部失败 (" + xy[0] + "," + xy[1] + ")");
+                if (ok == 0) Diag.log("live", "触屏对焦四帧全部失败 (" + nx + "," + ny + ")");
             }
         });
-        setStatus("触屏对焦 (" + xy[0] + ", " + xy[1] + ")");
+        setStatus("触屏对焦 (" + nx + ", " + ny + ")");
+    }
+
+    /** 帧内坐标（0..frameW-1 / 0..frameH-1）→ 0..1000 归一化坐标（camctrl touch 要的格式）。 */
+    private static int norm1000(int v, int total) {
+        if (total <= 1) return 0;
+        int n = Math.round(v * 1000f / (total - 1));
+        return n < 0 ? 0 : (n > 1000 ? 1000 : n);
     }
 
     private void applyZoom() {
@@ -2430,7 +2441,7 @@ public final class LivePage {
             }
         }
         syncVisibility();
-        if (on) toast("已进入净画面，点一下画面退出");
+        if (on) toast("已进入净画面，点击画面退出");
     }
 
     /** 收起 / 展开右栏：收起后画面占满，拍照与展开入口浮在画面上。 */
@@ -2890,7 +2901,7 @@ public final class LivePage {
             }
             socket = s;
             if (!cam.recMode()) {
-                setStatus("相机没进入拍摄模式（可能在看菜单/回放）");
+                setStatus("相机未处于拍摄模式（可能正在显示菜单或回放）");
                 s.close(); socket = null;
                 scheduleAutoReconnect("相机未进入拍摄模式");
                 return;
@@ -3120,7 +3131,7 @@ public final class LivePage {
         if (s.startsWith("启动取景失败")) return "启动失败，请点「重连」";
         if (s.startsWith("拍照被拒")) return "拍照没成功，请再试一次";
         if (s.startsWith("拍照失败")) return "拍照失败，请再试一次";
-        if (s.startsWith("切 playmode 失败")) return "相机没切到回放模式";
+        if (s.startsWith("切 playmode 失败")) return "相机未切换到回放模式";
         if (s.startsWith("已拍，停流")) return "已拍照，正在保存…";
         if (s.startsWith("已拍照（继续取景中")) return "已拍照";
         if (s.startsWith("老机型没有参数面板")) return "这台相机不支持参数面板";

@@ -262,7 +262,7 @@ public final class LutPicker {
         statusTv = Ui.body(a, "正在准备预览…");
         hrow.addView(statusTv, new LinearLayout.LayoutParams(0, -2, 1f));
         head.addView(hrow, new LinearLayout.LayoutParams(-1, -2));
-        head.addView(Ui.caption(a, "卡片上就是这张照片套用后的实际效果 · 点一下选中，原图不受影响"),
+        head.addView(Ui.caption(a, "卡片预览为套用后的实际效果 · 点按选中，原图不受影响"),
                 Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         col.addView(head, new LinearLayout.LayoutParams(-1, -2));
 

@@ -65,11 +65,11 @@ public final class LampPage {
 
     private static final String[][] BUILTIN = {
             {"快闪", "100", "100", "-100",
-                    "半按快门的同时按下遥控按钮；灯只亮 100ms，节点 −100ms 让快门先走一步，抢那一下。"},
+                    "半按快门时按下遥控按钮：灯亮 100 ms，闪光节点提前 100 ms，适用于缩短闪光延迟的瞬间抓拍。"},
             {"正常拍摄", "100", "800", "0",
-                    "灯和快门同时触发，亮 800ms；覆盖住从对焦到曝光的那一段。"},
+                    "灯与快门同步触发：灯亮 800 ms，覆盖对焦至曝光全过程。"},
             {"极暗模式", "100", "1800", "-300",
-                    "暗场景对焦困难时用；灯亮 1.8 秒，节点 −300ms 给对焦和曝光都留足余量。"}
+                    "适用于暗光场景：灯亮 1.8 秒，闪光节点提前 300 ms，为对焦与曝光预留充足时间。"}
     };
 
     /** 宽屏双栏时，左栏（拍摄主区）占的宽度比例。 */
@@ -99,7 +99,7 @@ public final class LampPage {
     private LinearLayout deviceCard, deviceBox;
     /** 这一页点过「扫描」：之后即使一个设备都没有也把设备区留着并写清结果，不再静默消失 */
     private boolean scanTried;
-    private TextView scanBtn, scanHintTv, scanStopBtn;
+    private TextView scanBtn, scanHintTv;
     /** 上一次渲染的设备清单指纹；没变就不重建，免得扫描中把用户正要点的行换掉 */
     private String devSig = "";
 
@@ -259,9 +259,7 @@ public final class LampPage {
         sc.addView(body, new ScrollView.LayoutParams(-1, -2));
         col.addView(sc, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        // 定位说明：这一页不是传统氙气闪光灯，别让用户按「闪光灯」的预期去理解
-        body.addView(Ui.caption(a, "本页是给 S9 设计的引闪控制，并非真正的氙气闪光灯。"),
-                Ui.lpMargin(a, -1, -2, 0, 0, 0, Ui.S3));
+        // 定位说明已收进顶栏「?」（showHelp）：常驻副标题删掉，页面更清爽
 
         // 三块内容：连接状态 / 拍摄主区 / 自检与设备
         statusCol = buildStatusCol();
@@ -308,9 +306,9 @@ public final class LampPage {
             paneHost.setGravity(Gravity.TOP);
             rightCol.addView(statusCol, new LinearLayout.LayoutParams(-1, -2));
             rightCol.addView(checkCol, Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
-            paneHost.addView(shootCol, new LinearLayout.LayoutParams(0, -2, PANE_LEFT));
-            paneHost.addView(rightCol, Ui.lpMargin(a, 0, -2, Ui.S4, 0, 0, 0));
-            ((LinearLayout.LayoutParams) rightCol.getLayoutParams()).weight = 1f - PANE_LEFT;
+            paneHost.addView(shootCol, new LinearLayout.LayoutParams(0, -2, 1f));
+            // 右栏宽度与人像 / 专业调色 / HDR / 取景统一（30%，夹 320–420dp）
+            paneHost.addView(rightCol, Ui.lpMargin(a, Ui.rightColumnWidth(a), -2, Ui.S4, 0, 0, 0));
         } else {
             paneHost.setOrientation(LinearLayout.VERTICAL);
             paneHost.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -496,7 +494,7 @@ public final class LampPage {
 
         // ---- 附近的灯 / 全部蓝牙设备：必须和连接按钮在同一个卡片里 ----
         // 早前这块放在最下面的「自检」栏，竖屏要滚很久才看得到：
-        // 用户点完「扫描」只看到按钮变成「终止扫描」，以为一个设备都没扫到。
+        // 用户点完「扫描」只看到按钮变成「停止扫描」，以为一个设备都没扫到。
         deviceCard = Ui.vbox(a);
         deviceCard.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { /* 吞掉点击：别让外层卡片把「点列表区域」当成重新扫描 */ }
@@ -504,14 +502,6 @@ public final class LampPage {
         LinearLayout scanHead = Ui.hbox(a);
         scanHead.addView(Ui.caption(a, "附近的灯 · 全部蓝牙设备（点按连接）"),
                 new LinearLayout.LayoutParams(0, -2, 1f));
-        scanStopBtn = Ui.button(a, "终止扫描", Ui.BTN_GHOST, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                Lamp x = Lamp.get();
-                if (x != null) x.stopScanPublic();
-            }
-        });
-        scanStopBtn.setVisibility(View.GONE);
-        scanHead.addView(scanStopBtn, new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));
         deviceCard.addView(scanHead, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
         scanHintTv = Ui.caption(a, "正在搜索附近的灯…");
         deviceCard.addView(scanHintTv, Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
@@ -670,7 +660,7 @@ public final class LampPage {
             }
         });
         preLightSettings.addView(post.view, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
-        preLightSettings.addView(Ui.caption(a, "整按或松手后延后熄灭 · 两种光源都生效"),
+        preLightSettings.addView(Ui.caption(a, "全按或松手后延时熄灭 · 两种光源均生效"),
                 Ui.lpMargin(a, -1, -2, 0, 2, 0, 0));
 
         // 延迟亮灯 + 固有延迟（监测值，不是设置值）
@@ -695,12 +685,12 @@ public final class LampPage {
             }
         });
         preLightSettings.addView(gap.view, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
-        preLightSettings.addView(Ui.caption(a, "距上一次点亮不足这个间隔的重复闪烁一律忽略 · 0 = 不限制"),
+        preLightSettings.addView(Ui.caption(a, "间隔内重复触发会被忽略 · 0 = 不限制"),
                 Ui.lpMargin(a, -1, -2, 0, 2, 0, 0));
 
         // ---- 严格判据开关（默认关）----
         Ui.SwitchRow strictRow = new Ui.SwitchRow(a, "严格判据",
-                "开：只有 cammode=rec 才触发，相册/回放彻底屏蔽 · 关（默认）：兼容 S9 假 play，但相册键也会触发",
+                "仅在拍摄 / 录制态触发（默认关）",
                 PreLightRunner.strictGate(), new CompoundButton.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(CompoundButton b, boolean checked) {
                 PreLightRunner.setStrictGate(checked);
@@ -724,7 +714,7 @@ public final class LampPage {
         if (preLightLatencyTv == null) return;
         int ms = PreLightRunner.latencyMs();
         preLightLatencyTv.setText("固有延迟（监测）约 " + ms + " ms"
-                + (PreLightRunner.latencyEstimated() ? "（估算）" : "") + " · 不是设置值");
+                + (PreLightRunner.latencyEstimated() ? "（估算）" : "") + " · 非可调设置项");
     }
     private LinearLayout buildCheckCol() {
         LinearLayout col = Ui.vbox(a);
@@ -742,6 +732,8 @@ public final class LampPage {
             @Override public void onClick(View v) { fireShot(); }
         });
         card.addView(Ui.buttonRow(a, tf, ts, walk), Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
+        card.addView(Ui.caption(a, "测闪光只闪灯 · 测快门只按快门 · 走一遍两者都触发"),
+                Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
         // 初值必须按真实状态取：这一页旋转时会整页重建，硬编码「关」会和浮窗实际状态对不上
         TextView flo = Ui.button(a, FloatingShot.isShown() ? "悬浮快门：开" : "悬浮快门：关",
@@ -753,6 +745,9 @@ public final class LampPage {
         });
         card.addView(flo, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S2, 0, 0));
         col.addView(card, new LinearLayout.LayoutParams(-1, -2));
+
+        // 部署向导入口（高级，默认收起）：只隐藏在灯光控制页内，首页/设置不显示
+        col.addView(DeployPage.entry(a), Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
 
         // 「附近的灯」已并入上面的闪光灯连接卡片（见 buildStatusCol），这里不再重复放一份
         return col;
@@ -972,7 +967,7 @@ public final class LampPage {
         long now = SystemClock.uptimeMillis();
         if (lastFire != 0 && now - lastFire < MIN_GAP_MS) {
             long left = MIN_GAP_MS - (now - lastFire);
-            snack("按键太密，等 " + left + "ms");
+            snack("操作过于频繁，请稍候 " + left + "ms");
             return;
         }
         lastFire = now;
@@ -983,7 +978,7 @@ public final class LampPage {
         if (!lampOk && !camOk) {
             lastResult = "相机和闪光灯都没连上";
             setShotState(lastResult);
-            snack("先在 HUB 里连接相机或闪光灯");
+            snack("请先在首页连接相机或闪光灯");
             return;
         }
 
@@ -1065,7 +1060,7 @@ public final class LampPage {
     }
 
     private void testShutter() {
-        if (!cameraReady()) { snack("先在 HUB 里连接相机"); return; }
+        if (!cameraReady()) { snack("请先在首页连接相机"); return; }
         shootCamera();
         setShotState("自检：测试快门");
     }
@@ -1183,7 +1178,7 @@ public final class LampPage {
             paintPresets();
             setShotState("已套用预设：" + p[0]);
         } catch (Throwable t) {
-            snack("预设数据损坏，删掉重存一次");
+            snack("预设数据损坏，请删除后重新保存");
         }
     }
 
@@ -1302,9 +1297,17 @@ public final class LampPage {
             lampInfoTv.setText(l.lastError == null || l.lastError.isEmpty()
                     ? "扫描或连接闪光灯" : l.lastError);
         }
-        if (scanBtn != null) scanBtn.setText(l.scanning() ? "终止扫描" : "扫描");
-        connectBtn.setVisibility(l.ready() || l.mac().isEmpty() ? View.GONE : View.VISIBLE);
-        disconnectBtn.setVisibility(l.ready() ? View.VISIBLE : View.GONE);
+        // 每个状态只留一个明确动作：空闲 [扫描][连接] / 扫描中 [停止扫描] / 连接中 [取消连接] / 已连接 [断开]
+        boolean scanning = l.scanning();
+        boolean connecting = l.busyLink();
+        boolean ready = l.ready();
+        if (scanBtn != null) {
+            scanBtn.setText(scanning ? "停止扫描" : "扫描");
+            scanBtn.setVisibility(ready || connecting ? View.GONE : View.VISIBLE);
+        }
+        connectBtn.setVisibility(!scanning && !connecting && !ready && !l.mac().isEmpty() ? View.VISIBLE : View.GONE);
+        disconnectBtn.setText(ready ? "断开" : "取消连接");
+        disconnectBtn.setVisibility(ready || connecting ? View.VISIBLE : View.GONE);
         paintFillChip();
         refreshCameraCard();
         if (l.ttlAuto()) refreshParamDisplay();
@@ -1346,7 +1349,6 @@ public final class LampPage {
         }
         deviceCard.setVisibility(View.VISIBLE);
 
-        if (scanStopBtn != null) scanStopBtn.setVisibility(scanning ? View.VISIBLE : View.GONE);
         if (scanHintTv != null) {
             String hint;
             if (scanning) {
@@ -1354,9 +1356,9 @@ public final class LampPage {
             } else if (!ds.isEmpty()) {
                 hint = "识别到 " + ds.size() + " 盏灯，点按连接";
             } else if (raw > 0) {
-                hint = "没识别出灯，附近共 " + raw + " 个蓝牙设备，可在下面手动选择";
+                hint = "未识别到灯，附近共有 " + raw + " 个蓝牙设备，可在下方手动选择";
             } else {
-                hint = "扫描结束：附近没有扫到任何蓝牙设备（确认灯已开机、蓝牙权限已给全）";
+                hint = "扫描结束：附近未发现蓝牙设备（请确认灯已开机并已授予蓝牙权限）";
             }
             scanHintTv.setText(hint);
         }
@@ -1552,7 +1554,13 @@ public final class LampPage {
         boolean side = Ui.sideMode(a);
         int pad = side ? Ui.S6 : Ui.S4;
         int avail = sw - pad * 2;
-        int col = side ? (int) ((avail - Ui.S4) * PANE_LEFT) : avail;
+        int rightDp = 0;
+        if (side) {
+            float d = a.getResources().getDisplayMetrics().density;
+            if (d <= 0f) d = 2f;
+            rightDp = Math.round(Ui.rightColumnWidth(a) / d);
+        }
+        int col = side ? avail - Ui.S4 - rightDp : avail;
         int inner = col - Ui.S4 * 2;   // 卡片内边距
         int max = side ? 300 : 260;
         return Math.max(160, Math.min(max, inner));
@@ -1660,13 +1668,15 @@ public final class LampPage {
     }
 
     private void showHelp() {
-        UiDialog.info(a, "灯光控制 · 说明",
-                "这一页是给 S9 设计的引闪控制，并非真正的氙气闪光灯。\n\n"
-              + "相机和闪光灯都用 HUB 原有的连接。\n\n"
-              + "大圆盘：单拍（闪光 + 快门）。\n"
-              + "自动测光：按平板环境光估算亮度/脉宽/节点，每次触发前重算。\n"
-              + "常亮辅助对焦：暗光下先低亮常亮帮相机合焦，触发时切回闪光，拍完再恢复。\n\n"
-              + "相机未连时，圆盘只会触发闪光灯；闪光灯未连时只拍相机。");
+        UiDialog.help(a, "灯光控制 · 说明",
+                "本页为面向 S9 设计的引闪控制，并非传统氙气闪光灯。请勿对着人眼或动物眼睛使用，也不要贴近面部。\n\n"
+              + "相机与闪光灯沿用应用已有的连接方式。\n\n"
+              + "快门圆盘：执行单拍（闪光 + 快门）。\n"
+              + "自动测光：根据平板环境光传感器估算亮度 / 脉宽 / 闪光节点，每次触发前重新计算。\n"
+              + "常亮辅助对焦：暗光下先以低亮度常亮辅助相机对焦，触发时切回闪光，拍摄完成后恢复。\n"
+              + "严格判据：开启后只在拍摄 / 录制态触发，回放与相册模式不响应；关闭（默认）时相册按键也会触发。\n"
+              + "最小间隔：与上一次点亮的间隔小于该值时忽略触发，0 = 不限制。\n\n"
+              + "相机未连接时，圆盘仅触发闪光灯；闪光灯未连接时仅触发相机快门。");
     }
 
     // ==================== 控件 ====================

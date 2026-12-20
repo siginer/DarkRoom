@@ -561,8 +561,13 @@ public final class HdrPage {
             LinearLayout right = Ui.vbox(a);
             right.addView(filterCard, new LinearLayout.LayoutParams(-1, -2));
             right.addView(listSection, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
-            body.addView(Ui.panes(a, left, right, PANE_LEFT),
-                    new LinearLayout.LayoutParams(-1, -2));
+            // 右栏宽度与人像 / 专业调色 / 取景 / 灯光统一（30%，夹 320–420dp），不再各写一套比例
+            LinearLayout row = new LinearLayout(a);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.TOP);
+            row.addView(left, new LinearLayout.LayoutParams(0, -2, 1f));
+            row.addView(right, Ui.lpMargin(a, Ui.rightColumnWidth(a), -2, Ui.S4, 0, 0, 0));
+            body.addView(row, new LinearLayout.LayoutParams(-1, -2));
         } else {
             // 窄屏：上下布局，顺序 = 识别范围 → 预览 → 组列表 → 参数与设置
             body.addView(filterCard, new LinearLayout.LayoutParams(-1, -2));
@@ -839,8 +844,6 @@ public final class HdrPage {
                         UiDialog.snack(a, "S 曲线 " + value + "%（下次合成生效）");
                     }
                 });
-        card.addView(sCurveSlider.view, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
-
         usmSlider = new Ui.Slider(a, "锐化 USM", "%", 0, 300, 1, pct(st.getUnsharp()),
                 new Ui.OnSlider() {
                     @Override public void onChanged(int value, boolean fromUser) {
@@ -849,8 +852,6 @@ public final class HdrPage {
                         UiDialog.snack(a, "锐化 " + value + "%（下次合成生效）");
                     }
                 });
-        card.addView(usmSlider.view, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
-
         anchorSlider = new Ui.Slider(a, "暗部锚定", "%", 0, 100, 1, pct(st.getAnchorLow()),
                 new Ui.OnSlider() {
                     @Override public void onChanged(int value, boolean fromUser) {
@@ -859,8 +860,6 @@ public final class HdrPage {
                         UiDialog.snack(a, "暗部锚定 " + value + "%（下次合成生效）");
                     }
                 });
-        card.addView(anchorSlider.view, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
-
         detailSlider = new Ui.Slider(a, "细节回贴", "%", 0, 200, 1, pct(st.getDetailStrength()),
                 new Ui.OnSlider() {
                     @Override public void onChanged(int value, boolean fromUser) {
@@ -869,7 +868,14 @@ public final class HdrPage {
                         UiDialog.snack(a, "细节回贴 " + value + "%（下次合成生效）");
                     }
                 });
-        card.addView(detailSlider.view, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
+        // 参数区随宽度变形：横屏这一栏在左栏（预览下面），可用宽度远大于 480dp，
+        // 四根滑杆排两列；竖屏保持单列（本次只改横屏）。
+        int availPx = Ui.sideMode(a)
+                ? Ui.screenWidthPx(a) - Ui.rightColumnWidth(a) - Ui.dp(a, Ui.S4 * 3)
+                : 0;
+        card.addView(Ui.paramGrid(a, availPx,
+                        sCurveSlider.view, usmSlider.view, anchorSlider.view, detailSlider.view),
+                Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
 
         card.addView(Ui.caption(a, "默认是产品定稿配方，改动在下次合成时生效。"),
                 Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));

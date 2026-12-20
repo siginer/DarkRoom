@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Panasonic DC-S9: service mode 04DA:2370 / CDC serial 04DA:FFFE -->
+    <usb-device vendor-id="1242" product-id="9072" />
+    <usb-device vendor-id="1242" product-id="65534" />
+</resources>

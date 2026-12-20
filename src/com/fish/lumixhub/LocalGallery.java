@@ -173,8 +173,8 @@ public final class LocalGallery {
             }
         });
 
-        emptyBox = Ui.empty(a, M3Icon.PHOTO, "还没有下载照片",
-                "去「相机文件」勾选照片，点「下载所选」传进来",
+        emptyBox = Ui.empty(a, M3Icon.PHOTO, "还没有下载照片或视频",
+                "去「相机文件」勾选照片或视频，点「下载所选」传进来",
                 "打开相机文件", new View.OnClickListener() {
                     @Override public void onClick(View v) {
                         if (listener != null) listener.onOpenCamera();
@@ -194,7 +194,8 @@ public final class LocalGallery {
                 if (f == null || !f.isFile() || f.length() < 4096) continue;
                 String n = f.getName().toLowerCase(Locale.US);
                 if (n.endsWith(".part")) continue;
-                if (!n.endsWith(".jpg") && !n.endsWith(".jpeg") && !n.endsWith(".rw2")) continue;
+                if (!n.endsWith(".jpg") && !n.endsWith(".jpeg") && !n.endsWith(".rw2")
+                        && !ShareUtil.isVideoName(n)) continue;
                 all.add(f);
             }
         }
@@ -262,6 +263,7 @@ public final class LocalGallery {
         addChip("全部", "all");
         addChip("JPG", "jpg");
         addChip("RAW", "raw");
+        addChip("视频", "video");
     }
 
     private void addChip(String label, final String key) {
@@ -457,7 +459,7 @@ public final class LocalGallery {
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         box.addView(iv, new FrameLayout.LayoutParams(-1, -1));
 
-        final TextView ph = Ui.text(a, isRaw(f) ? "RAW" : "···",
+        final TextView ph = Ui.text(a, isRaw(f) ? "RAW" : (isVideo(f) ? "视频" : "···"),
                 PhotoPicker.PickerKit.SP_CAPTION, M3.ON_SURFACE_VARIANT, true);
         ph.setGravity(Gravity.CENTER);
         box.addView(ph, new FrameLayout.LayoutParams(-1, -1));
@@ -467,8 +469,9 @@ public final class LocalGallery {
                 PhotoPicker.PickerKit.timeText(f.lastModified()));
         box.addView(cap, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
 
-        if (isRaw(f)) {
-            TextView raw = Ui.badge(a, "RAW", Ui.TONE_NEUTRAL);
+        String tag = isRaw(f) ? "RAW" : (isVideo(f) ? "视频" : null);
+        if (tag != null) {
+            TextView raw = Ui.badge(a, tag, Ui.TONE_NEUTRAL);
             FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
             rlp.topMargin = Ui.dp(a, Ui.S2);
             rlp.rightMargin = Ui.dp(a, Ui.S2);
@@ -610,11 +613,14 @@ public final class LocalGallery {
     }
 
     private void composeSelected() {
-        if (selectedPaths.size() < 2) {
-            toast("至少选 2 张才能合成");
+        java.util.List<String> paths = new java.util.ArrayList<>();
+        for (String p : selectedPaths) {
+            if (!ShareUtil.isVideoName(p)) paths.add(p);
+        }
+        if (paths.size() < 2) {
+            toast("至少选 2 张照片才能合成（视频不参与）");
             return;
         }
-        java.util.List<String> paths = new java.util.ArrayList<>(selectedPaths);
         exitSelection();
         try {
             HdrPage.openAndMerge(a, paths);
@@ -642,6 +648,21 @@ public final class LocalGallery {
         try { pool.execute(r); } catch (Throwable ignored) { }
     }
 
+    /**
+     * 先探测再执行：明确解不了就弹中文诊断，用户点「仍然继续」才真的执行；
+     * 探测不出来（未知）时照旧执行，绝不因此拦住用户。
+     */
+    private void probeThen(final File f, final Runnable go) {
+        runOnPool(new Runnable() {
+            @Override public void run() {
+                final VideoProbe.Result r = VideoProbe.probe(f);
+                ui.post(new Runnable() {
+                    @Override public void run() { VideoProbe.promptIfBlocked(a, r, go); }
+                });
+            }
+        });
+    }
+
     private void loadThumb(final File f, final ImageView iv, final TextView ph) {
         final String key = "thumb:" + f.getAbsolutePath() + ":" + f.lastModified();
         Bitmap b = cache.get(key);
@@ -652,7 +673,7 @@ public final class LocalGallery {
                 try {
                     final Bitmap bm = isRaw(f)
                             ? EmbeddedJpeg.extractBitmap(f, 0, 400)
-                            : decode(f, 420);
+                            : (isVideo(f) ? videoFrame(f, 420) : decode(f, 420));
                     if (bm == null) return;
                     cache.put(key, bm);
                     ui.post(new Runnable() {
@@ -771,12 +792,78 @@ public final class LocalGallery {
         showDetail();
     }
 
-    /** 六个动作：调色 / 人像精修 / 套 LUT / HDR 合成 / 分享 / 删除；窄屏排两行三列。 */
+    /** 照片六个动作：调色 / 人像精修 / 套 LUT / HDR 合成 / 分享 / 删除；视频只有播放 / 分享 / 删除。 */
     private void addActionRows(LinearLayout parent) {
         // 用 Configuration 的窗口宽度（dp）：旋转那一刻 DisplayMetrics 可能还停在旧方向
         int widthDp = Ui.screenWidthDp(a);
         boolean twoRows = widthDp < 420;
         int gap = Ui.dp(a, Ui.S2);
+
+        File curFile = current();
+        if (curFile != null && isVideo(curFile)) {
+            TextView bPlay = detailButton("播放视频", Ui.BTN_PRIMARY, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    final File f = current();
+                    if (f == null) return;
+                    // ★ 立刻在应用内播放：不再先排队等 VideoProbe 探测、也不再弹系统「打开方式」选择器
+                    //   （旧流程两步都要等，用户反馈「反应太慢」）。应用内解不了时播放页会提供「用系统播放器」。
+                    VideoPlayerPage.open(a, f);
+                }
+            });
+            TextView bShareV = detailButton("分享", Ui.BTN_GHOST, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    File f = current();
+                    if (f == null) return;
+                    try { ShareUtil.share(a, f); }
+                    catch (Throwable t) { toast("分享失败：" + t.getMessage()); }
+                }
+            });
+            // ★ 剪辑与调色：保留多段拼接 + 七项调色 + 套 LUT，导出成新文件，原视频永远不动。
+            //   （原来的「套 LUT」入口并进这里：调色之后本来就要接着套 LUT，分两个入口反而绕。）
+            TextView bEditV = detailButton("剪辑调色", Ui.BTN_PRIMARY, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    File f = current();
+                    if (f == null) return;
+                    try {
+                        VideoEditPage.open(a, f, new Runnable() {
+                            @Override public void run() { reload(); }
+                        });
+                    } catch (Throwable t) { toast("打开剪辑与调色失败：" + t); }
+                }
+            });
+            // ★ 视频转 Live：拖一段 1~10 秒 + 选封面帧，导出成 Android 动态照片，原视频不动。
+            TextView bLiveV = detailButton("转 Live", Ui.BTN_SECONDARY, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    File f = current();
+                    if (f == null) return;
+                    try {
+                        LivePhotoPage.open(a, f, new Runnable() {
+                            @Override public void run() { reload(); }
+                        });
+                    } catch (Throwable t) { toast("打开视频转 Live 失败：" + t); }
+                }
+            });
+            TextView bDelV = detailButton("删除", Ui.BTN_DANGER, new View.OnClickListener() {
+                @Override public void onClick(View v) { confirmDelete(); }
+            });
+            int hv = Ui.dp(a, Ui.TOUCH);
+            if (twoRows) {
+                // 窄屏：3 + 2，五个按钮挤一行文字会被吃掉
+                parent.addView(narrowRow(new TextView[]{bPlay, bEditV, bLiveV}, gap, hv), rowLp(gap));
+                parent.addView(narrowRow(new TextView[]{bShareV, bDelV}, gap, hv), rowLp(gap));
+            } else {
+                LinearLayout row = new LinearLayout(a);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                TextView[] bs = new TextView[]{bPlay, bEditV, bLiveV, bShareV, bDelV};
+                for (int i = 0; i < bs.length; i++) {
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, hv, 1f);
+                    if (i > 0) lp.leftMargin = gap;
+                    row.addView(bs[i], lp);
+                }
+                parent.addView(row, rowLp(gap));
+            }
+            return;
+        }
 
         View.OnClickListener edit = new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -943,7 +1030,13 @@ public final class LocalGallery {
         detailTitle.setText(f.getName());
         detailCounter.setText((detailIndex + 1) + " / " + detailFiles.size());
         String d = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date(f.lastModified()));
-        detailMeta.setText(d + " · " + fmtSize(f.length()) + " · " + (isRaw(f) ? "RAW" : "JPG"));
+        detailMeta.setText(d + " · " + fmtSize(f.length()) + " · "
+                + (isRaw(f) ? "RAW" : (isVideo(f) ? "视频" : "JPG")));
+        // 详情页可能从照片滑到视频（或反过来）：动作按钮跟着当前文件重建
+        if (detailActions != null) {
+            detailActions.removeAllViews();
+            addActionRows(detailActions);
+        }
         loadPreview(f);
         detailDir = 0;   // 方向只对本次切换有效，用完复位；下次打开详情就是纯淡入
     }
@@ -952,6 +1045,65 @@ public final class LocalGallery {
         final int req = ++detailReq;
         final String fullKey = "full:" + f.getAbsolutePath() + ":" + f.lastModified();
         final String thumbKey = "thumb:" + f.getAbsolutePath() + ":" + f.lastModified();
+        if (isVideo(f)) {
+            // 视频不做全屏逐帧解码：取一帧当封面，点「播放视频」交给系统播放器
+            Bitmap cover = cache.get(fullKey);
+            if (cover != null && !cover.isRecycled()) {
+                setDetailBitmap(cover, detailDir);
+                detailHint.setVisibility(View.GONE);
+                detailDir = 0;
+                return;
+            }
+            final Bitmap tv = cache.get(thumbKey);
+            if (tv != null && !tv.isRecycled()) {
+                setDetailBitmap(tv, detailDir);
+                detailHint.setVisibility(View.GONE);
+            } else {
+                setDetailBitmap(null, 0);
+                detailHint.setVisibility(View.VISIBLE);
+                detailHint.setText("读取视频封面…");
+            }
+            runOnPool(new Runnable() {
+                @Override public void run() {
+                    final Bitmap bm = videoFrame(f, 1600);
+                    if (bm != null) cache.put(fullKey, bm);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (detail == null || req != detailReq) {
+                                if (bm != null && cache.get(fullKey) != bm) bm.recycle();
+                                return;
+                            }
+                            if (bm != null) {
+                                setDetailBitmap(bm, 0);
+                                detailHint.setVisibility(View.GONE);
+                            } else if (tv == null || tv.isRecycled()) {
+                                detailHint.setVisibility(View.VISIBLE);
+                                detailHint.setText("视频 · 点「播放视频」观看");
+                            }
+                        }
+                    });
+                }
+            });
+            // 顺手探一下这台设备解不解得动：解不了就把原因直接写在详情页里，别让用户对着黑屏猜。
+            // 已经有封面（说明确实能解）就不多嘴；探测不出来也什么都不做。
+            runOnPool(new Runnable() {
+                @Override public void run() {
+                    final VideoProbe.Result pr = VideoProbe.probe(f);
+                    if (pr == null || !pr.blocked || pr.message == null || pr.message.length() == 0) return;
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (detail == null || req != detailReq) return;
+                            Bitmap c = cache.get(fullKey);
+                            if (c != null && !c.isRecycled()) return;
+                            detailHint.setVisibility(View.VISIBLE);
+                            detailHint.setText(pr.message);
+                        }
+                    });
+                }
+            });
+            detailDir = 0;
+            return;
+        }
         Bitmap full = cache.get(fullKey);
         if (full != null && !isRaw(f)) {
             setDetailBitmap(full, detailDir);
@@ -1005,7 +1157,8 @@ public final class LocalGallery {
     private void confirmDelete() {
         final File f = current();
         if (f == null) return;
-        UiDialog.confirm(a, "删除照片", f.getName() + " 将从本机相册删除。",
+        boolean vid = isVideo(f);
+        UiDialog.confirm(a, vid ? "删除视频" : "删除照片", f.getName() + " 将从本机相册删除。",
                 "删除", new Runnable() {
                     @Override public void run() {
                         if (f.delete()) {
@@ -1025,8 +1178,10 @@ public final class LocalGallery {
     private List<File> filtered() {
         List<File> out = new ArrayList<>();
         for (File f : all) {
-            if ("jpg".equals(filter) && isRaw(f)) continue;
+            boolean v = isVideo(f);
+            if ("jpg".equals(filter) && (isRaw(f) || v)) continue;
             if ("raw".equals(filter) && !isRaw(f)) continue;
+            if ("video".equals(filter) && !v) continue;
             out.add(f);
         }
         return out;
@@ -1034,6 +1189,39 @@ public final class LocalGallery {
 
     private static boolean isRaw(File f) {
         return f.getName().toLowerCase(Locale.US).endsWith(".rw2");
+    }
+
+    private static boolean isVideo(File f) {
+        return f != null && ShareUtil.isVideoName(f.getName());
+    }
+
+    /** 从本机视频里取一帧当缩略图 / 详情封面。 */
+    private static Bitmap videoFrame(File file, int max) {
+        android.media.MediaMetadataRetriever mmr = new android.media.MediaMetadataRetriever();
+        try {
+            mmr.setDataSource(file.getAbsolutePath());
+            Bitmap bm = null;
+            try { bm = mmr.getFrameAtTime(1_000_000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC); }
+            catch (Throwable ignored) { }
+            if (bm == null) {
+                try { bm = mmr.getFrameAtTime(-1L); } catch (Throwable ignored) { }
+            }
+            if (bm == null) return null;
+            int w = bm.getWidth(), h = bm.getHeight();
+            int side = Math.max(w, h);
+            if (max > 0 && side > max * 2) {
+                float s = (float) max / side;
+                Bitmap out = Bitmap.createScaledBitmap(bm, Math.max(1, Math.round(w * s)),
+                        Math.max(1, Math.round(h * s)), true);
+                if (out != bm) bm.recycle();
+                return out;
+            }
+            return bm;
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            try { mmr.release(); } catch (Throwable ignored) { }
+        }
     }
 
     private static Bitmap decode(File f, int max) {

@@ -12,6 +12,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import com.fish.lumixhub.lamp.Lamp;
 import com.fish.lumixhub.wifi.CamBle;
 import com.fish.lumixhub.wifi.LumixCam;
 
@@ -41,6 +42,12 @@ public final class ShutterPage {
     private TextView camValue;
     private Ui.Dot bleDot;
     private TextView bleValue;
+    /** 横屏右栏：灯光联动 + 最近一张回看（竖屏不建这两块） */
+    private Ui.Dot lampDot;
+    private TextView lampValue;
+    private TextView recentName;
+    private TextView recentSub;
+    private int recentTick;
 
     private long lastFire;
     private volatile boolean closed;
@@ -123,7 +130,48 @@ public final class ShutterPage {
             @Override public void onClick(View v) { WifiPage.open(a); }
         });
 
-        // ---- 连接状态 ----
+        LinearLayout statusCard = buildStatusCard();
+        LinearLayout discBox = buildDisc();
+        LinearLayout actions = buildActions();
+
+        if (Ui.sideMode(a)) {
+            // 横屏：左盘右栏 —— 右栏放连接状态、灯光联动、最近一张回看，
+            // 消掉原来「整屏拉伸 + 居中大圆盘 + 底部约 250px 空白」。
+            LinearLayout row = new LinearLayout(a);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+
+            LinearLayout left = Ui.vbox(a);
+            left.setGravity(Gravity.CENTER);
+            left.addView(discBox, new LinearLayout.LayoutParams(-1, -2));
+            row.addView(left, new LinearLayout.LayoutParams(0, -1, 1f));
+
+            LinearLayout right = Ui.vbox(a);
+            right.addView(statusCard, new LinearLayout.LayoutParams(-1, -2));
+            right.addView(buildLampCard(), Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
+            right.addView(buildRecentCard(), Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
+            right.addView(actions, Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
+            // 右栏宽度与人像 / 专业调色 / HDR / 取景 / 灯光统一（30%，夹 320–420dp）
+            row.addView(right, Ui.lpMargin(a, Ui.rightColumnWidth(a), -1, Ui.S4, 0, 0, 0));
+
+            sc.body.addView(row, new LinearLayout.LayoutParams(-1, 0, 1f));
+        } else {
+            sc.add(statusCard, Ui.S4);
+
+            // 上弹性空白：把快门盘顶到可视区中间（ScrollView 已 fillViewport，权重只在内容不足时生效）
+            sc.body.addView(new View(a), new LinearLayout.LayoutParams(-1, 0, 1f));
+            sc.add(discBox, Ui.S5);
+            // 下弹性空白
+            sc.body.addView(new View(a), new LinearLayout.LayoutParams(-1, 0, 1f));
+            sc.add(actions, Ui.S5);
+        }
+
+        root.addView(sc.root, new FrameLayout.LayoutParams(-1, -1));
+        refreshRecent(true);
+    }
+
+    /** 连接状态卡（相机 Wi-Fi / 蓝牙遥控）。 */
+    private LinearLayout buildStatusCard() {
         LinearLayout card = Ui.card(a);
         LinearLayout r1 = Ui.hbox(a);
         camDot = Ui.dot(a, Ui.TONE_NEUTRAL, 8);
@@ -144,12 +192,11 @@ public final class ShutterPage {
         bleValue.setGravity(Gravity.END);
         r2.addView(bleValue, new LinearLayout.LayoutParams(-2, -2));
         card.addView(r2, new LinearLayout.LayoutParams(-1, Ui.dp(a, 46)));
-        sc.add(card, Ui.S4);
+        return card;
+    }
 
-        // 上弹性空白：把快门盘顶到可视区中间（ScrollView 已 fillViewport，权重只在内容不足时生效）
-        sc.body.addView(new View(a), new LinearLayout.LayoutParams(-1, 0, 1f));
-
-        // ---- 快门盘 ----
+    /** 快门盘 + 下方一行状态文案。 */
+    private LinearLayout buildDisc() {
         LinearLayout box = Ui.vbox(a);
         box.setGravity(Gravity.CENTER);
         int size = Ui.dp(a, Ui.wide(a) ? 216 : 176);
@@ -157,12 +204,12 @@ public final class ShutterPage {
         state = Ui.text(a, stateText, 13, M3.ON_SURFACE_VARIANT, false);
         state.setGravity(Gravity.CENTER);
         box.addView(state, Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
-        sc.add(box, Ui.S5);
+        return box;
+    }
 
-        // 下弹性空白
-        sc.body.addView(new View(a), new LinearLayout.LayoutParams(-1, 0, 1f));
-
-        // ---- 动作 ----
+    /** 动作区：悬浮快门球 / 实时取景 + 一句说明。 */
+    private LinearLayout buildActions() {
+        LinearLayout wrap = Ui.vbox(a);
         TextView flo = Ui.button(a, "悬浮快门球", Ui.BTN_SECONDARY, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 FloatingShot.toggle(a);
@@ -176,10 +223,71 @@ public final class ShutterPage {
                 LivePage.open(a, c);
             }
         });
-        sc.add(Ui.buttonRow(a, flo, live), Ui.S5);
-        sc.add(Ui.caption(a, "悬浮快门球需要「显示在其他应用上层」权限；拍摄走与灯光页相同的遥控链路。"), Ui.S3);
+        wrap.addView(Ui.buttonRow(a, flo, live), new LinearLayout.LayoutParams(-1, -2));
+        wrap.addView(Ui.caption(a, "悬浮快门球需要「显示在其他应用上层」权限；拍摄走与灯光页相同的遥控链路。"),
+                Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
+        return wrap;
+    }
 
-        root.addView(sc.root, new FrameLayout.LayoutParams(-1, -1));
+    /** 横屏右栏：灯光联动（拍之前先看灯连没连上）。 */
+    private LinearLayout buildLampCard() {
+        LinearLayout card = Ui.card(a);
+        LinearLayout r = Ui.hbox(a);
+        lampDot = Ui.dot(a, Ui.TONE_NEUTRAL, 8);
+        r.addView(lampDot, Ui.lpMargin(a, Ui.dp(a, 8), Ui.dp(a, 8), 0, 0, Ui.S3, 0));
+        r.addView(Ui.text(a, "灯光联动", 14, M3.ON_SURFACE, false), new LinearLayout.LayoutParams(0, -2, 1f));
+        lampValue = Ui.oneLine(Ui.text(a, "未连接", 13, M3.ON_SURFACE_VARIANT, false));
+        lampValue.setGravity(Gravity.END);
+        r.addView(lampValue, new LinearLayout.LayoutParams(-2, -2));
+        card.addView(r, new LinearLayout.LayoutParams(-1, Ui.dp(a, 46)));
+        card.addView(Ui.hairline(a));
+        TextView open = Ui.button(a, "打开灯光控制", Ui.BTN_GHOST, new View.OnClickListener() {
+            @Override public void onClick(View v) { LampPage.open(a); }
+        });
+        card.addView(open, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S2, 0, 0));
+        return card;
+    }
+
+    /** 横屏右栏：最近一张回看（只读文件名与大小，不解码图片）。 */
+    private LinearLayout buildRecentCard() {
+        LinearLayout card = Ui.card(a);
+        card.addView(Ui.label(a, "最近一张"), Ui.lp(-1, -2));
+        recentName = Ui.oneLine(Ui.text(a, "—", 14, M3.ON_SURFACE, true));
+        card.addView(recentName, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        recentSub = Ui.oneLine(Ui.caption(a, ""));
+        card.addView(recentSub, Ui.lpMargin(a, -1, -2, 0, 2, 0, 0));
+        TextView open = Ui.button(a, "在相册里看", Ui.BTN_GHOST, new View.OnClickListener() {
+            @Override public void onClick(View v) { GalleryPage.open(a); }
+        });
+        card.addView(open, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S2, 0, 0));
+        return card;
+    }
+
+    /** 扫一遍本机目录找最新的成片（只读文件名与大小；轮询时降频，别每 2 秒扫一次目录）。 */
+    private void refreshRecent(boolean force) {
+        if (recentName == null) return;
+        if (!force && (++recentTick % 5) != 0) return;
+        try {
+            java.io.File dir = LumixCam.defaultDir();
+            java.io.File[] fs = dir == null ? null : dir.listFiles();
+            java.io.File newest = null;
+            if (fs != null) {
+                for (java.io.File f : fs) {
+                    if (f == null || !f.isFile() || f.length() < 4096) continue;
+                    String n = f.getName().toLowerCase(java.util.Locale.US);
+                    if (!n.endsWith(".jpg") && !n.endsWith(".jpeg") && !n.endsWith(".rw2")) continue;
+                    if (newest == null || f.lastModified() > newest.lastModified()) newest = f;
+                }
+            }
+            if (newest == null) {
+                recentName.setText("还没有成片");
+                recentSub.setText("拍一张，或从相机下载");
+            } else {
+                recentName.setText(newest.getName());
+                long mb = newest.length() / (1024 * 1024);
+                recentSub.setText(mb > 0 ? (mb + " MB") : ((newest.length() / 1024) + " KB"));
+            }
+        } catch (Throwable ignored) { }
     }
 
     private void refresh() {
@@ -209,6 +317,34 @@ public final class ShutterPage {
             bleDot.setTone(Ui.TONE_NEUTRAL);
             bleValue.setText("未连接");
         }
+
+        // 横屏右栏：灯光联动状态
+        if (lampValue != null) {
+            try {
+                if (!AppSettings.flashEnabled()) {
+                    lampDot.setTone(Ui.TONE_NEUTRAL);
+                    lampValue.setText("未启用");
+                } else {
+                    Lamp l = Lamp.get();
+                    if (l != null && l.ready()) {
+                        String n = l.lampName();
+                        lampDot.setTone(Ui.TONE_OK);
+                        lampValue.setText((n == null || n.isEmpty() ? "已连接" : n) + " · 就绪");
+                    } else if (l != null && l.scanning()) {
+                        lampDot.setTone(Ui.TONE_WARN);
+                        lampValue.setText("扫描中…");
+                    } else if (l != null && l.busyLink()) {
+                        lampDot.setTone(Ui.TONE_WARN);
+                        lampValue.setText("连接中…");
+                    } else {
+                        String st = l == null ? null : l.statusText();
+                        lampDot.setTone(Ui.TONE_NEUTRAL);
+                        lampValue.setText(st == null || st.isEmpty() ? "未连接" : st);
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
+        refreshRecent(false);
     }
 
     private void setState(final String s) {
@@ -218,6 +354,7 @@ public final class ShutterPage {
                 stateText = s;
                 if (state == null) return;
                 state.setText(s);
+                refreshRecent(true);   // 刚按下过快门：右栏「最近一张」马上刷一次
             }
         });
     }
@@ -226,7 +363,7 @@ public final class ShutterPage {
     private void shoot() {
         long now = android.os.SystemClock.uptimeMillis();
         if (lastFire != 0 && now - lastFire < MIN_GAP_MS) {
-            UiDialog.snack(a, "按键太密，稍等一下");
+            UiDialog.snack(a, "操作过于频繁，请稍候");
             return;
         }
         lastFire = now;

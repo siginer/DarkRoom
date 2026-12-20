@@ -177,6 +177,14 @@ public final class WifiPage {
     private LinearLayout recentBox;
     /** 一键重连要认的蓝牙名：扫到同名的相机就自动建链，用它取热点凭据。 */
     private String bleReconnect = "";
+    /** 无感连接：本页只自动重连一次，避免反复扫描抢射频。 */
+    private boolean autoRememberTried;
+    /** 本轮进程里用户点过「断开连接」：别再自动重连，等下次冷启动。 */
+    private static boolean autoSuppressedThisRun;
+    private Ui.SwitchRow rememberRow, wifiAutoRow;
+    private TextView rememberedTv, forgetBtn;
+    /** 程序改无感连接开关时别再回调监听器。 */
+    private boolean syncingRemember;
     private String lastSsid, lastPass;
     private boolean manualDisconnect;
     private boolean reconnecting;
@@ -283,6 +291,38 @@ public final class WifiPage {
         }
     }
 
+    /**
+     * App 冷启动调用：开了「记住这台设备」且存过设备时，开屏结束后自动打开连接页并重连。
+     * 真正的连接动作由连接页的 tryAutoFromCurrentWifi → tryAutoRemembered 完成。
+     */
+    public static void autoConnectOnLaunch(final Activity act) {
+        if (act == null) return;
+        try {
+            autoSuppressedThisRun = false;
+            if (!AppSettings.rememberDevice()) return;
+            final DeviceMemory.Device dev = DeviceMemory.get(act);
+            if (dev == null || dev.ssid == null || dev.ssid.isEmpty()) return;
+            final ViewGroup host = (ViewGroup) act.findViewById(android.R.id.content);
+            if (host == null) return;
+            // 开屏 1.9 秒 + 淡出：等它收了再上连接页，免得页面盖住开屏
+            host.postDelayed(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (act.isFinishing()) return;
+                        if (Build.VERSION.SDK_INT >= 17 && act.isDestroyed()) return;
+                        if (WifiPage.I != null && WifiPage.I.camAlive) return;
+                        if (WifiPage.isOpen()) return;
+                        WifiPage.open(act);
+                    } catch (Throwable t) {
+                        Diag.log("wifi", "无感连接自动打开失败：" + t);
+                    }
+                }
+            }, 2300L);
+        } catch (Throwable t) {
+            Diag.log("wifi", "无感连接调度失败：" + t);
+        }
+    }
+
     public static boolean isOpen() { return I != null && I.root.getParent() != null; }
 
     /** 供独立相册页复用已经握手好的相机会话。 */
@@ -318,6 +358,7 @@ public final class WifiPage {
         I = null;
         p.closed = true;
         p.manualDisconnect = true;
+        autoSuppressedThisRun = true;
         p.dismissConn();
         final LumixCam old = p.cam;
         final boolean wasAlive = p.camAlive;
@@ -387,6 +428,7 @@ public final class WifiPage {
         // ② 连接相机（左栏）：机型分段 + 公共的蓝牙扫描
         LinearLayout leftCol = Ui.vbox(a);
         leftCol.addView(group("连接相机", buildConnCard(), false));
+        leftCol.addView(group("无感连接", buildSeamlessCard(), false));
 
         // ③ 拍摄与传输 + ④ 诊断日志（右栏）：宽屏左右并排，窄屏自动上下堆叠
         LinearLayout rightCol = Ui.vbox(a);
@@ -407,6 +449,7 @@ public final class WifiPage {
 
         selectTab(0);
         renderRecentCams();
+        renderRemembered();
 
         root.addView(sc.root, new FrameLayout.LayoutParams(-1, -1));
 
@@ -415,7 +458,7 @@ public final class WifiPage {
         // 原先进度条只长在本页 root 里，一离开这一页就整块消失 ——「看不到进度条」就是这么来的。
 
         cm = (ConnectivityManager) a.getSystemService(Context.CONNECTIVITY_SERVICE);
-        log(M3.BRAND + " 0.5.63 · 拍摄与手动传输 · 页面实例 #" + inst);
+        log(M3.BRAND + " 0.5.64 · 拍摄与手动传输 · 页面实例 #" + inst);
         log("目标 " + LumixCam.DEFAULT_IP + " · 相机握手");
         if (!hasAllFiles()) log("[注意] 未授予「所有文件访问」，下载可能写不进 Pictures/LumixHub");
 
@@ -455,7 +498,7 @@ public final class WifiPage {
         }
     }
 
-    /** 双栏容器按朝向摆：横屏左右并排（0.56 / 0.44），竖屏上下堆叠。 */
+    /** 双栏容器按朝向摆：横屏左栏吃剩余宽度 + 右栏固定宽度（Ui.rightColumnWidth），竖屏上下堆叠。 */
     private void applyPanes(boolean side) {
         sideLayout = side;
         if (panesBox == null) return;
@@ -463,14 +506,13 @@ public final class WifiPage {
         panesBox.setGravity(Gravity.TOP);
         if (panesLeft != null) {
             panesLeft.setLayoutParams(side
-                    ? new LinearLayout.LayoutParams(0, -2, 0.56f)
+                    ? new LinearLayout.LayoutParams(0, -2, 1f)
                     : new LinearLayout.LayoutParams(-1, -2));
         }
         if (panesRight != null) {
             if (side) {
-                LinearLayout.LayoutParams lp = Ui.lpMargin(a, 0, -2, Ui.S4, 0, 0, 0);
-                lp.weight = 0.44f;
-                panesRight.setLayoutParams(lp);
+                // 右栏宽度与人像 / 专业调色 / HDR / 取景 / 灯光统一（30%，夹 320–420dp）
+                panesRight.setLayoutParams(Ui.lpMargin(a, Ui.rightColumnWidth(a), -2, Ui.S4, 0, 0, 0));
             } else {
                 panesRight.setLayoutParams(Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
             }
@@ -602,7 +644,7 @@ public final class WifiPage {
         card.addView(scanTip, Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
 
         // 权限说明：进本页就会申请蓝牙权限，别让用户以为应用压根不扫蓝牙。
-        TextView permTip = Ui.caption(a, "进入本页会申请蓝牙权限（Android 12+ 为「附近的设备」，旧系统为定位）；被拒绝后可在下方重新申请或去系统设置开启。");
+        TextView permTip = Ui.caption(a, "进入本页会申请蓝牙权限；被拒绝后可在下方重新申请。");
         card.addView(permTip, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
         // 全屏唯一的主操作
@@ -663,7 +705,7 @@ public final class WifiPage {
         recentBox.setVisibility(View.GONE);
         tabOldBox.addView(recentBox, Ui.lp(-1, -2));
 
-        TextView oTip = Ui.caption(a, "相机热点连过一次会被记住，下次点「最近连接」直接重连。");
+        TextView oTip = Ui.caption(a, "连过一次会被记住，下次点「最近连接」直连。");
         oTip.setLineSpacing(Ui.dp(a, 2), 1.15f);
         tabOldBox.addView(oTip, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
 
@@ -687,6 +729,194 @@ public final class WifiPage {
         return card;
     }
 
+    // ---------------- 无感连接 ----------------
+
+    /** 无感连接：没有连在相机热点上时，用记住的设备自动重连（页面打开后最多试一次）。 */
+    private void tryAutoRemembered() {
+        if (closed || camAlive || busy || hotspotConnecting || manualDisconnect) return;
+        if (!wifiWanted || autoRememberTried || autoSuppressedThisRun) return;
+        if (!AppSettings.rememberDevice()) return;
+        DeviceMemory.Device dev = DeviceMemory.get(a);
+        if (dev == null || dev.ssid == null || dev.ssid.isEmpty()) return;
+        autoRememberTried = true;
+        log("无感连接：已记住设备 " + dev.ssid + "，自动重连…");
+        state("无感连接：正在自动连接 " + dev.ssid + " …");
+        reconnectSaved(dev.ssid, dev.pass, dev.ble, false);
+    }
+
+    /** 无感连接：握手成功后记住这台相机（「记住这台设备」打开时才写）。 */
+    private void rememberConnectedDevice(final LumixCam c) {
+        try {
+            if (c == null || !AppSettings.rememberDevice()) return;
+            String ssid = lastSsid == null ? "" : lastSsid.trim();
+            if (ssid.isEmpty()) return;
+            String pass = lastPass == null ? "" : lastPass;
+            String bleName = ble != null && ble.camName != null ? ble.camName : "";
+            if (!DeviceMemory.save(a, ssid, pass, bleName, c.model, c.lab)) return;
+            if (AppSettings.wifiAutoJoin()) {
+                int st = DeviceMemory.applySuggestion(a, true);
+                log("无感连接：已记住 " + ssid + " · 系统 Wi-Fi 自动连接 → " + DeviceMemory.statusMessage(st));
+            } else {
+                log("无感连接：已记住 " + ssid + "（下次打开 App 自动连接）");
+            }
+            ui.post(new Runnable() { @Override public void run() { renderRemembered(); } });
+        } catch (Throwable t) {
+            log("无感连接：记住设备失败：" + t.getMessage());
+        }
+    }
+
+    /** 无感连接卡：记住设备 + 系统 Wi-Fi 自动连接 + 已记住的设备。 */
+    private LinearLayout buildSeamlessCard() {
+        LinearLayout card = Ui.card(a);
+        if (!AppSettings.rememberDevice() && AppSettings.wifiAutoJoin()) {
+            AppSettings.setWifiAutoJoin(false);
+            try { DeviceMemory.applySuggestion(a, false); } catch (Throwable ignored) { }
+        }
+        rememberRow = new Ui.SwitchRow(a, "记住这台设备",
+                "记住这台相机，下次打开自动重连",
+                AppSettings.rememberDevice(), new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton b, boolean v) { onRememberToggle(v); }
+                });
+        card.addView(rememberRow.view, Ui.lp(-1, -2));
+        card.addView(Ui.hairline(a), Ui.lpMargin(a, -1, Math.max(1, Ui.dp(a, 1)), 0, Ui.S2, 0, Ui.S2));
+        wifiAutoRow = new Ui.SwitchRow(a, "Wi-Fi 自动连接",
+                "热点出现时自动连上；关闭后仍由系统弹框确认",
+                AppSettings.wifiAutoJoin(), new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton b, boolean v) { if (!syncingRemember) onWifiAutoToggle(v); }
+                });
+        card.addView(wifiAutoRow.view, Ui.lp(-1, -2));
+        rememberedTv = Ui.caption(a, "");
+        rememberedTv.setLineSpacing(Ui.dp(a, 2), 1.15f);
+        card.addView(rememberedTv, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
+        forgetBtn = Ui.button(a, "忘记这台设备", Ui.BTN_GHOST, new View.OnClickListener() {
+            @Override public void onClick(View v) { forgetRememberedDevice(); }
+        });
+        LinearLayout fr = Ui.hbox(a);
+        fr.setGravity(Gravity.END);
+        fr.addView(forgetBtn, Ui.lp(-2, Ui.dp(a, Ui.TOUCH)));
+        card.addView(fr, Ui.lp(-1, -2));
+        return card;
+    }
+
+    private void onRememberToggle(boolean on) {
+        if (syncingRemember) return;
+        AppSettings.setRememberDevice(on);
+        log("无感连接：记住设备 → " + (on ? "开" : "关"));
+        if (!on) {
+            DeviceMemory.clear(a);
+            AppSettings.setWifiAutoJoin(false);
+            syncRememberSwitch(wifiAutoRow, false);
+            tip("已关闭无感连接，并清除了记住的设备");
+            renderRemembered();
+            return;
+        }
+        if (camAlive && cam != null) {
+            rememberConnectedDevice(cam);
+            tip("已记住当前相机");
+        } else if (DeviceMemory.get(a) == null) {
+            tip("已开启：下次连上相机会自动记住");
+        }
+        renderRemembered();
+    }
+
+    private void onWifiAutoToggle(boolean on) {
+        if (syncingRemember) return;
+        log("无感连接：Wi-Fi 自动连接 → " + (on ? "开" : "关"));
+        if (!on) {
+            AppSettings.setWifiAutoJoin(false);
+            try { DeviceMemory.applySuggestion(a, false); } catch (Throwable ignored) { }
+            tip("已关闭系统 Wi-Fi 自动连接");
+            renderRemembered();
+            return;
+        }
+        if (!AppSettings.rememberDevice()) {
+            syncRememberSwitch(wifiAutoRow, false);
+            tip("请先开启「记住这台设备」");
+            return;
+        }
+        AppSettings.setWifiAutoJoin(true);
+        if (DeviceMemory.get(a) == null) {
+            tip("连接一次相机后会自动加入系统 Wi-Fi 自动连接");
+            renderRemembered();
+            return;
+        }
+        if (!ensureNearbyWifiPerm()) return;
+        applyWifiSuggestionNow();
+    }
+
+    /** 把记住的相机热点加入系统 Wi-Fi 自动连接，并把结果告诉用户。 */
+    private void applyWifiSuggestionNow() {
+        int st = DeviceMemory.applySuggestion(a, true);
+        log("无感连接：系统 Wi-Fi 自动连接 → " + DeviceMemory.statusMessage(st));
+        tip(DeviceMemory.statusMessage(st));
+        renderRemembered();
+    }
+
+    /** Android 13+ 加 Wi-Fi 建议需要「附近的设备」权限；没授就先申请，授权后回调 2003 继续。 */
+    private boolean ensureNearbyWifiPerm() {
+        if (Build.VERSION.SDK_INT < 33) return true;
+        try {
+            if (a.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES)
+                    == PackageManager.PERMISSION_GRANTED) return true;
+            a.requestPermissions(new String[]{Manifest.permission.NEARBY_WIFI_DEVICES}, 2003);
+            log("无感连接：申请「附近的设备」权限，用于加入系统 Wi-Fi 自动连接");
+        } catch (Throwable t) {
+            log("无感连接：申请附近设备权限失败：" + t);
+        }
+        return false;
+    }
+
+    private void syncRememberSwitch(Ui.SwitchRow row, boolean on) {
+        if (row == null || row.sw == null) return;
+        if (row.sw.isChecked() == on) return;
+        syncingRemember = true;
+        try { row.sw.setChecked(on); } catch (Throwable ignored) { }
+        finally { syncingRemember = false; }
+    }
+
+    private void tip(String s) {
+        try { UiDialog.snack(a, s); } catch (Throwable ignored) { }
+    }
+
+    private void renderRemembered() {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (closed || rememberedTv == null) return;
+                try {
+                    DeviceMemory.Device d = DeviceMemory.get(a);
+                    if (forgetBtn != null) forgetBtn.setVisibility(d == null ? View.GONE : View.VISIBLE);
+                    if (!AppSettings.rememberDevice()) {
+                        rememberedTv.setText("未开启：开启并连上相机后，下次打开 App 会自动连接。");
+                        return;
+                    }
+                    if (d == null || d.ssid == null || d.ssid.isEmpty()) {
+                        rememberedTv.setText("暂无已记住的设备：连接相机后会自动记住。");
+                        return;
+                    }
+                    String when = d.ts > 0
+                            ? " · " + new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(new Date(d.ts))
+                            : "";
+                    String wifi = "";
+                    if (AppSettings.wifiAutoJoin()) {
+                        wifi = DeviceMemory.suggestionActive(a)
+                                ? " · 系统 Wi-Fi 自动连接已生效"
+                                : " · 系统 Wi-Fi 自动连接未生效（点开关重试）";
+                    }
+                    rememberedTv.setText("已记住：" + d.ssid + when + wifi);
+                } catch (Throwable ignored) { }
+            }
+        });
+    }
+
+    private void forgetRememberedDevice() {
+        DeviceMemory.clear(a);
+        AppSettings.setWifiAutoJoin(false);
+        syncRememberSwitch(wifiAutoRow, false);
+        log("无感连接：已忘记设备");
+        tip("已忘记这台设备");
+        renderRemembered();
+    }
+
     /** ③ 拍摄与传输卡：状态点 + 一句话，下面是相册 / 取景入口。 */
     private LinearLayout buildShootCard() {
         LinearLayout card = Ui.card(a);
@@ -701,7 +931,7 @@ public final class WifiPage {
         card.addView(line, Ui.lp(-1, -2));
 
         autoSwitchRow = new Ui.SwitchRow(a, "自动传输新照片",
-                "相机拍完自动下载到本机（JPG / HEIF）；RAW 请进相机相册手动选",
+                "相机拍完自动下载（JPG / HEIF）；RAW 请手动选",
                 AppSettings.autoTransfer(), new CompoundButton.OnCheckedChangeListener() {
                     @Override public void onCheckedChanged(CompoundButton b, boolean v) {
                         if (syncingAutoSwitch) return;
@@ -711,8 +941,8 @@ public final class WifiPage {
         card.addView(autoSwitchRow.view, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
         TextView autoTip = Ui.caption(a,
-                "开启后机身按快门 / 取景拍照会自动回传；连拍/包围曝光会等整组拍完再统一传输。"
-                + "没收到通知时点「同步新照片」兜底（会短暂进入回放）。");
+                "机身按快门 / 取景拍照自动回传；连拍等整组拍完再传。"
+                + "没收到通知可点「同步新照片」补传。");
         autoTip.setLineSpacing(Ui.dp(a, 2), 1.15f);
         card.addView(autoTip, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
@@ -733,7 +963,7 @@ public final class WifiPage {
         card.addView(autoHdrRow.view, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
         autoBeautyRow = new Ui.SwitchRow(a, "自动美颜（人像）",
-                "传回的人像 JPG 自动美颜并另存「-美化.jpg」，无脸自动跳过（与人像页「批量自动美颜」同步）",
+                "传回的人像自动美颜并另存「-美化.jpg」，无脸跳过",
                 beautyAuto, new CompoundButton.OnCheckedChangeListener() {
                     @Override public void onCheckedChanged(CompoundButton b, boolean v) {
                         try { com.fish.lumixhdr.BeautyAuto.setEnabled(a, v); } catch (Throwable ignored) { }
@@ -757,7 +987,7 @@ public final class WifiPage {
         card.addView(album, Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
 
         LinearLayout syncNow = Ui.row(a, M3Icon.REFRESH, "同步新照片",
-                "比对相机相册，补传漏掉的新照片（会短暂进入回放）",
+                "比对相机相册，补传遗漏的新照片（会短暂进入回放）",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (cam == null || !camAlive) { log("先在「连接相机」完成握手，再同步新照片"); return; }
@@ -1262,6 +1492,18 @@ public final class WifiPage {
     public static void onPermissionResult(int requestCode, String[] permissions, int[] grantResults) {
         final WifiPage p = I;
         if (p == null) return;
+        if (requestCode == 2003) {
+            final boolean granted = p.a.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES)
+                    == PackageManager.PERMISSION_GRANTED;
+            p.ui.post(new Runnable() {
+                @Override public void run() {
+                    if (p.closed) return;
+                    if (granted) p.applyWifiSuggestionNow();
+                    else { p.tip("未获得「附近的设备」权限，无法加入系统 Wi-Fi 自动连接"); p.renderRemembered(); }
+                }
+            });
+            return;
+        }
         if (requestCode != 2001 && requestCode != 2002) return;
         p.ui.removeCallbacks(p.blePermTick);
         if (p.blePermsGranted()) p.onBlePermGranted();
@@ -1323,6 +1565,7 @@ public final class WifiPage {
                     ui.post(new Runnable() {
                         @Override public void run() {
                             if (bleStateTv != null) bleStateTv.setText("已登记：" + cam.model + " / fw " + cam.firmware);
+                            if (camAlive && WifiPage.this.cam != null) rememberConnectedDevice(WifiPage.this.cam);
                             if (camAlive && auto && WifiPage.this.cam != null) {
                                 // Wi-Fi 会话已经在线（Lab / 老机型都算）：补发官方 AUTO_TRANSFER START_CMD=01。
                                 // 少了这一步，相机的「拍摄后自动待传」根本不会启动（S9 上表现为待传队列永远是空的）。
@@ -1553,11 +1796,17 @@ public final class WifiPage {
      * 蓝牙 12 秒没连上，再用上次保存的 SSID / 密码直连（密码可能已随热点重启失效）。
      */
     private void reconnectSaved(final String ssid, final String pass, final String bleName) {
+        reconnectSaved(ssid, pass, bleName, true);
+    }
+
+    /** fromRecentList=false：无感连接自动重连，按 SSID 判断新/老机型，别把 Lab 机型硬切到老机型段。 */
+    private void reconnectSaved(final String ssid, final String pass, final String bleName,
+            final boolean fromRecentList) {
         if (camAlive) { log("相机已经在连接状态（" + ssid + "），无需重连"); return; }
         if (busy || hotspotConnecting) { log("正在连接或传输中，稍后再点重连"); return; }
         ssidEt.setText(ssid);
         passEt.setText(pass);
-        selectTab(1);
+        selectTab(fromRecentList || !isLabSsid(ssid) ? 1 : 0);
         if (pageScroll != null) {
             pageScroll.post(new Runnable() {
                 @Override public void run() { pageScroll.scrollTo(0, 0); }
@@ -1615,11 +1864,14 @@ public final class WifiPage {
                 ssid = ssid.replace("\"", "").trim();
                 // 只认相机热点；家用 Wi-Fi 不触发自动握手。
                 // S9 的 AP 是 BLE 登记后用 ACTION_MODE=01 拉起来的，SSID 固定 S9-xxxxxx。
-                if (!isCameraSsid(ssid)) return;
-                if (!wifi) return;
+                if (!isCameraSsid(ssid) || !wifi) {
+                    tryAutoRemembered();
+                    return;
+                }
                 labHint = resolveLabHint(ssid);
                 log("检测到相机 Wi-Fi（ssid=" + ssid + ", lab=" + labHint + "），自动握手…");
                 state("相机 Wi-Fi 已连接，正在自动握手…");
+                if (!ssid.equals(lastSsid)) { lastSsid = ssid; lastPass = ""; }
                 if (!ssid.isEmpty()) ssidEt.setText(ssid);
                 connectCamera();
             }
@@ -1854,6 +2106,7 @@ public final class WifiPage {
                         @Override public void run() {
                             camTv.setText(info);
                             camAlive = ok;
+                            if (ok) rememberConnectedDevice(WifiPage.this.cam);
                             if (ok) CameraKeepService.start(a, "Wi-Fi 会话在线 · " + cam.model);
                             if (ok && cam.lab && cam.labToken() != null && !cam.labToken().isEmpty()) {
                                 try {
@@ -2533,7 +2786,7 @@ public final class WifiPage {
                             }, 1200);
                         } else {
                             autoStatus(recOk ? "手动模式：相机已回到拍摄态，拍完再进相册下载"
-                                    : "相机仍在回放模式 · 请在机身切回拍照");
+                                    : "相机仍处于回放模式 · 请在机身上切回拍摄模式");
                         }
                     }
                 });
@@ -3083,17 +3336,18 @@ public final class WifiPage {
                         //   但这里是用户自己勾选的文件 —— 勾了 .RW2 就必须下 .RW2。
                         //   原来那行 `if (f.video || f.isRawOnly()) continue;` 让
                         //   "批量下载只下了一张（那唯一的 JPG）、RAW 永远下不来"。
-                        if (f.video) {
+                        // 视频：手动勾选可以下载原片（只走手动相册；自动传输仍然跳过视频）。
+                        if (f.video && f.originalUrl == null) {
                             skip++;
-                            Diag.log("dl", "跳过视频 " + f.name);
+                            Diag.log("dl", "跳过视频 " + f.name + "（没有原片地址）");
                             continue;
                         }
                         // 纯 RAW 条目（S9 待传队列会把 P1090728 拆成 JPG + RW2 两条）：
                         // originalUrl 是 null，只有 rawUrl，必须按 RAW 通道取。
-                        final boolean asRaw = f.rawUrl != null && f.originalUrl == null;
-                        startTransfer((asRaw ? "[RAW] " : "") + f.name);
+                        final boolean asRaw = !f.video && f.rawUrl != null && f.originalUrl == null;
+                        startTransfer((f.video ? "[视频] " : (asRaw ? "[RAW] " : "")) + f.name);
                         Diag.log("dl", "批量 " + batchIndex + "/" + list.size()
-                                + " → " + f.name + (asRaw ? "（RAW 通道）" : "（JPG 通道）")
+                                + " → " + f.name + (f.video ? "（视频通道）" : (asRaw ? "（RAW 通道）" : "（JPG 通道）"))
                                 + " size=" + f.size);
                         try {
                             cam.download(f, asRaw, LumixCam.defaultDir(), progress());
@@ -3106,7 +3360,7 @@ public final class WifiPage {
                         }
                     }
                     batchIndex = batchTotal;
-                    String msg = "批量完成：成功 " + ok + " 张"
+                    String msg = "批量完成：成功 " + ok + " 个"
                             + (fail > 0 ? " · 失败 " + fail : "")
                             + (skip > 0 ? " · 跳过 " + skip : "");
                     finishTransfer(msg);

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.fish.lumixhub"
-    android:versionCode="63"
-    android:versionName="0.5.63">
+    android:versionCode="64"
+    android:versionName="0.5.64">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
 
@@ -35,6 +35,9 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
+    <!-- 部署向导：DC-S9 服务模式 USB 控制台（04DA:2370 / 04DA:FFFE）；与独立 OTG 工具相同的 USB host 声明 -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="true" />
+
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -62,6 +65,13 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- 相机进入服务模式（04DA:2370 / 04DA:FFFE）插入 OTG 时由系统授予该设备 USB 权限 -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_device_filter" />
         </activity>
 
         <service

@@ -439,7 +439,8 @@ public final class Ui {
         LinearLayout body = vbox(a);
         int pad = dp(a, wide(a) ? S6 : S4);
         body.setPadding(pad, dp(a, S2), pad, dp(a, S7));
-        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        // 超宽屏限宽居中：正文不再拉满整屏（contentMaxWidth 之前定义了却没人用）
+        addScrollBody(a, scroll, body);
         return new Scaffold(root, bar, scroll, body);
     }
 
@@ -520,6 +521,121 @@ public final class Ui {
     /** 内容区最大宽度（dp）：超宽屏不让正文拉得太散。 */
     public static int contentMaxWidth(Context c) {
         return Math.min(screenWidthDp(c), 1120);
+    }
+
+    /** 正文列是否需要限宽居中（超宽屏才需要）。 */
+    public static boolean contentNeedsCap(Context c) {
+        return dp(c, contentMaxWidth(c)) < screenWidthPx(c) - dp(c, 1);
+    }
+
+    /**
+     * 「画面 + 控制」页统一的右栏宽度（px）：窗口宽的 30%，夹在 320–420dp。
+     *
+     * <p>★ 所有「左画布 / 右控制」的页面（人像、专业调色、HDR、实时取景、相机连接、灯光、
+     * 照片选择）一律走这里，不要再各写一套比例：相邻两个修图页的画布大小必须一致，
+     * 否则切换时画面会跳一下。纯内容页（设置、手册、部署向导）继续用 {@link #contentMaxWidth}。</p>
+     *
+     * <p>窄横屏（600–650dp）下 30% 不够放滑杆，会被抬到 320dp；再窄就退到「右栏最多吃掉
+     * 窗口宽 − 280dp」，保证画布不会被挤成一条。</p>
+     */
+    public static int rightColumnWidth(Context c) {
+        try {
+            int total = screenWidthPx(c);
+            if (total <= 0) return dp(c, 340);
+            int w = (int) (total * 0.30f);
+            w = Math.max(dp(c, 320), Math.min(dp(c, 420), w));
+            int cap = total - dp(c, 280);
+            if (cap > 0 && w > cap) w = Math.max(dp(c, 240), cap);
+            return w;
+        } catch (Throwable t) {
+            return dp(c, 340);
+        }
+    }
+
+    /** 右栏占整行宽的比例（给 LinearLayout 权重用）。 */
+    public static float rightFraction(Context c) {
+        try {
+            int total = screenWidthPx(c);
+            if (total <= 0) return 0.30f;
+            float f = rightColumnWidth(c) / (float) total;
+            return Math.max(0.22f, Math.min(0.56f, f));
+        } catch (Throwable t) {
+            return 0.30f;
+        }
+    }
+
+    /**
+     * 横屏工作台：左画布（吃剩余宽度）+ 右栏（固定 {@link #rightColumnWidth}）。
+     *
+     * <p>两种排布共用同一批子视图，旋转时只搬视图不改结构 —— 与各页既有的「就地重排」约定一致。</p>
+     */
+    public static LinearLayout workbench(Context c, View stage, View column) {
+        LinearLayout row = new LinearLayout(c);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.TOP);
+        row.addView(stage, new LinearLayout.LayoutParams(0, -1, 1f));
+        row.addView(column, new LinearLayout.LayoutParams(rightColumnWidth(c), -1));
+        return row;
+    }
+
+    /**
+     * 参数区列数：可用宽度 ≥ 480dp 才排两列，否则一列。
+     *
+     * <p>阈值取 480dp：两列时每列至少 240dp，单行滑杆（标题 | 滑杆 | 数值）才放得下。</p>
+     */
+    public static int paramColumns(Context c, int availPx) {
+        return availPx >= dp(c, 480) ? 2 : 1;
+    }
+
+    /**
+     * 参数区容器：按 {@link #paramColumns} 排成一列或两列。
+     *
+     * <p>调用方把要排的参数行（滑杆 / 开关行等）按顺序传进来即可；两列时左右并排、
+     * 末行不足补空位，列宽保持一致。</p>
+     */
+    public static LinearLayout paramGrid(Context c, int availPx, View... items) {
+        LinearLayout box = vbox(c);
+        int cols = paramColumns(c, availPx);
+        if (cols <= 1) {
+            for (View v : items) {
+                if (v != null) box.addView(v, new LinearLayout.LayoutParams(-1, -2));
+            }
+            return box;
+        }
+        for (int i = 0; i < items.length; i += cols) {
+            LinearLayout row = hbox(c);
+            row.setGravity(Gravity.TOP);
+            int end = Math.min(i + cols, items.length);
+            for (int j = i; j < i + cols; j++) {
+                View v = j < end ? items[j] : null;
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (j > i) lp.leftMargin = dp(c, S3);
+                row.addView(v != null ? v : new View(c), lp);
+            }
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            if (i > 0) rlp.topMargin = dp(c, S2);
+            box.addView(row, rlp);
+        }
+        return box;
+    }
+
+    /**
+     * 把一列正文装进 ScrollView：超宽屏限宽居中（正文不再拉满整屏）。
+     *
+     * <p>「预览卡 + 一摞卡片」这类纵向长页（剪辑、Live 导出、视频套 LUT）横屏原来会拉到
+     * 1300dp 以上，卡片被拉成一条；这里统一按 {@link #contentMaxWidth} 收住。</p>
+     */
+    public static void addScrollBody(Context c, ScrollView scroll, View body) {
+        if (scroll == null || body == null) return;
+        // ★ 不套一层容器：ScrollView 就是 FrameLayout，直接给子视图固定宽度 + 居中，
+        //   这样 scroll.getChildAt(0) 仍然是正文列（有的页面靠它算偏移 / 滚动范围）。
+        if (contentNeedsCap(c)) {
+            ScrollView.LayoutParams lp = new ScrollView.LayoutParams(dp(c, contentMaxWidth(c)), -2);
+            lp.gravity = Gravity.CENTER_HORIZONTAL;
+            scroll.addView(body, lp);
+        } else {
+            scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        }
     }
 
     /**
@@ -758,6 +874,37 @@ public final class Ui {
     }
 
     /** 分段控件：互斥选项（模式切换、档位选择）。 */
+    /**
+     * 小号圆形「?」帮助按钮：把长说明收进弹窗，页面上只留一行短句。
+     *
+     * <p>触控热区 44dp，视觉是一个 24dp 的描边圆。点按弹 {@link UiDialog#help}，
+     * 正文可滚动，长帮助不会顶出屏幕。用 wrap_content 加进任意横向行即可。</p>
+     */
+    public static View helpBtn(Context c, final String title, final String msg) {
+        FrameLayout box = new FrameLayout(c);
+        box.setMinimumWidth(dp(c, TOUCH));
+        box.setMinimumHeight(dp(c, TOUCH));
+        box.setContentDescription("帮助");
+        box.setClickable(true);
+        box.setFocusable(true);
+
+        TextView q = text(c, "?", 13, M3.ON_SURFACE_VARIANT, true);
+        q.setGravity(Gravity.CENTER);
+        GradientDrawable g = bg(c, 0x00000000, 99);
+        g.setStroke(Math.max(1, dp(c, 1)), M3.OUTLINE);
+        q.setBackground(g);
+        box.addView(q, new FrameLayout.LayoutParams(dp(c, 24), dp(c, 24), Gravity.CENTER));
+
+        box.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (v.getContext() instanceof android.app.Activity) {
+                    UiDialog.help((android.app.Activity) v.getContext(), title, msg);
+                }
+            }
+        });
+        return box;
+    }
+
     public static final class Segmented {
         public final LinearLayout view;
         private final TextView[] items;
@@ -826,13 +973,14 @@ public final class Ui {
         private final TextView label;
         private final TextView val;
         private final SeekBar bar;
-        private final TextView minus;
-        private final TextView plus;
-        private final int min, max, step;
+        private final int min, max, step, def;
         private final String unit;
         private boolean signed;
         private int value;
         private OnSlider cb;
+        /** 长按步进：stepDir 为 0 时停。 */
+        private final Runnable stepper;
+        private int stepDir;
 
         public Slider(Context c, String labelText, String unit, int min, int max, int step,
                       int value, OnSlider cb) {
@@ -842,20 +990,25 @@ public final class Ui {
             this.unit = unit == null ? "" : unit;
             this.cb = cb;
             this.value = clamp(value);
+            // 双击归零的落点：0 在量程内就回 0，否则回最小值
+            this.def = (min <= 0 && max >= 0) ? 0 : min;
+            this.stepper = new Runnable() {
+                @Override public void run() {
+                    if (stepDir == 0) return;
+                    nudge(stepDir);
+                    view.postDelayed(this, 110);
+                }
+            };
 
-            view = vbox(c);
+            // 单行：标题 | 滑杆 | 数值。
+            // −/+ 两个按钮与滑杆功能重复、却吃掉整行高度和 88dp 宽度，横屏一屏只放得下 4 根；
+            // 现在去掉，改成「长按滑杆步进」+「双击滑杆归零」。
+            view = hbox(c);
+            view.setMinimumHeight(dp(c, TOUCH));
 
-            LinearLayout top = hbox(c);
-            label = text(c, labelText, 14, M3.ON_SURFACE, false);
-            top.addView(label, new LinearLayout.LayoutParams(0, -2, 1f));
-            val = num(c, show(this.value), 15, M3.ON_SURFACE);
-            val.setGravity(Gravity.END);
-            top.addView(val, new LinearLayout.LayoutParams(-2, -2));
-            view.addView(top, new LinearLayout.LayoutParams(-1, -2));
+            label = oneLine(text(c, labelText, 13, M3.ON_SURFACE, false));
+            view.addView(label, new LinearLayout.LayoutParams(dp(c, 88), -2));
 
-            LinearLayout row = hbox(c);
-            minus = stepButton(c, "\u2212", -1);
-            plus = stepButton(c, "+", 1);
             bar = new SeekBar(c);
             bar.setMax(Math.max(1, (max - min) / this.step));
             bar.setProgress(pos(this.value));
@@ -875,32 +1028,60 @@ public final class Ui {
                 @Override public void onStartTrackingTouch(SeekBar s) { }
                 @Override public void onStopTrackingTouch(SeekBar s) { }
             });
-            row.addView(minus, new LinearLayout.LayoutParams(dp(c, TOUCH), dp(c, TOUCH)));
-            row.addView(bar, new LinearLayout.LayoutParams(0, dp(c, TOUCH), 1f));
-            row.addView(plus, new LinearLayout.LayoutParams(dp(c, TOUCH), dp(c, TOUCH)));
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, dp(c, TOUCH));
-            rlp.topMargin = dp(c, 2);
-            view.addView(row, rlp);
-        }
-
-        private TextView stepButton(Context c, String glyph, final int dir) {
-            TextView t = text(c, glyph, 18, M3.ON_SURFACE, false);
-            t.setGravity(Gravity.CENTER);
-            t.setBackground(new RippleDrawable(ColorStateList.valueOf(M3.stateLayer(M3.ON_SURFACE)),
-                    null, fill(c, 0xFFFFFFFF, 20, 0)));
-            t.setClickable(true);
-            t.setFocusable(true);
-            t.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    int nv = clamp(Slider.this.value + dir * step);
-                    if (nv == Slider.this.value) return;
-                    Slider.this.value = nv;
-                    bar.setProgress(pos(nv));
-                    val.setText(show(nv));
-                    if (cb != null) cb.onChanged(nv, true);
+            // 手势挂在 OnTouchListener 上但返回 false：SeekBar 自己的拖动照常工作。
+            final android.view.GestureDetector gd = new android.view.GestureDetector(c,
+                    new android.view.GestureDetector.SimpleOnGestureListener() {
+                        @Override public boolean onDown(android.view.MotionEvent e) { return true; }
+                        @Override public boolean onDoubleTap(android.view.MotionEvent e) {
+                            resetToDefault();
+                            return true;
+                        }
+                        @Override public void onLongPress(android.view.MotionEvent e) {
+                            // 按在滑杆左半边往下步进、右半边往上步进
+                            stepDir = e.getX() < bar.getWidth() / 2f ? -1 : 1;
+                            view.removeCallbacks(stepper);
+                            view.post(stepper);
+                        }
+                    });
+            bar.setOnTouchListener(new View.OnTouchListener() {
+                @Override public boolean onTouch(View v, android.view.MotionEvent e) {
+                    int act = e.getActionMasked();
+                    if (act == android.view.MotionEvent.ACTION_UP
+                            || act == android.view.MotionEvent.ACTION_CANCEL) {
+                        stepDir = 0;
+                        view.removeCallbacks(stepper);
+                    }
+                    gd.onTouchEvent(e);
+                    return false;
                 }
             });
-            return t;
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(c, TOUCH), 1f);
+            blp.leftMargin = dp(c, S2);
+            blp.rightMargin = dp(c, S2);
+            view.addView(bar, blp);
+
+            val = num(c, show(this.value), 14, M3.ON_SURFACE);
+            val.setGravity(Gravity.END);
+            view.addView(val, new LinearLayout.LayoutParams(dp(c, 52), -2));
+        }
+
+        /** 步进一格（长按滑杆时连续调用）。 */
+        private void nudge(int dir) {
+            int nv = clamp(value + dir * step);
+            if (nv == value) return;
+            value = nv;
+            bar.setProgress(pos(nv));
+            val.setText(show(nv));
+            if (cb != null) cb.onChanged(nv, true);
+        }
+
+        /** 双击滑杆：回到出厂默认档（0 在量程内就回 0）。 */
+        private void resetToDefault() {
+            if (value == def) return;
+            value = def;
+            bar.setProgress(pos(def));
+            val.setText(show(def));
+            if (cb != null) cb.onChanged(def, true);
         }
 
         private int clamp(int v) { return v < min ? min : (v > max ? max : v); }
@@ -927,8 +1108,10 @@ public final class Ui {
         public void setMuted(boolean muted) {
             view.setAlpha(muted ? 0.45f : 1f);
             bar.setEnabled(!muted);
-            minus.setEnabled(!muted);
-            plus.setEnabled(!muted);
+            if (muted) {
+                stepDir = 0;
+                view.removeCallbacks(stepper);
+            }
         }
     }
 

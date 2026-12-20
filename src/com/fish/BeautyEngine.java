@@ -17,9 +17,11 @@ import com.fish.lumixhdr.RunLog;
 import com.fish.lumixhdr.BodySeg;
 import com.fish.lumixhdr.BodyPose;
 import com.fish.lumixhdr.DepthFlash;
+import com.fish.lumixhdr.Relight;
 import com.fish.lumixhdr.BodySlim;
 import com.fish.lumixhdr.SkinTone;
 import com.fish.lumixhdr.SlimFit;
+import com.fish.lumixhdr.SpotInpaint;
 
 /**
  * 全分辨率美化引擎（人像美化页「完成」和「新照片自动美化」共用）。
@@ -50,6 +52,28 @@ public final class BeautyEngine {
      */
     public static volatile int[] pendingAdjust = null;
 
+    /**
+     * v83：3D 光影重绘参数（Relight.P_*，6 项）。
+     * 与 pendingAdjust 同一机制：页面在调 applyFull 之前写进来、引擎读到后立刻清空，
+     * 不改 applyFull 的签名（多处调用）。null / 全 0 = 未启用，引擎完全不进新代码路径。
+     */
+    public static volatile int[] pendingRelight = null;
+
+    /**
+     * v84：AI 祛痘祛斑参数（SpotInpaint / MI-GAN），与 pendingAdjust 同一机制：
+     * 页面在调 applyFull 之前写进来、引擎进函数就取走并清空，不改 applyFull 的签名。
+     * 数组布局：{@link #SPOT_ON} 开关（0/1）、{@link #SPOT_STRENGTH} 强度 0..100、
+     * {@link #SPOT_CLUSTERS} 单图最多簇数（&lt;=0 用 SpotInpaint 默认 8）。
+     * null / 开关 0 / 强度 0 = 未启用，引擎完全不进 AI 代码路径，出图与改动前逐字节一致。
+     */
+    public static volatile int[] pendingSpot = null;
+    /** pendingSpot 下标：开关（0 = 关） */
+    public static final int SPOT_ON = 0;
+    /** pendingSpot 下标：强度 0..100（0 = 不处理） */
+    public static final int SPOT_STRENGTH = 1;
+    /** pendingSpot 下标：单图最多处理簇数（<=0 用默认 8） */
+    public static final int SPOT_CLUSTERS = 2;
+
     /** 默认美化参数（11 项）：磨皮/半径/美白/肤色均匀/祛斑/亮眼 + 塑形(自然) + 大眼/立体感 */
     public static int[] defaultParams() {
         // v23：16 项，顺序与 BeautyPage.P_NAMES 一致
@@ -79,6 +103,11 @@ public final class BeautyEngine {
         public long bodyMs;
         public String fieldInfo = "";
         public String makeupInfo = "";
+        public String relightInfo = "";
+        public long relightMs;
+        /** v84：AI 祛痘状态文案（未启用时保持空串）与耗时 */
+        public String spotInfo = "";
+        public long spotMs;
         public int outW, outH;
     }
 
@@ -104,6 +133,19 @@ public final class BeautyEngine {
         Result res = new Result();
         final long t0 = System.currentTimeMillis();
         Bitmap work = null, full = null;
+        // 「光影」参数：进函数就取走并清空（早退路径也不会把它留给下一次调用）
+        final int[] relight = pendingRelight;
+        pendingRelight = null;
+        // v84：「AI 祛痘」参数：进函数就取走并清空（早退路径也不会留给下一次调用）。
+        // 只有「开关非 0 且强度 > 0」才认为启用 —— 关闭时下面任何 AI 分支都不进，
+        // 也不会调用 SpotInpaint.available()（那会建 ORT 会话）。
+        final int[] spot = pendingSpot;
+        pendingSpot = null;
+        final boolean spotOn = spot != null && spot.length > SPOT_STRENGTH
+                && spot[SPOT_ON] != 0 && spot[SPOT_STRENGTH] > 0;
+        final int spotStrength = spotOn ? clamp(spot[SPOT_STRENGTH], 0, 100) : 0;
+        final int spotClusters = (spotOn && spot.length > SPOT_CLUSTERS) ? spot[SPOT_CLUSTERS] : 0;
+        byte[] spotSkinW = null, spotProtW = null;   // 工作分辨率遮罩（AI 步骤用）
         final int P_SMOOTH = BeautyPage.P_SMOOTH, P_WHITEN = BeautyPage.P_WHITEN,
                 P_EVEN = BeautyPage.P_EVEN, P_SPOT = BeautyPage.P_SPOT, P_EYES = BeautyPage.P_EYES,
                 P_CHEEK = BeautyPage.P_CHEEK, P_JAW = BeautyPage.P_JAW, P_CHIN = BeautyPage.P_CHIN,
@@ -154,7 +196,8 @@ public final class BeautyEngine {
             float[] bodySegM = null;   // v36：人物分割（MLS 门控用，工作分辨率）
             Portrait.Plan wplan = null;
             long tPlan = 0;
-            if (skin || tonePre) {
+            // v84：AI 祛痘也要工作分辨率的皮肤/保护遮罩；开关关闭时条件与改动前完全一致
+            if (skin || tonePre || spotOn) {
                 long tp = System.currentTimeMillis();
                 int[] wp = new int[ww * wh];
                 work.getPixels(wp, 0, ww, 0, 0, ww, wh);
@@ -200,6 +243,8 @@ public final class BeautyEngine {
                 }
                 wplan = Portrait.buildPlan(wr, wg, wb, ww, wh, new Portrait.Face[]{pf}, 100, pp, null, bodySkin);
                 wr = wg = wb = null;
+                // v84：③ 步结束会把 wplan.mask / wplan.protect 置空，这里先留一份引用给 AI 步骤
+                if (spotOn && wplan != null) { spotSkinW = wplan.mask; spotProtW = wplan.protect; }
                 // 遮罩来源写进日志：478 点真实轮廓多边形 / 椭圆回落
                 res.faceInfo = gw.info() + " · 遮罩=" + wplan.maskSrc;
                 tPlan = System.currentTimeMillis() - tp;
@@ -352,6 +397,63 @@ public final class BeautyEngine {
                 res.skinMs = System.currentTimeMillis() - ts;
             }
 
+            // ---------- ③a AI 祛痘祛斑（SpotInpaint / MI-GAN）----------
+            // 独立步骤（方案 §3.2）：不替换 Portrait.applyBeauty 的阈值祛斑。
+            // spotOn=false（开关关 / 强度 0 / 没走 pending 通道）时整段一步都不走；
+            // apply 返回 null（未启用 / 模型不可用 / 失败 / 没找到斑点）时不动 full，
+            // 现有阈值祛斑的结果原样保留。
+            if (spotOn && spotSkinW != null) {
+                long tsp = System.currentTimeMillis();
+                try {
+                    if (!SpotInpaint.available(ctx)) {
+                        res.spotInfo = "模型未就绪，保持现有祛斑（" + SpotInpaint.status() + "）";
+                    } else {
+                        // 只取脸部区域（不并入身体 bbox）：AI 只修痘印/斑点，
+                        // 身体范围会把裁剪块与簇数放大很多，内存与耗时都不可控。
+                        final int ed = Math.round(gF.ed);
+                        final int ccx = Math.round(gF.cx);
+                        final int ccy = Math.round(gF.cy + 0.22f * ed);
+                        final int rx = Math.round(ed * 1.12f * 1.45f) + 6;
+                        final int ry = Math.round(ed * 1.42f * 1.45f) + 6;
+                        int sx0 = clamp(ccx - rx, 0, fullW), sx1 = clamp(ccx + rx, 0, fullW);
+                        int sy0 = clamp(ccy - ry, 0, fullH), sy1 = clamp(ccy + ry, 0, fullH);
+                        int sw = sx1 - sx0, sh = sy1 - sy0;
+                        if (sw > 32 && sh > 32) {
+                            // 遮罩按 apply 的约定：长度 = 位图宽×高（这里是脸部区域 sw×sh）
+                            byte[] skinM = new byte[sw * sh];
+                            byte[] protM = new byte[sw * sh];
+                            upsampleMask(spotSkinW, ww, wh, skinM, sw, sh, sx0, sy0, fullW, fullH);
+                            if (spotProtW != null) {
+                                upsampleMask(spotProtW, ww, wh, protM, sw, sh, sx0, sy0, fullW, fullH);
+                            }
+                            Bitmap region = null, fixed = null;
+                            try {
+                                region = Bitmap.createBitmap(full, sx0, sy0, sw, sh);
+                                fixed = SpotInpaint.apply(ctx, region, skinM, protM, spotStrength, spotClusters);
+                                if (fixed != null && fixed.getWidth() == sw && fixed.getHeight() == sh) {
+                                    int[] op = new int[sw * sh];
+                                    fixed.getPixels(op, 0, sw, 0, 0, sw, sh);
+                                    full.setPixels(op, 0, sw, sx0, sy0, sw, sh);
+                                    op = null;
+                                    res.spotInfo = "AI 祛痘已生效（强度 " + spotStrength + "）";
+                                } else {
+                                    res.spotInfo = "AI 祛痘未生效（apply 返回 null），保持现有祛斑";
+                                }
+                            } finally {
+                                try { if (fixed != null && !fixed.isRecycled()) fixed.recycle(); } catch (Throwable ignored) { }
+                                try { if (region != null && region != full && !region.isRecycled()) region.recycle(); } catch (Throwable ignored) { }
+                            }
+                        } else {
+                            res.spotInfo = "人脸区域过小，跳过 AI 祛痘";
+                        }
+                    }
+                } catch (Throwable st) {
+                    res.spotInfo = "AI 祛痘异常，已回落现有祛斑：" + st;
+                    Log.d("LumixBeauty", "AI 祛痘失败：" + st);
+                }
+                res.spotMs = System.currentTimeMillis() - tsp;
+            }
+
             // ---------- ③b 化妆：478 关键点区域 + LAB 色度合成（全分辨率人脸区）----------
             if (makeupOn && mkPlan != null) {
                 long tm = System.currentTimeMillis();
@@ -398,7 +500,10 @@ public final class BeautyEngine {
             // ---------- ④ 肤色 + 闪光：整图条带（肤色用色彩空间变换，闪光用线性域）----------
             boolean toneOn = tonePre;
             boolean flashOn = flash != null && !FlashLook.isOff(flash);
-            if (toneOn || flashOn) {
+            // v83：「光影」参数全 0（Relight.isOff）→ relightOn=false，下面整条新路径一步都不走，
+            // 出图与改动前逐字节一致（深度只是改用 depthPair 取同一份 pair.gain，数值与 depth() 相同）。
+            final boolean relightOn = !Relight.isOff(relight);
+            if (toneOn || flashOn || relightOn) {
                 long tf = System.currentTimeMillis();
                 int bandRows = 256;
                 int[] band = new int[fullW * bandRows];
@@ -408,10 +513,14 @@ public final class BeautyEngine {
                 // v20：深度驱动闪光（移植自美颜算法模拟器）。失败自动退回旧径向补光。
                 float[] depthGain = null;
                 float[] depthMap = null;
-                if (flashOn) {
+                Relight.Field relightField = null;
+                if (flashOn || relightOn) {
                     try {
                         long td = System.currentTimeMillis();
-                        depthMap = DepthFlash.depth(ctx, full, fullW, fullH);
+                        // v83：一次推理同时拿两份深度 —— pair.gain 喂现有增益场（与 depth() 逐字节相同），
+                        // pair.normal 留给光影。不能 depth() + depthForNormals()，那样会推理两次（单次 4~8s）。
+                        DepthFlash.DepthPair pair = DepthFlash.depthPair(ctx, full, fullW, fullH);
+                        depthMap = (pair != null && flashOn) ? pair.gain : null;
                         if (depthMap != null) {
                             // 人物深度参考 = 脸部区域深度中位数（自动适应全景/特写）
                             float dRef = 0.45f;
@@ -431,12 +540,19 @@ public final class BeautyEngine {
                             depthGain = DepthFlash.buildGain(depthMap, fullW, fullH, flash, dRef);
                             res.flashInfo = "深度闪光 dRef=" + String.format("%.3f", dRef);
                         }
+                        if (relightOn && pair != null && pair.normal != null) {
+                            long tr = System.currentTimeMillis();
+                            relightField = buildRelightField(pair.normal, fullW, fullH, relight, gF);
+                            res.relightMs = System.currentTimeMillis() - tr;
+                            res.relightInfo = (relightField == null) ? "光影场构建失败"
+                                    : ("光影已启用 场=" + relightField.w + "x" + relightField.h);
+                        }
                         res.depthMs = System.currentTimeMillis() - td;
                     } catch (Throwable dt) {
                         res.flashInfo = "深度闪光失败：" + dt;
                     }
-                    if (depthGain == null) {
-                        // 退回旧的径向补光
+                    if (flashOn && depthGain == null) {
+                        // 退回旧的径向补光（光影单独启用时没有闪光增益可退回）
                         FlashLook.Field flashField0 = FlashLook.buildField(fullW, fullH, gF.cx, gF.cy, gF.fw, flash, flashBg);
                         final FlashLook.Field ff0 = flashField0;
                         for (int y = 0; y < fullH; y += 256) {
@@ -466,6 +582,11 @@ public final class BeautyEngine {
                         System.arraycopy(cur, 0, out, 0, fullW * rows);
                         DepthFlash.applyBand(out, fullW, rows, y, depthGain, depthMap, fullW, fullH, flash);
                         cur = out;
+                    }
+                    // v83：光影作为【独立一层】叠加在同一趟条带里（不替换 DepthFlash 的增益模型，
+                    // 现有 7 项闪光参数的出图完全不受影响）；relightField 为 null（参数全 0）时不进来。
+                    if (relightField != null) {
+                        Relight.applyBand(cur, fullW, rows, y, relightField, fullW, fullH);
                     }
                     full.setPixels(cur, 0, fullW, 0, y, fullW, rows);
                 }
@@ -559,7 +680,7 @@ public final class BeautyEngine {
             res.message = (w.bytes > 0 ? "已保存 " : "已写文件 ") + res.outName
                     + "  " + fullW + "x" + fullH + "  " + (cost / 1000) + "." + (cost % 1000) / 100 + "s"
                     + (trusted ? "" : "（人脸框不可信，已跳过瘦脸）");
-            LogSave(ctx, src, vals, flash, tone, makeup, suffix, res, trusted, gate, gw, field);
+            LogSave(ctx, src, vals, flash, tone, makeup, relight, spot, suffix, res, trusted, gate, gw, field);
             return res;
         } catch (Throwable t) {
             res.message = "保存失败：" + t;
@@ -571,7 +692,7 @@ public final class BeautyEngine {
     }
 
     private static void LogSave(Context ctx, File src, int[] vals, int[] flash, int[] tone,
-                                int[] makeup, String suffix,
+                                int[] makeup, int[] relight, int[] spot, String suffix,
                                 Result r, boolean trusted, String gate,
                                 SlimFit.Geom gw, SlimFit.Field field) {
         try {
@@ -581,7 +702,11 @@ public final class BeautyEngine {
                     + " skin=" + r.skinMs + " flash=" + r.flashMs + " warp=" + r.warpMs
                     + " makeup=" + r.makeupMs + "ms(" + r.makeupInfo + ")"
                     + " faces=" + r.faces + " trusted=" + trusted + (gate == null ? "" : " gate=" + gate)
-                    + " face=" + r.faceInfo + " field=" + (field == null ? "未变形" : r.fieldInfo));
+                    + " face=" + r.faceInfo + " field=" + (field == null ? "未变形" : r.fieldInfo)
+                    + " relight=" + (r.relightInfo == null || r.relightInfo.length() == 0
+                        ? "未启用" : (r.relightInfo + " " + r.relightMs + "ms"))
+                    // v84：AI 祛痘未启用时不追加这个字段（默认档日志与改动前一致）
+                    + (spotUsed(spot) ? (" spot=" + r.spotInfo + " " + r.spotMs + "ms") : ""));
         } catch (Throwable ignored) { }
         try {
             JSONObject o = new JSONObject();
@@ -621,8 +746,31 @@ public final class BeautyEngine {
                 for (int i = 0; i < Makeup.COUNT; i++) mk.put(Makeup.NAMES[i], makeup[i]);
                 o.put("makeup", mk);
             }
+            // v84：AI 祛痘启用时才写（是否启用 / 模型是否就绪 / apply 返回 null 的原因 / 耗时
+            // 都在 spot_ai_info 里；SpotInpaint 与 ModelStore 自己也会各写一条 run-log 事件）
+            if (spotUsed(spot)) {
+                o.put("spot_ai_on", true);
+                o.put("spot_ai_strength", spot[SPOT_STRENGTH]);
+                o.put("spot_ai_clusters", spot.length > SPOT_CLUSTERS ? spot[SPOT_CLUSTERS] : 0);
+                o.put("spot_ai_ms", r.spotMs);
+                o.put("spot_ai_info", r.spotInfo);
+            }
+            // v83：光影参数全 0 时不写这个字段（默认档日志格式与改动前一致）
+            if (relight != null && !Relight.isOff(relight)) {
+                JSONObject rl = new JSONObject();
+                for (int i = 0; i < Relight.COUNT; i++) rl.put(Relight.NAMES[i], relight[i]);
+                o.put("relight", rl);
+                o.put("relight_ms", r.relightMs);
+                o.put("relight_info", r.relightInfo);
+            }
             RunLog.appendEvent(ctx, "beauty_save", o);
         } catch (Throwable ignored) { }
+    }
+
+    /** v84：pendingSpot 是否真的启用了 AI 祛痘（开关非 0 且强度 > 0）。 */
+    private static boolean spotUsed(int[] spot) {
+        return spot != null && spot.length > SPOT_STRENGTH
+                && spot[SPOT_ON] != 0 && spot[SPOT_STRENGTH] > 0;
     }
 
     // ---------------- 参数映射 / 几何工具 ----------------
@@ -726,6 +874,69 @@ public final class BeautyEngine {
                 dst[row + x] = (byte) (v > 255 ? 255 : (v < 0 ? 0 : v));
             }
         }
+    }
+
+    /**
+     * v83：用法线用深度建「光影」场。
+     *
+     * <p>先把深度缩到长边 700（模型原生分辨率）再交给 {@link Relight#buildField}，
+     * 写回靠 {@link Relight#applyBand} 的双线性采样 —— 12MP 原图上省掉几百 MB 的中间数组
+     * （buildField 内部要开 7~8 份 w*h 的 float）。</p>
+     *
+     * @param depthNorm 法线用深度（长度 fullW*fullH，归一化逆深度）
+     * @param p         「光影」参数（Relight.P_*）
+     * @return 光照场；入参非法或参数全 0 时为 null（调用方判空后完全不进新路径）
+     */
+    private static Relight.Field buildRelightField(float[] depthNorm, int fullW, int fullH,
+                                                   int[] p, SlimFit.Geom gF) {
+        if (depthNorm == null || depthNorm.length < fullW * fullH) return null;
+        int dw = fullW, dh = fullH;
+        final int longSide = Math.max(fullW, fullH);
+        if (longSide > 700) {
+            float k = 700f / longSide;
+            dw = Math.max(16, Math.round(fullW * k));
+            dh = Math.max(16, Math.round(fullH * k));
+        }
+        float[] small = (dw == fullW && dh == fullH) ? depthNorm
+                : shrinkDepth(depthNorm, fullW, fullH, dw, dh);
+        // 人物深度参考 = 脸部区域深度均值（与闪光链路同一口径）
+        float dRef = 0.45f;
+        try {
+            int fx = clamp(Math.round(gF.cx), 0, fullW - 1);
+            int fy = clamp(Math.round(gF.cy), 0, fullH - 1);
+            int rw2 = Math.max(6, Math.round(gF.fw * 0.45f));
+            float sum = 0f; int cnt = 0;
+            for (int yy = Math.max(0, fy - rw2); yy < Math.min(fullH, fy + rw2); yy++) {
+                int row = yy * fullW;
+                for (int xx = Math.max(0, fx - rw2); xx < Math.min(fullW, fx + rw2); xx++) {
+                    sum += depthNorm[row + xx]; cnt++;
+                }
+            }
+            if (cnt > 32) dRef = Math.max(0.12f, sum / cnt);
+        } catch (Throwable ignored) { }
+        return Relight.buildField(small, dw, dh, p, dRef);
+    }
+
+    /** 面积平均缩小（只用于深度降采样，不改变任何既有链路）。 */
+    private static float[] shrinkDepth(float[] src, int sw, int sh, int dw, int dh) {
+        final float[] out = new float[dw * dh];
+        for (int y = 0; y < dh; y++) {
+            int y0 = (int) (y * (float) sh / dh);
+            int y1 = Math.max(y0 + 1, (int) ((y + 1) * (float) sh / dh));
+            if (y1 > sh) y1 = sh;
+            for (int x = 0; x < dw; x++) {
+                int x0 = (int) (x * (float) sw / dw);
+                int x1 = Math.max(x0 + 1, (int) ((x + 1) * (float) sw / dw));
+                if (x1 > sw) x1 = sw;
+                float s = 0f; int c = 0;
+                for (int yy = y0; yy < y1; yy++) {
+                    int row = yy * sw;
+                    for (int xx = x0; xx < x1; xx++) { s += src[row + xx]; c++; }
+                }
+                out[y * dw + x] = (c > 0) ? (s / c) : 0f;
+            }
+        }
+        return out;
     }
 
     public static int clamp(int v, int lo, int hi) {

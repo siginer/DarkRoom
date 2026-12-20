@@ -600,7 +600,7 @@ public final class CamGallery {
     /** 多选操作条文案：已选数量 + 主按钮上的已选张数。 */
     private void updateSelectionUi() {
         int n = selected.size();
-        if (selectionTv != null) selectionTv.setText("已选 " + n + " 张");
+        if (selectionTv != null) selectionTv.setText("已选 " + n + " 项");
         if (composeSelBtn != null) composeSelBtn.setText(n > 0 ? "合成所选 (" + n + ")" : "合成所选");
         if (downloadSelBtn != null) downloadSelBtn.setText(n > 0 ? "下载所选 (" + n + ")" : "下载所选");
     }
@@ -620,7 +620,7 @@ public final class CamGallery {
         refreshChecks();
     }
 
-    /** v0.5.32：全选「当前筛选」下的照片（视频也勾上，下载时会自动跳过）。 */
+    /** 全选「当前筛选」下的条目（照片和视频都可手动下载）。 */
     private void selectAllVisible() {
         if (!selecting) enterSelection();
         selected.clear();
@@ -806,7 +806,18 @@ public final class CamGallery {
         detailJpg = Ui.button(a, "下载 JPG", Ui.BTN_PRIMARY, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 CamFile cf = currentDetail();
-                if (cf == null || cf.video) return;
+                if (cf == null) return;
+                if (cf.video) {
+                    File lv = LumixCam.localFileFor(cf, false);
+                    if (lv != null) {
+                        // 已经下到本机：交给系统播放器，视频只在手动传输里处理
+                        VideoPlayerPage.open(a, lv);
+                        return;
+                    }
+                    if (listener != null) listener.onDownload(cf, false);
+                    closeDetail();
+                    return;
+                }
                 if (LumixCam.localFileFor(cf, false) != null) {
                     // 已经下载过：按钮改成直接重载本地图，不再重复下载。
                     loadPreview(cf);
@@ -963,7 +974,11 @@ public final class CamGallery {
                     + (f.rawUrl != null ? "   RAW" : "") + (f.video ? "   视频" : ""));
         }
         if (detailJpg != null) {
-            detailJpg.setText(LumixCam.localFileFor(f, false) != null ? "已下载 · 本地预览" : "下载 JPG");
+            if (f.video) {
+                detailJpg.setText(LumixCam.localFileFor(f, false) != null ? "播放视频" : "下载视频");
+            } else {
+                detailJpg.setText(LumixCam.localFileFor(f, false) != null ? "已下载 · 本地预览" : "下载 JPG");
+            }
         }
         detailHintAction = null;
         loadPreview(f);
@@ -975,6 +990,10 @@ public final class CamGallery {
         if (f == null) return;
         java.util.ArrayList<String> names = new java.util.ArrayList<>();
         java.util.ArrayList<Integer> kinds = new java.util.ArrayList<>();
+        if (f.video) {
+            names.add(LumixCam.localFileFor(f, false) != null ? "播放视频" : "下载视频");
+            kinds.add(3);
+        }
         if (f.rawUrl != null) { names.add("下载 RAW 文件"); kinds.add(0); }
         if (f.rawUrl != null && !f.video) { names.add("提取完整预览"); kinds.add(1); }
         names.add("重新加载预览"); kinds.add(2);
@@ -983,7 +1002,14 @@ public final class CamGallery {
             @Override public void onPicked(int index) {
                 if (index < 0 || index >= kinds.size()) return;
                 int kind = kinds.get(index);
-                if (kind == 0) {
+                if (kind == 3) {
+                    if (f.video) {
+                        File lv = LumixCam.localFileFor(f, false);
+                        if (lv != null) { VideoPlayerPage.open(a, lv); return; }
+                        if (listener != null) listener.onDownload(f, false);
+                        closeDetail();
+                    }
+                } else if (kind == 0) {
                     if (listener != null) listener.onDownload(f, true);
                     closeDetail();
                 } else if (kind == 1) {
@@ -1006,8 +1032,8 @@ public final class CamGallery {
     /** 失败兜底：直接下载原图，不依赖预览接口。 */
     private void downloadCurrentDetail() {
         CamFile f = currentDetail();
-        if (f == null || f.video || listener == null) return;
-        boolean raw = f.rawUrl != null && f.originalUrl == null;
+        if (f == null || listener == null) return;
+        boolean raw = !f.video && f.rawUrl != null && f.originalUrl == null;
         listener.onDownload(f, raw);
         closeDetail();
     }
@@ -1095,6 +1121,17 @@ public final class CamGallery {
                         });
                         return;
                     }
+                    if (f.video) {
+                        // 视频在相机侧只给预览帧（多数固件拿不到）：直接引导手动下载原片
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (detail == null || req != detailReq) return;
+                                if (detailImage != null) detailImage.setImageBitmap(null);
+                                setDetailHint("视频·\n点下方「下载视频」传到本机后即可播放", false);
+                            }
+                        });
+                        return;
+                    }
                     ui.post(new Runnable() {
                         @Override public void run() {
                             if (detail == null || req != detailReq) return;
@@ -1141,7 +1178,12 @@ public final class CamGallery {
                         ui.post(new Runnable() {
                             @Override public void run() {
                                 if (detail == null || req != detailReq) return;
-                                setDetailError("本地预览读取失败：" + t.getMessage());
+                                if (f.video) {
+                                    if (detailStatus != null) detailStatus.setVisibility(View.VISIBLE);
+                                    setDetailHint("已下载到本机\n点「播放视频」直接观看", false);
+                                } else {
+                                    setDetailError("本地预览读取失败：" + t.getMessage());
+                                }
                             }
                         });
                     }
@@ -1154,6 +1196,10 @@ public final class CamGallery {
     }
 
     private Bitmap decodeLocal(CamFile f, int max) {
+        if (f != null && f.video) {
+            File vid = LumixCam.localFileFor(f, false);
+            return vid == null ? null : videoFrame(vid, max);
+        }
         File jpg = LumixCam.localFileFor(f, false);
         if (jpg != null) {
             Bitmap bm = decodeFile(jpg, max);
@@ -1169,6 +1215,35 @@ public final class CamGallery {
             return com.fish.lumixhdr.EmbeddedJpeg.extractBitmap(raw, ori, max);
         }
         return null;
+    }
+
+    /** 从本机视频里取一帧当缩略图 / 详情占位（视频播放交给系统播放器）。 */
+    private static Bitmap videoFrame(File file, int max) {
+        android.media.MediaMetadataRetriever mmr = new android.media.MediaMetadataRetriever();
+        try {
+            mmr.setDataSource(file.getAbsolutePath());
+            Bitmap bm = null;
+            try { bm = mmr.getFrameAtTime(1_000_000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC); }
+            catch (Throwable ignored) { }
+            if (bm == null) {
+                try { bm = mmr.getFrameAtTime(-1L); } catch (Throwable ignored) { }
+            }
+            if (bm == null) return null;
+            int w = bm.getWidth(), h = bm.getHeight();
+            int side = Math.max(w, h);
+            if (max > 0 && side > max * 2) {
+                float s = (float) max / side;
+                Bitmap out = Bitmap.createScaledBitmap(bm, Math.max(1, Math.round(w * s)),
+                        Math.max(1, Math.round(h * s)), true);
+                if (out != bm) bm.recycle();
+                return out;
+            }
+            return bm;
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            try { mmr.release(); } catch (Throwable ignored) { }
+        }
     }
 
     private static Bitmap decodeFile(File file, int max) {
@@ -1335,7 +1410,7 @@ public final class CamGallery {
                             ui.post(new Runnable() {
                                 @Override public void run() {
                                     if (!closed && u.equals(iv.getTag())) {
-                                        phText.setText("无缩略图");
+                                        phText.setText(f.video ? "视频" : "无缩略图");
                                     }
                                 }
                             });
@@ -1345,7 +1420,7 @@ public final class CamGallery {
                         ui.post(new Runnable() {
                             @Override public void run() {
                                 if (!closed && u.equals(iv.getTag())) {
-                                    phText.setText("无缩略图");
+                                    phText.setText(f.video ? "视频" : "无缩略图");
                                 }
                             }
                         });

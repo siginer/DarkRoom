@@ -72,7 +72,30 @@ public class MainActivity extends Activity {
     private DeviceRow rowTransfer;
     private String devKey = "";
 
+    /** 横屏 Hero 卡里的配对步骤提示（已连接时隐藏） */
+    private TextView heroHint;
+    /** 横屏左栏的三个紧凑状态 chip（竖屏为 null） */
+    private StatusChip chipCam, chipLamp, chipTransfer;
+    /** 横屏首页上部的 bento（布局后按实测溢出量自校正高度） */
+    private View bentoView;
+    /** 横屏「本机相册」卡里的最近照片条 */
+    private LinearLayout recentStrip;
+    private android.widget.ImageView[] recentIvs;
+    /** 已解码的最近照片缩略图（旋转重排直接复用） */
+    private android.graphics.Bitmap[] recentThumbs;
+    /** 缩略图对应的「最近一张」文件名：变了才重新解码（轮询 2.5s 一次，不能每次都解 5 张图） */
+    private volatile String thumbsFor = "";
+    /** 横屏「专业创作」卡片用紧凑档（图标 32dp / 标题 14sp / 内边距 S3） */
+    private boolean moduleCompact;
+    private static final int RECENT_N = 5;
+
     private TextView galleryCount;
+    /** 本机相册卡片第三行：最近一张成片名（横屏右栏「最近照片」入口用） */
+    private TextView galleryRecent;
+    /** 传输队列卡片的读数 */
+    private TextView transferQueueTxt;
+    /** 最近一张成片名（后台线程写、UI 线程读） */
+    private volatile String recentName = "";
     private boolean countBusy;
 
     // 旋转重排要用的基线：窗口尺寸 / 方向 / 当前导航选中项
@@ -149,6 +172,8 @@ public class MainActivity extends Activity {
         startEntrance();
         // 冷启动才放开屏；进程被系统恢复（b != null）时不重复放
         if (b == null) Splash.show(this);
+        // 无感连接：开了「记住这台设备」时，开屏结束后自动打开连接页并重连记住的相机（待在 onCreate 之后 post）
+        try { WifiPage.autoConnectOnLaunch(this); } catch (Throwable ignored) { }
     }
 
     /** Android 13+ 不申请就收不到 HDR 后台合成进度通知；未授权时申请。 */
@@ -181,6 +206,7 @@ public class MainActivity extends Activity {
         super.onPause();
         polling = false;
         ui.removeCallbacks(pollTick);
+        try { VideoPlayerPage.onHostPause(); } catch (Throwable ignored) { }
     }
 
     @Override protected void onDestroy() {
@@ -330,6 +356,7 @@ public class MainActivity extends Activity {
         int pad = Ui.dp(this, wide ? Ui.S6 : Ui.S4);
         int bottom = wide ? Ui.dp(this, Ui.S7) : Ui.dp(this, 96);
         col.setPadding(pad, M3.statusBarInset(this) + Ui.dp(this, Ui.S4), pad, bottom);
+        // 首页是 bento 仪表盘，不是正文列：横屏要铺满整行宽，这里不套 contentMaxWidth
         scroll.addView(col, new ScrollView.LayoutParams(-1, -2));
 
         buildContent();
@@ -487,15 +514,51 @@ public class MainActivity extends Activity {
     // ---------------- 首页内容 ----------------
 
     private void buildContent() {
-        // ---- 品牌头：光圈 + 字标（darkroom）----
+        // 每次重建都从头来：旧视图里的引用不能带到新布局里
+        recentStrip = null;
+        bentoView = null;
+        recentIvs = new android.widget.ImageView[RECENT_N];
+        heroHint = null;
+        chipCam = null; chipLamp = null; chipTransfer = null;
+        rowCam = null; rowLamp = null; rowTransfer = null;
+        deviceBox = null;
+
+        // ---- 标题区：压成一行（品牌标 + 工作台 + 副标题），高度让给内容 ----
+        col.addView(buildHeaderRow(), Ui.lpMargin(this, -1, -2, 0, 0, 0, Ui.S3));
+
+        if (Ui.sideMode(this)) buildHomeLandscape();
+        else buildHomePortrait();
+
+        // ---- 权限警示（已授权则不占空间）----
+        if (!hasAllFiles()) {
+            col.addView(buildPermissionBanner(), Ui.lpMargin(this, -1, -2, 0, Ui.S5, 0, 0));
+        }
+
+        String verName = "";
+        try { verName = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (Throwable ignored) { }
+        TextView ver = Ui.text(this, M3.BRAND + " " + verName + " · " + M3.BRAND_CN + "工作台",
+                11, M3.TEXT_3, false);
+        col.addView(ver, Ui.lpMargin(this, -1, -2, 0, Ui.S6, 0, 0));
+
+        applyRecentThumbs();
+    }
+
+    /** 标题区压成一行：品牌标 + 工作台 + 副标题（横屏原来三行太散太高）。 */
+    private View buildHeaderRow() {
         LinearLayout head = Ui.hbox(this);
         BrandMark mark = new BrandMark(this);
         mark.ringScale(0.34f);
-        head.addView(mark, Ui.lpMargin(this, Ui.dp(this, 26), Ui.dp(this, 26), 0, 0, Ui.S3, 0));
-        // 字标与开屏共用同一套几何（D / R 用安全灯红），这里用常规体保证小字号下依然清晰
-        Wordmark word = new Wordmark(this).size(17f).tracking(0.06f).light(false);
+        head.addView(mark, Ui.lpMargin(this, Ui.dp(this, 22), Ui.dp(this, 22), 0, 0, Ui.S2, 0));
+        // 字标与开屏共用同一套几何（D / R 用安全灯红）
+        Wordmark word = new Wordmark(this).size(15f).tracking(0.06f).light(false);
         head.addView(word, new LinearLayout.LayoutParams(-2, -2));
         head.addView(Ui.label(this, M3.BRAND_CN), Ui.lpMargin(this, -2, -2, Ui.S2, 0, 0, 0));
+        head.addView(Ui.vline(this, 14), Ui.lpMargin(this, Math.max(1, Ui.dp(this, 1)),
+                Ui.dp(this, 14), Ui.S3, 0, Ui.S3, 0));
+        head.addView(Ui.text(this, "工作台", 17, M3.ON_SURFACE, true), Ui.lp(-2, -2));
+        head.addView(Ui.caption(this, "松下相机 · 拍摄、传输与精修"),
+                Ui.lpMargin(this, -2, -2, Ui.S2, 0, 0, 0));
         head.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
         if (!Ui.wide(this)) {
             head.addView(Ui.iconButton(this, M3Icon.SETTINGS, M3.ON_SURFACE_VARIANT,
@@ -503,17 +566,92 @@ public class MainActivity extends Activity {
                         @Override public void onClick(View v) { SettingsPage.open(MainActivity.this); }
                     }), new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
         }
-        col.addView(head);
+        return head;
+    }
 
-        col.addView(Ui.h1(this, "工作台"), Ui.lpMargin(this, -1, -2, 0, Ui.S2, 0, 0));
-        col.addView(Ui.body(this, "松下相机 · 拍摄、传输与精修"),
-                Ui.lpMargin(this, -1, -2, 0, Ui.S1, 0, 0));
+    /**
+     * 横屏首页：上部 bento（左 Hero + 状态 chip 行 / 右 本机相册 + 传输队列），
+     * 下方全宽铺「专业创作」。
+     *
+     * <p>bento 的高度按「一屏刚好装下」反算：不出垂直滚动条、不留左空右挤、末行不孤卡。</p>
+     */
+    private void buildHomeLandscape() {
+        final int tileH = Ui.dp(this, 128);
+        final int rows = 2;                                   // 4 + 3 两行
+        final int gridH = rows * tileH + (rows - 1) * Ui.dp(this, Ui.S3);
+        final int fixed = M3.statusBarInset(this) + Ui.dp(this, Ui.S4)   // 顶部内边距
+                + Ui.dp(this, 36) + Ui.dp(this, Ui.S3)                   // 标题行 + 间距
+                + Ui.dp(this, Ui.S4)                                     // bento 上间距
+                + Ui.dp(this, Ui.S6 + 14 + Ui.S3)                        // 「专业创作」分组标题
+                + gridH
+                + (hasAllFiles() ? 0 : Ui.dp(this, Ui.S5 + 72))          // 权限横幅（通常没有）
+                + Ui.dp(this, Ui.S6 + 16)                                // 版本行
+                + Ui.dp(this, Ui.S7);                                    // 底部内边距
+        int bentoH = Ui.screenHeightPx(this) - fixed;
+        bentoH = Math.max(Ui.dp(this, 200), Math.min(Ui.dp(this, 360), bentoH));
 
-        // ---- 相机状态 Hero ----
-        heroCard = buildHeroCard();
-        col.addView(heroCard, Ui.lpMargin(this, -1, -2, 0, Ui.S5, 0, 0));
+        LinearLayout bento = new LinearLayout(this);
+        bento.setOrientation(LinearLayout.HORIZONTAL);
+        bento.setGravity(Gravity.TOP);
 
-        // ---- 设备状态 ----
+        // 左 42%：Hero 卡（吃满高度）+ 一行紧凑状态 chip（代替原来整张「设备」卡）
+        LinearLayout left = Ui.vbox(this);
+        heroCard = buildHeroCard(true);
+        left.addView(heroCard, new LinearLayout.LayoutParams(-1, 0, 1f));
+        left.addView(buildStatusChips(), Ui.lpMargin(this, -1, Ui.dp(this, 44), 0, Ui.S2, 0, 0));
+
+        // 右 58%：本机相册（带最近照片条）+ 传输队列紧凑一行
+        LinearLayout right = Ui.vbox(this);
+        right.addView(buildGalleryCard(true), new LinearLayout.LayoutParams(-1, 0, 1f));
+        right.addView(buildTransferCard(true), Ui.lpMargin(this, -1, Ui.dp(this, 44), 0, Ui.S2, 0, 0));
+
+        // ★ 两栏高度必须跟着 bento 走（MATCH_PARENT）：bento 高度会被下面的实测校正改，
+        //   写死 bentoH 的话 bento 一缩、两栏还按原高度排，chip 行就被裁掉一半。
+        bento.addView(left, new LinearLayout.LayoutParams(0, -1, 0.42f));
+        bento.addView(right, Ui.lpMargin(this, 0, -1, Ui.S4, 0, 0, 0));
+        ((LinearLayout.LayoutParams) right.getLayoutParams()).weight = 0.58f;
+        col.addView(bento, Ui.lpMargin(this, -1, bentoH, 0, Ui.S4, 0, 0));
+        bentoView = bento;
+        // ★ 手算的固定部分必然差几 dp：布局稳定后按实测溢出量校正。
+        //   否则「差一点点就一屏」会留下一条滚动条、手一滑整页就上移 —— 这正是用户报的问题。
+        //   挂在布局变化上持续校正（缩略图 / 配对提示晚到会再改高度）；只减不增，减到不溢出为止。
+        col.post(new Runnable() { @Override public void run() { fitBentoHeight(); } });
+        col.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b,
+                    int ol, int ot, int or, int ob) {
+                if (b != ob) fitBentoHeight();
+            }
+        });
+
+        col.addView(Ui.sectionTitle(this, "专业创作"));
+        col.addView(buildModuleGrid(true, tileH));
+    }
+
+    /**
+     * 按实测溢出量把 bento 缩到刚好一屏：只减不增，缩到下限还溢出就认了。
+     *
+     * <p>缩高由 Hero 卡 / 相册卡的 weight 1 吸收，底部的状态 chip 行与传输队列卡是固定高度，
+     * 永远完整可见（两栏已改成 MATCH_PARENT，跟着 bento 走）。</p>
+     */
+    private void fitBentoHeight() {
+        try {
+            if (bentoView == null || scroll == null) return;
+            int over = col.getHeight() - scroll.getHeight();
+            if (over <= 0) return;
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) bentoView.getLayoutParams();
+            int nh = Math.max(Ui.dp(this, 200), lp.height - over - Ui.dp(this, 4));
+            if (nh != lp.height) {
+                lp.height = nh;
+                bentoView.setLayoutParams(lp);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /** 竖屏首页：保持原有单列结构（Hero → 设备卡 → 本机作品 → 专业创作）。 */
+    private void buildHomePortrait() {
+        heroCard = buildHeroCard(false);
+        col.addView(heroCard, Ui.lpMargin(this, -1, -2, 0, Ui.S4, 0, 0));
+
         col.addView(Ui.sectionTitle(this, "设备"));
         deviceBox = Ui.card(this);
         rowCam = new DeviceRow(M3Icon.CAMERA, "相机", new View.OnClickListener() {
@@ -539,28 +677,130 @@ public class MainActivity extends Activity {
         rowLamp.view.setVisibility(AppSettings.flashEnabled() ? View.VISIBLE : View.GONE);
         col.addView(deviceBox);
 
-        // ---- 本机作品 ----
         col.addView(Ui.sectionTitle(this, "本机作品"));
-        col.addView(buildGalleryCard(), new LinearLayout.LayoutParams(-1, -2));
+        col.addView(buildGalleryCard(false), new LinearLayout.LayoutParams(-1, -2));
+        col.addView(buildTransferCard(false), Ui.lpMargin(this, -1, -2, 0, Ui.S3, 0, 0));
 
-        // ---- 专业创作 ----
         col.addView(Ui.sectionTitle(this, "专业创作"));
-        col.addView(buildModuleGrid());
-
-        // ---- 权限警示（已授权则不占空间）----
-        if (!hasAllFiles()) {
-            col.addView(buildPermissionBanner(), Ui.lpMargin(this, -1, -2, 0, Ui.S5, 0, 0));
-        }
-
-        String verName = "";
-        try { verName = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
-        catch (Throwable ignored) { }
-        TextView ver = Ui.text(this, M3.BRAND + " " + verName + " · " + M3.BRAND_CN + "工作台",
-                11, M3.TEXT_3, false);
-        col.addView(ver, Ui.lpMargin(this, -1, -2, 0, Ui.S6, 0, 0));
+        col.addView(buildModuleGrid(false, Ui.dp(this, 148)));
     }
 
-    private FrameLayout buildHeroCard() {
+    /** 横屏左栏：一行紧凑状态 chip（相机 / 闪光灯 / 传输），可点进对应页。 */
+    private View buildStatusChips() {
+        LinearLayout row = Ui.hbox(this);
+        chipCam = new StatusChip("相机", new View.OnClickListener() {
+            @Override public void onClick(View v) { traceOpen("相机连接", new Runnable() {
+                @Override public void run() { WifiPage.open(MainActivity.this); }
+            }); }
+        });
+        chipLamp = new StatusChip("闪光灯", new View.OnClickListener() {
+            @Override public void onClick(View v) { traceOpen("灯光控制", new Runnable() {
+                @Override public void run() { LampPage.open(MainActivity.this); }
+            }); }
+        });
+        chipTransfer = new StatusChip("传输", new View.OnClickListener() {
+            @Override public void onClick(View v) { traceOpen("相机文件", new Runnable() {
+                @Override public void run() { CameraFilesPage.open(MainActivity.this); }
+            }); }
+        });
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, Ui.dp(this, 44), 1f);
+        row.addView(chipCam.view, l1);
+        LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, Ui.dp(this, 44), 1f);
+        l2.leftMargin = Ui.dp(this, Ui.S2);
+        row.addView(chipLamp.view, l2);
+        LinearLayout.LayoutParams l3 = new LinearLayout.LayoutParams(0, Ui.dp(this, 44), 1f);
+        l3.leftMargin = Ui.dp(this, Ui.S2);
+        row.addView(chipTransfer.view, l3);
+        chipLamp.view.setVisibility(AppSettings.flashEnabled() ? View.VISIBLE : View.GONE);
+        return row;
+    }
+
+    /** 紧凑状态 chip：状态点 + 名称 + 读数（横向一行，44dp）。 */
+    private final class StatusChip {
+        final LinearLayout view;
+        private final View dot;
+        private final TextView value;
+
+        StatusChip(String name, View.OnClickListener click) {
+            view = Ui.clickCard(MainActivity.this, M3.SURFACE_CONTAINER, Ui.R_M, Ui.S3, click);
+            view.setOrientation(LinearLayout.HORIZONTAL);
+            view.setGravity(Gravity.CENTER_VERTICAL);
+            dot = Ui.dot(MainActivity.this, Ui.TONE_NEUTRAL, 7);
+            view.addView(dot, Ui.lpMargin(MainActivity.this, Ui.dp(MainActivity.this, 7),
+                    Ui.dp(MainActivity.this, 7), 0, 0, Ui.S2, 0));
+            view.addView(Ui.text(MainActivity.this, name, 13, M3.ON_SURFACE, false), Ui.lp(-2, -2));
+            value = Ui.oneLine(Ui.text(MainActivity.this, "—", 12, M3.ON_SURFACE_VARIANT, false));
+            value.setGravity(Gravity.END);
+            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(0, -2, 1f);
+            vlp.leftMargin = Ui.dp(MainActivity.this, Ui.S2);
+            view.addView(value, vlp);
+        }
+
+        void set(int tone, String text) {
+            GradientDrawableHolder.recolor(dot, Ui.toneColor(tone));
+            value.setText(text);
+        }
+    }
+
+    /** 最近照片缩略图解码（后台线程调用）：只解 JPG / JPEG，长边压到 320px 以内。 */
+    private android.graphics.Bitmap[] loadRecentThumbs() {
+        android.graphics.Bitmap[] out = new android.graphics.Bitmap[RECENT_N];
+        try {
+            File dir = LumixCam.defaultDir();
+            File[] fs = dir == null ? null : dir.listFiles();
+            if (fs == null) return out;
+            List<File> jpgs = new ArrayList<File>();
+            for (File f : fs) {
+                if (f == null || !f.isFile() || f.length() < 4096) continue;
+                String n = f.getName().toLowerCase(Locale.US);
+                if (n.endsWith(".jpg") || n.endsWith(".jpeg")) jpgs.add(f);
+            }
+            java.util.Collections.sort(jpgs, new java.util.Comparator<File>() {
+                @Override public int compare(File a, File b) {
+                    return b.lastModified() == a.lastModified() ? 0
+                            : (b.lastModified() > a.lastModified() ? 1 : -1);
+                }
+            });
+            for (int i = 0; i < jpgs.size() && i < RECENT_N; i++) {
+                try {
+                    String path = jpgs.get(i).getAbsolutePath();
+                    android.graphics.BitmapFactory.Options o =
+                            new android.graphics.BitmapFactory.Options();
+                    o.inJustDecodeBounds = true;
+                    android.graphics.BitmapFactory.decodeFile(path, o);
+                    int side = Math.max(o.outWidth, o.outHeight);
+                    int sample = 1;
+                    while (side / sample > 320) sample *= 2;
+                    android.graphics.BitmapFactory.Options o2 =
+                            new android.graphics.BitmapFactory.Options();
+                    o2.inSampleSize = sample;
+                    out[i] = android.graphics.BitmapFactory.decodeFile(path, o2);
+                } catch (Throwable ignored) { }
+            }
+        } catch (Throwable ignored) { }
+        return out;
+    }
+
+    /** 把缓存的最近照片缩略图贴回当前视图（旋转重排后直接复用，不用重新解码）。 */
+    private void applyRecentThumbs() {
+        try {
+            if (recentStrip == null || recentIvs == null) return;
+            boolean any = false;
+            for (int i = 0; i < recentIvs.length; i++) {
+                android.widget.ImageView iv = recentIvs[i];
+                if (iv == null) continue;
+                android.graphics.Bitmap b = recentThumbs != null && i < recentThumbs.length
+                        ? recentThumbs[i] : null;
+                if (b != null && !b.isRecycled()) {
+                    iv.setImageBitmap(b);
+                    any = true;
+                }
+            }
+            recentStrip.setVisibility(any ? View.VISIBLE : View.GONE);
+        } catch (Throwable ignored) { }
+    }
+
+    private FrameLayout buildHeroCard(boolean fill) {
         final FrameLayout card = Ui.clickFrame(this, M3.SURFACE_CONTAINER, Ui.R_XL, Ui.S5,
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { traceOpen("相机连接", new Runnable() {
@@ -575,12 +815,26 @@ public class MainActivity extends Activity {
         android.graphics.drawable.GradientDrawable mask = new android.graphics.drawable.GradientDrawable();
         mask.setColor(0xFFFFFFFF);
         mask.setCornerRadius(radius);
-        card.setBackground(new android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(M3.stateLayer(M3.ON_SURFACE)),
-                new HeroBg(radius, Ui.dp(this, 208), Math.max(1, Ui.dp(this, 1))), mask));
+        if (fill) {
+            // 横屏 bento：这张卡只占左栏，右边没有大片空白可填，
+            // 那张占 40% 面积的装饰光圈图不再画（它不含任何信息）。
+            card.setBackground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(M3.stateLayer(M3.ON_SURFACE)),
+                    Ui.bg(this, M3.SURFACE_CONTAINER, Ui.R_XL), mask));
+        } else {
+            card.setBackground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(M3.stateLayer(M3.ON_SURFACE)),
+                    new HeroBg(radius, Ui.dp(this, 208), Math.max(1, Ui.dp(this, 1))), mask));
+        }
 
         LinearLayout box = Ui.vbox(this);
-        card.addView(box, new FrameLayout.LayoutParams(-1, -2));
+        if (fill) {
+            // 横屏：内容垂直居中，卡片高度由 bento 反算，空白均分而不是全堆在下面
+            box.setGravity(Gravity.CENTER_VERTICAL);
+            card.addView(box, new FrameLayout.LayoutParams(-1, -1));
+        } else {
+            card.addView(box, new FrameLayout.LayoutParams(-1, -2));
+        }
 
         LinearLayout top = Ui.hbox(this);
         heroDot = Ui.dot(this, Ui.TONE_NEUTRAL, 9);
@@ -597,10 +851,17 @@ public class MainActivity extends Activity {
 
         heroActions = Ui.hbox(this);
         box.addView(heroActions, Ui.lpMargin(this, -1, -2, 0, Ui.S4, 0, 0));
+
+        if (fill) {
+            // 未连接时给一句真实有用的配对步骤（不是装饰图）
+            heroHint = Ui.text(this, "", 12, M3.TEXT_3, false);
+            heroHint.setLineSpacing(Ui.dp(this, 3), 1f);
+            box.addView(heroHint, Ui.lpMargin(this, -1, -2, 0, Ui.S4, 0, 0));
+        }
         return card;
     }
 
-    private View buildGalleryCard() {
+    private View buildGalleryCard(boolean withStrip) {
         LinearLayout card = Ui.clickCard(this, M3.SURFACE_CONTAINER, Ui.R_L, Ui.S4,
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -608,6 +869,47 @@ public class MainActivity extends Activity {
                         GalleryPage.open(MainActivity.this, v);
                     }
                 });
+        if (withStrip) {
+            // 横屏：标题行 + 最近照片条（条吃满卡片剩余高度，不再是「只有两行字」的空卡）
+            LinearLayout top = Ui.hbox(this);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(Ui.iconCircle(this, M3.SURFACE_CONTAINER_HIGHEST, M3.ON_SURFACE,
+                            M3Icon.PHOTO, 32),
+                    new LinearLayout.LayoutParams(Ui.dp(this, 32), Ui.dp(this, 32)));
+            LinearLayout c = Ui.vbox(this);
+            c.addView(Ui.text(this, "本机相册", 15, M3.ON_SURFACE, true),
+                    new LinearLayout.LayoutParams(-1, -2));
+            galleryCount = Ui.text(this, "正在统计…", 12, M3.ON_SURFACE_VARIANT, false);
+            c.addView(galleryCount, Ui.lpMargin(this, -1, -2, 0, 2, 0, 0));
+            galleryRecent = Ui.oneLine(Ui.text(this, "", 11, M3.TEXT_3, false));
+            c.addView(galleryRecent, Ui.lpMargin(this, -1, -2, 0, 2, 0, 0));
+            top.addView(c, Ui.lpMargin(this, 0, -2, Ui.S3, 0, 0, 0));
+            ((LinearLayout.LayoutParams) c.getLayoutParams()).weight = 1f;
+            M3Icon chev = new M3Icon(this, M3Icon.CHEVRON);
+            chev.setColor(M3.TEXT_3);
+            top.addView(chev, new LinearLayout.LayoutParams(Ui.dp(this, 20), Ui.dp(this, 20)));
+            card.addView(top, new LinearLayout.LayoutParams(-1, -2));
+
+            recentStrip = Ui.hbox(this);
+            recentStrip.setGravity(Gravity.TOP);
+            recentStrip.setVisibility(View.GONE);
+            for (int i = 0; i < RECENT_N; i++) {
+                FrameLayout cell = new FrameLayout(this);
+                cell.setClipToOutline(true);
+                cell.setBackground(Ui.bg(this, M3.SURFACE_CONTAINER_HIGHEST, Ui.R_S));
+                android.widget.ImageView iv = new android.widget.ImageView(this);
+                iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+                cell.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+                if (recentIvs != null && i < recentIvs.length) recentIvs[i] = iv;
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
+                if (i > 0) lp.leftMargin = Ui.dp(this, Ui.S2);
+                recentStrip.addView(cell, lp);
+            }
+            LinearLayout.LayoutParams slp = Ui.lpMargin(this, -1, 0, 0, Ui.S3, 0, 0);
+            slp.weight = 1f;
+            card.addView(recentStrip, slp);
+            return card;
+        }
         card.setOrientation(LinearLayout.HORIZONTAL);
         card.setGravity(Gravity.CENTER_VERTICAL);
 
@@ -618,6 +920,54 @@ public class MainActivity extends Activity {
         c.addView(Ui.text(this, "本机相册", 16, M3.ON_SURFACE, true), new LinearLayout.LayoutParams(-1, -2));
         galleryCount = Ui.text(this, "正在统计…", 12, M3.ON_SURFACE_VARIANT, false);
         c.addView(galleryCount, Ui.lpMargin(this, -1, -2, 0, 3, 0, 0));
+        galleryRecent = Ui.oneLine(Ui.text(this, "", 12, M3.TEXT_3, false));
+        c.addView(galleryRecent, Ui.lpMargin(this, -1, -2, 0, 2, 0, 0));
+        card.addView(c, Ui.lpMargin(this, 0, -2, Ui.S3, 0, 0, 0));
+        ((LinearLayout.LayoutParams) c.getLayoutParams()).weight = 1f;
+
+        M3Icon chev = new M3Icon(this, M3Icon.CHEVRON);
+        chev.setColor(M3.TEXT_3);
+        card.addView(chev, new LinearLayout.LayoutParams(Ui.dp(this, 20), Ui.dp(this, 20)));
+        return card;
+    }
+
+    /** 传输队列卡：横屏右栏里与「最近照片」并列，传输状态一眼可见。 */
+    private View buildTransferCard(boolean compact) {
+        LinearLayout card = Ui.clickCard(this, M3.SURFACE_CONTAINER,
+                compact ? Ui.R_M : Ui.R_L, compact ? Ui.S3 : Ui.S4,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { traceOpen("相机文件", new Runnable() {
+                        @Override public void run() { CameraFilesPage.open(MainActivity.this); }
+                    }); }
+                });
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        if (compact) {
+            // 横屏：空态压成紧凑一行（原来一张整高卡只写「空闲」两个字）
+            card.setMinimumHeight(Ui.dp(this, 44));
+            card.addView(Ui.iconCircle(this, M3.SURFACE_CONTAINER_HIGHEST, M3.ON_SURFACE,
+                            M3Icon.DOWNLOAD, 28),
+                    new LinearLayout.LayoutParams(Ui.dp(this, 28), Ui.dp(this, 28)));
+            card.addView(Ui.text(this, "传输队列", 14, M3.ON_SURFACE, true),
+                    Ui.lpMargin(this, -2, -2, Ui.S2, 0, 0, 0));
+            transferQueueTxt = Ui.oneLine(Ui.text(this, "空闲", 12, M3.ON_SURFACE_VARIANT, false));
+            transferQueueTxt.setGravity(Gravity.END);
+            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(0, -2, 1f);
+            vlp.leftMargin = Ui.dp(this, Ui.S2);
+            card.addView(transferQueueTxt, vlp);
+            M3Icon chev = new M3Icon(this, M3Icon.CHEVRON);
+            chev.setColor(M3.TEXT_3);
+            card.addView(chev, new LinearLayout.LayoutParams(Ui.dp(this, 18), Ui.dp(this, 18)));
+            return card;
+        }
+
+        card.addView(Ui.iconCircle(this, M3.SURFACE_CONTAINER_HIGHEST, M3.ON_SURFACE, M3Icon.DOWNLOAD, 44),
+                new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
+
+        LinearLayout c = Ui.vbox(this);
+        c.addView(Ui.text(this, "传输队列", 16, M3.ON_SURFACE, true), new LinearLayout.LayoutParams(-1, -2));
+        transferQueueTxt = Ui.text(this, "空闲", 12, M3.ON_SURFACE_VARIANT, false);
+        c.addView(transferQueueTxt, Ui.lpMargin(this, -1, -2, 0, 3, 0, 0));
         card.addView(c, Ui.lpMargin(this, 0, -2, Ui.S3, 0, 0, 0));
         ((LinearLayout.LayoutParams) c.getLayoutParams()).weight = 1f;
 
@@ -648,7 +998,15 @@ public class MainActivity extends Activity {
         return card;
     }
 
-    private View buildModuleGrid() {
+    /**
+     * 「专业创作」网格。
+     *
+     * @param landscape 横屏：全宽铺 4 + 4 两行（闪光灯关闭时 4 + 3），末行几张卡等宽拉伸铺满整行（不补空位，
+     *                  避免出现孤卡，也不为了凑列数把末行留一半空白）。
+     * @param cardH     单卡高度（px），由调用方按「一屏刚好装下」算出来。
+     */
+    private View buildModuleGrid(boolean landscape, int cardH) {
+        moduleCompact = landscape;
         List<View> cards = new ArrayList<View>();
         cards.add(moduleCard(M3Icon.FACE, "人像精修", "磨皮 · 塑形 · 闪光 · 化妆",
                 new View.OnClickListener() {
@@ -675,7 +1033,7 @@ public class MainActivity extends Activity {
                         @Override public void run() { openEditorPicker(); }
                     }); }
                 }));
-        cards.add(moduleCard(M3Icon.TARGET, "快门遥控", "远程释放快门 · 不动相机模式",
+        cards.add(moduleCard(M3Icon.TARGET, "快门遥控", "远程释放快门 · 不改变相机模式",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { traceOpen("快门遥控", new Runnable() {
                         @Override public void run() { ShutterPage.open(MainActivity.this); }
@@ -702,41 +1060,74 @@ public class MainActivity extends Activity {
                     }); }
                 }));
 
-        int cols = Ui.wide(this) ? 4 : 2;
-        int cardH = Ui.dp(this, 148);
+        int cols = landscape ? 4 : (Ui.wide(this) ? 4 : 2);
+        final int gap = Ui.dp(this, Ui.S3);
         LinearLayout grid = Ui.vbox(this);
         for (int i = 0; i < cards.size(); i += cols) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.TOP);
             int end = Math.min(i + cols, cards.size());
-            for (int j = i; j < end; j++) {
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, cardH, 1f);
-                if (j > i) lp.leftMargin = Ui.dp(this, Ui.S3);
-                row.addView(cards.get(j), lp);
+            int m = end - i;
+            int[] spans = rowSpans(landscape, cols, m);
+            // ★ 列间距放进格子自己的右内边距（不是卡片的左外边距）：这样权重 1 = 正好一列、
+            //   权重 2 = 正好跨两列，末行的列边界与首行落在同一条线上，不会出现「末行卡片更宽、
+            //   分隔线错开」的参差感。
+            for (int j = 0; j < m; j++) {
+                FrameLayout cell = new FrameLayout(this);
+                if (j != m - 1) cell.setPadding(0, 0, gap, 0);
+                cell.addView(cards.get(i + j), new FrameLayout.LayoutParams(-1, -1));
+                row.addView(cell, new LinearLayout.LayoutParams(0, cardH, spans[j]));
             }
-            // 末行不足时补空位，保持列宽一致
-            for (int j = end; j < i + cols; j++) {
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, cardH, 1f);
-                if (j > i) lp.leftMargin = Ui.dp(this, Ui.S3);
-                row.addView(new View(this), lp);
+            // 竖屏仍补空位，保持列宽一致（横屏末行靠跨列占满，不补）
+            if (!landscape) {
+                for (int j = m; j < cols; j++) {
+                    FrameLayout cell = new FrameLayout(this);
+                    if (j != cols - 1) cell.setPadding(0, 0, gap, 0);
+                    row.addView(cell, new LinearLayout.LayoutParams(0, cardH, 1f));
+                }
             }
             grid.addView(row, Ui.lpMargin(this, -1, -2, 0, i > 0 ? Ui.S3 : 0, 0, 0));
         }
         return grid;
     }
 
+    /**
+     * 一行里各张卡跨几列。
+     *
+     * <p>横屏末行不满时，把多出来的列位尽量均分给末行的卡：3 张 → [1,1,2]、2 张 → [2,2]、
+     * 1 张 → [4]。末行同样占满 4 列、列边界与首行完全对齐，右边缘也齐。
+     * 竖屏一律 1 列，缺的补空位。</p>
+     */
+    private static int[] rowSpans(boolean landscape, int cols, int m) {
+        int[] spans = new int[Math.max(0, m)];
+        for (int j = 0; j < spans.length; j++) spans[j] = 1;
+        if (!landscape || m <= 0 || m >= cols) return spans;
+        int extra = cols - m;
+        int k = m - 1;
+        while (extra > 0) {
+            spans[k]++;
+            extra--;
+            k--;
+            if (k < 0) k = m - 1;
+        }
+        return spans;
+    }
+
     private View moduleCard(int icon, String title, String sub, View.OnClickListener click) {
+        // 横屏全宽 4 列、卡片更矮：图标 / 字号 / 内边距一起收一档，标题不被切半个字
+        final boolean compact = moduleCompact;
+        final int iconDp = compact ? 32 : 40;
         LinearLayout card = Ui.clickCardGradient(this, M3.SURFACE_CONTAINER_HIGH, M3.SURFACE_CONTAINER_LOW,
-                Ui.R_L, Ui.S4, click);
-        card.addView(Ui.iconCircle(this, M3.SURFACE_CONTAINER_HIGHEST, M3.ON_SURFACE, icon, 40),
-                new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
-        TextView t = Ui.oneLine(Ui.text(this, title, 15, M3.ON_SURFACE, true));
-        card.addView(t, Ui.lpMargin(this, -1, -2, 0, Ui.S3, 0, 0));
-        TextView s = Ui.text(this, sub, 12, M3.ON_SURFACE_VARIANT, false);
+                compact ? Ui.R_M : Ui.R_L, compact ? Ui.S3 : Ui.S4, click);
+        card.addView(Ui.iconCircle(this, M3.SURFACE_CONTAINER_HIGHEST, M3.ON_SURFACE, icon, iconDp),
+                new LinearLayout.LayoutParams(Ui.dp(this, iconDp), Ui.dp(this, iconDp)));
+        TextView t = Ui.oneLine(Ui.text(this, title, compact ? 14 : 15, M3.ON_SURFACE, true));
+        card.addView(t, Ui.lpMargin(this, -1, -2, 0, compact ? Ui.S2 : Ui.S3, 0, 0));
+        TextView s = Ui.text(this, sub, compact ? 11 : 12, M3.ON_SURFACE_VARIANT, false);
         s.setMaxLines(2);
         s.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        card.addView(s, Ui.lpMargin(this, -1, -2, 0, 3, 0, 0));
+        card.addView(s, Ui.lpMargin(this, -1, -2, 0, compact ? 2 : 3, 0, 0));
         return card;
     }
 
@@ -976,6 +1367,11 @@ public class MainActivity extends Activity {
             heroSub.setText(on
                     ? "Wi-Fi 已配对 · 可浏览相机文件、实时取景或遥控拍摄"
                     : "点击配对相机，或扫码连接老机型");
+            if (heroHint != null) {
+                // 横屏 Hero 卡下半部原来是一片空白：未连接时给真实可用的配对步骤，已连接就收起来
+                heroHint.setText("相机开 Wi-Fi →「连接相机」→ 选机型 → 输密码");
+                heroHint.setVisibility(on ? View.GONE : View.VISIBLE);
+            }
 
             heroActions.removeAllViews();
             if (on) {
@@ -1012,26 +1408,32 @@ public class MainActivity extends Activity {
     private void refreshDevices(LumixCam cam, boolean wifiOn, String model) {
         // 相机
         String camText;
+        String camShort;
         int camTone;
+        boolean ble = false;
+        String bleName = "";
         if (wifiOn) {
             camText = model + " · Wi-Fi 遥控";
+            camShort = model;
             camTone = Ui.TONE_OK;
         } else {
-            boolean ble = false;
-            String bleName = "";
             try {
                 CamBle b = CamBle.get();
                 if (b != null && b.ready()) { ble = true; bleName = b.deviceName(); }
             } catch (Throwable ignored) { }
             if (ble) {
                 camText = (bleName == null || bleName.isEmpty() ? "蓝牙遥控" : bleName + " · 蓝牙遥控");
+                camShort = "蓝牙遥控";
                 camTone = Ui.TONE_OK;
             } else {
                 camText = "未连接";
+                camShort = "未连接";
                 camTone = Ui.TONE_NEUTRAL;
             }
         }
-        rowCam.set(camTone, camText);
+        // 竖屏走整行 DeviceRow，横屏走半行宽的 chip：两条路径都判空，别让另一条 NPE
+        if (rowCam != null) rowCam.set(camTone, camText);
+        if (chipCam != null) chipCam.set(camTone, camShort);
 
         // 闪光灯
         String lampText = "未连接";
@@ -1057,15 +1459,29 @@ public class MainActivity extends Activity {
                 }
             } catch (Throwable ignored) { }
         }
-        rowLamp.set(lampTone, lampText);
+        if (rowLamp != null) rowLamp.set(lampTone, lampText);
+        if (chipLamp != null) {
+            // chip 只有半行宽：就绪 / 扫描中 / 连接中用短词；状态文本太长就退回「未连接」，不截半个字
+            chipLamp.set(lampTone, lampTone == Ui.TONE_OK ? "就绪"
+                    : (lampTone == Ui.TONE_WARN ? lampText
+                    : (lampText.length() <= 6 ? lampText : "未连接")));
+        }
 
         // 传输
         boolean transferring = false;
         try { transferring = WifiPage.isTransferring(); } catch (Throwable ignored) { }
         boolean autoOn = false;
         try { autoOn = AppSettings.autoTransfer(); } catch (Throwable ignored) { }
-        rowTransfer.set(transferring ? Ui.TONE_WARN : Ui.TONE_NEUTRAL,
-                transferring ? "传输中…" : (wifiOn ? (autoOn ? "空闲 · 自动传输" : "空闲 · 手动下载") : "空闲"));
+        String transferText = transferring ? "传输中…"
+                : (wifiOn ? (autoOn ? "空闲 · 自动传输" : "空闲 · 手动下载") : "空闲");
+        if (rowTransfer != null) {
+            rowTransfer.set(transferring ? Ui.TONE_WARN : Ui.TONE_NEUTRAL, transferText);
+        }
+        if (chipTransfer != null) {
+            chipTransfer.set(transferring ? Ui.TONE_WARN : Ui.TONE_NEUTRAL,
+                    transferring ? "传输中…" : (wifiOn ? (autoOn ? "自动" : "手动") : "空闲"));
+        }
+        if (transferQueueTxt != null) transferQueueTxt.setText(transferText);
     }
 
     private void refreshGalleryCount() {
@@ -1074,6 +1490,15 @@ public class MainActivity extends Activity {
         counter.execute(new Runnable() {
             @Override public void run() {
                 final int n = countLocalPhotos();
+                // 最近一张变了才重新解码缩略图；没变就复用缓存（轮询每 2.5s 一次）
+                final String newest = recentName;
+                final android.graphics.Bitmap[] thumbs;
+                if (!newest.equals(thumbsFor)) {
+                    thumbs = loadRecentThumbs();
+                    thumbsFor = newest;
+                } else {
+                    thumbs = recentThumbs;
+                }
                 ui.post(new Runnable() {
                     @Override public void run() {
                         countBusy = false;
@@ -1081,6 +1506,11 @@ public class MainActivity extends Activity {
                         galleryCount.setText(n > 0
                                 ? "共 " + n + " 张照片 · 浏览 / 调色 / 精修 / HDR"
                                 : "暂无照片 · 从相机导入开始");
+                        if (galleryRecent != null) {
+                            galleryRecent.setText(recentName.isEmpty() ? "" : "最近一张：" + recentName);
+                        }
+                        recentThumbs = thumbs;
+                        applyRecentThumbs();
                     }
                 });
             }
@@ -1093,11 +1523,17 @@ public class MainActivity extends Activity {
             File[] fs = dir == null ? null : dir.listFiles();
             if (fs == null) return 0;
             int n = 0;
+            String newest = "";
+            long newestT = -1L;
             for (File f : fs) {
                 if (f == null || !f.isFile() || f.length() < 4096) continue;
                 String name = f.getName().toLowerCase(Locale.US);
-                if (name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".rw2")) n++;
+                if (name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".rw2")) {
+                    n++;
+                    if (f.lastModified() > newestT) { newestT = f.lastModified(); newest = f.getName(); }
+                }
             }
+            recentName = newest;
             return n;
         } catch (Throwable t) {
             return 0;
@@ -1209,6 +1645,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (DeployPage.onActivityResult(requestCode, resultCode, data)) return;
         QrScanPage.onActivityResult(requestCode, resultCode, data);
         com.fish.PhotoPicker.onActivityResult(requestCode, resultCode, data);
         EditorPage.onActivityResult(requestCode, resultCode, data);
@@ -1223,6 +1660,8 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed() {
         // 按叠放顺序从最上层开始关：精修 / HDR 可以叠在编辑器或相册详情之上
         // LUT 选择器可能叠在 LUT 中心之上（「套到照片」），所以它排最前面
+        // 应用内全屏视频播放器在最上层，先关它
+        if (VideoPlayerPage.isOpen()) { VideoPlayerPage.closePage(); return; }
         if (LutPicker.isOpen()) { LutPicker.closePage(); return; }
         // 选图页会叠在首页 / 人像精修之上，必须排在它们前面先吃掉这一下返回，
         // 否则系统返回会直接把 Activity 退掉（表现为「从专业调色进去，返回就退到桌面」）。
@@ -1237,6 +1676,7 @@ public class MainActivity extends Activity {
         //   否则系统返回会直接把整个 LUT 中心抽走，详情页孤零零留在屏幕上。
         if (LutStudioPage.back()) return;
         if (LutStudioPage.isOpen()) { LutStudioPage.closePage(); return; }
+        if (DeployPage.isOpen()) { DeployPage.closePage(); return; }
         if (SettingsPage.isOpen()) { SettingsPage.closePage(); return; }
         if (GuidePage.isOpen()) { GuidePage.closePage(); return; }
         if (CameraFilesPage.isOpen()) { CameraFilesPage.closePage(); return; }

@@ -473,8 +473,17 @@ public final class LumixLabClient {
         throw new Exception("相机取景端口未就绪（get-lvport）");
     }
 
+    /**
+     * 触屏对焦（/remote/camctrl，Type=touch）。
+     *
+     * <p>x / y 是 <b>0..1000 归一化取景坐标</b>（画面宽、高各自归一化到 1000），不是取景帧像素。
+     * 老代码按帧像素传（640×432 的帧传 431），相机把 431 当成「全幅 43%」—— 真机表现就是
+     * 「点最下面只到屏幕一半」。</p>
+     */
     public boolean touchAf(int x, int y, boolean on) {
         try {
+            if (x < 0) x = 0; else if (x > 1000) x = 1000;
+            if (y < 0) y = 0; else if (y > 1000) y = 1000;
             JSONObject req = new JSONObject();
             req.put("Type", "touch");
             req.put("Value", x + "/" + y);

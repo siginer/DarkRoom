@@ -22,3 +22,9 @@ AI 模型许可（随 App 分发）
    许可：Apache-2.0
 
 完整清单见源码仓库 assets/fish/MODEL_LICENSE.md。
+
+6) MI-GAN 修复模型（运行时按需下载，不随 App 分发、不进 assets）
+   来源：andraniksargsyan/migan（作者仓库，pipeline 版 ONNX migan_pipeline_v2.onnx；
+         官方 huggingface.co 地址不可达时自动改用镜像 hf-mirror.com，下载后强制 SHA-256 校验）
+   许可：MIT（© 2024 Picsart AI Research (PAIR)）
+   注意：字节数 / SHA-256 以 src/com/fish/lumixhub/ModelStore.java 的清单为准。

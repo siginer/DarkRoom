@@ -169,13 +169,25 @@ public final class PhotoPicker {
             // onConfigurationChanged 那一刻可能还停在旧方向，列数就会算错
             int dw = Ui.screenWidthDp(a);
             int padDp = Ui.wide(a) ? PickerKit.PAD_H_WIDE : PickerKit.PAD_H_NARROW;
-            // 横屏双栏时网格只占右半边，按右半边实际可用宽度给列数；
+            // 横屏双栏时网格只占右栏，按右栏实际可用宽度给列数；
             // 手机 3 列，折叠屏 / 平板宽屏 5-6 列（与本地相册同一套口径）
-            int avail = Ui.sideMode(a) ? (int) (dw * 0.54f) - padDp * 2 : dw - padDp * 2;
+            // 横屏右栏本身没有左右内边距，网格直接吃满右栏宽度
+            int avail = Ui.sideMode(a) ? rightColDp() : dw - padDp * 2;
             return PickerKit.colsForWidthDp(Math.max(0, avail));
         } catch (Throwable t) {
             return COLS;
         }
+    }
+
+    /** 横屏双栏时右栏（缩略图网格）宽度：统一走 Ui.rightColumnWidth（30%，夹 320–420dp）。 */
+    private int rightColPx() {
+        return Ui.rightColumnWidth(a);
+    }
+
+    private int rightColDp() {
+        float d = a.getResources().getDisplayMetrics().density;
+        if (d <= 0f) d = 2f;
+        return Math.round(rightColPx() / d);
     }
 
     private void build() {
@@ -257,8 +269,8 @@ public final class PhotoPicker {
             LinearLayout right = Ui.vbox(a);
             right.addView(infoTxt, new LinearLayout.LayoutParams(-1, -2));
             right.addView(sc, new LinearLayout.LayoutParams(-1, 0, 1f));
-            row.addView(left, new LinearLayout.LayoutParams(0, -1, 0.46f));
-            row.addView(right, new LinearLayout.LayoutParams(0, -1, 0.54f));
+            row.addView(left, new LinearLayout.LayoutParams(0, -1, 1f));
+            row.addView(right, new LinearLayout.LayoutParams(rightColPx(), -1));
             col.addView(row, new LinearLayout.LayoutParams(-1, 0, 1f));
         } else {
             // 窄屏：上大预览 / 下缩略图网格
@@ -494,7 +506,7 @@ public final class PhotoPicker {
         int gap = Ui.dp(a, PickerKit.GRID_GAP);
         int padH = PickerKit.padH(a);
         int screenW = Ui.screenWidthPx(a);
-        int availW = (Ui.sideMode(a) ? (int) (screenW * 0.54f) : screenW) - padH * 2;
+        int availW = Ui.sideMode(a) ? rightColPx() : screenW - padH * 2;
         // 正方形卡片：格子高度 = 格子宽度（列宽按可用宽度与间距反推）
         int cellW = Math.max(Ui.dp(a, 72), (availW - gap * (cols - 1)) / cols);
         int rowCount = (photos.size() + cols - 1) / cols;

@@ -103,15 +103,26 @@ public final class CameraFilesPage {
     /** 速度上限：超过 2000 MB/s 的瞬时值不写进平均值（相机直连也就几 MB/s）。 */
     private static final double MAX_SPEED_BPS = 2000.0 * 1048576.0;
 
-    /** 批量下载格式：0=只要 JPG，1=只要 RAW，2=JPG+RAW 都要（记在设置里，下次沿用）。 */
+    /** 批量下载格式：0=只要 JPG，1=只要 RAW，2=JPG+RAW 都要，3=只要视频（记在设置里，下次沿用）。 */
     private int dlFormat;
     private Ui.Segmented fmtSeg;
     private String lastDownloadedJpg;
 
+    /** 视频只支持手动下载，不参与自动传输（自动传输仍然跳过 .MP4/.MOV）。 */
+    private static final int FMT_VIDEO = 3;
+
     /** 分段控件下标 → 下载格式值。 */
-    private static final int[] FMT_BY_INDEX = {0, 2, 1};
+    private static final int[] FMT_BY_INDEX = {0, 2, 1, FMT_VIDEO};
     /** 下载格式值 → 分段控件下标（恰好是 FMT_BY_INDEX 的逆映射，同一个数组）。 */
-    private static final int[] FMT_INDEX_BY_VALUE = {0, 2, 1};
+    private static final int[] FMT_INDEX_BY_VALUE = {0, 2, 1, FMT_VIDEO};
+
+    /** 下载格式对应的图库筛选：视频格式只看视频，RAW 只看 RAW，JPG 只看 JPG。 */
+    private static String filterForFormat(int fmt) {
+        if (fmt == 1) return "raw";
+        if (fmt == 0) return "jpg";
+        if (fmt == FMT_VIDEO) return "video";
+        return "all";
+    }
 
     private CameraFilesPage(Activity act) {
         this.a = act;
@@ -215,7 +226,7 @@ public final class CameraFilesPage {
 
         // 控制卡：下载格式（分段控件）+ 手动合成入口（原来挤在顶栏第二行）
         LinearLayout ctrl = Ui.card(a);
-        fmtSeg = new Ui.Segmented(a, new String[]{"JPG", "JPG + RAW", "RAW"},
+        fmtSeg = new Ui.Segmented(a, new String[]{"JPG", "JPG+RAW", "RAW", "视频"},
                 FMT_INDEX_BY_VALUE[Math.max(0, Math.min(FMT_INDEX_BY_VALUE.length - 1, dlFormat))],
                 new Ui.OnSeg() {
                     @Override public void onSelected(int index) {
@@ -233,8 +244,10 @@ public final class CameraFilesPage {
             row.addView(Ui.label(a, "下载格式"), new LinearLayout.LayoutParams(-2, -2));
             // 分段控件给固定宽（280dp < 300dp）：Ui.Segmented 内部按权重分配，
             // 不给上限的话会一路撑到整行宽度。
-            row.addView(fmtSeg.view, new LinearLayout.LayoutParams(Ui.dp(a, 280), -2));
-            row.addView(new View(a), new LinearLayout.LayoutParams(0, -2, 1f));
+            row.addView(fmtSeg.view, new LinearLayout.LayoutParams(Ui.dp(a, 360), -2));
+            // 占位 View 高度必须固定：wrap_content 在横屏 AT_MOST 下会被量成整屏高，
+            // 把控制卡和整页撑开（真机横屏实测）。
+            row.addView(new View(a), new LinearLayout.LayoutParams(0, 1, 1f));
             row.addView(hdrBtn, new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));
             ctrl.addView(row, new LinearLayout.LayoutParams(-1, -2));
         } else {
@@ -431,7 +444,7 @@ public final class CameraFilesPage {
         }
         gallery.setCam(cam);
         // 打开时按已保存的下载格式选好筛选项：RAW 格式就默认只看 RAW 条目
-        gallery.setFilter(dlFormat == 1 ? "raw" : (dlFormat == 0 ? "jpg" : "all"));
+        gallery.setFilter(filterForFormat(dlFormat));
         gallery.view().setVisibility(View.VISIBLE);
         emptyBox.setVisibility(View.GONE);
         refresh();
@@ -509,7 +522,7 @@ public final class CameraFilesPage {
 
     /** 下载格式（分段控件选中后调用）：记住设置，并让筛选跟着格式走。 */
     private void setFormat(int fmt) {
-        if (fmt < 0 || fmt > 2 || fmt == dlFormat) return;
+        if (fmt < 0 || fmt > FMT_VIDEO || fmt == dlFormat) return;
         dlFormat = fmt;
         try {
             a.getSharedPreferences("lumix_hub_settings", Activity.MODE_PRIVATE)
@@ -518,7 +531,7 @@ public final class CameraFilesPage {
         // 相机可能把 JPG / RAW 拆成两条（Lab 线就是这样）：筛选跟着格式走，
         // 免得用户按 RAW 格式却选中一排 JPG 条目，最后一堆「跳过」。
         if (gallery != null) {
-            gallery.setFilter(fmt == 1 ? "raw" : (fmt == 0 ? "jpg" : "all"));
+            gallery.setFilter(filterForFormat(fmt));
         }
     }
 
@@ -608,7 +621,7 @@ public final class CameraFilesPage {
         worker.execute(new Runnable() {
             @Override public void run() {
                 final int fmt = dlFormat;   // 0 JPG / 1 RAW / 2 两者
-                int ok = 0, fail = 0, skip = 0, jpgDone = 0;
+                int ok = 0, fail = 0, skip = 0, jpgDone = 0, videoDone = 0;
                 int cancelledAt = 0;
                 final java.util.List<String> jpgPaths = new java.util.ArrayList<>();
                 final java.util.List<String> allPaths = new java.util.ArrayList<>();
@@ -619,7 +632,16 @@ public final class CameraFilesPage {
                 boolean batchBytesKnown = true;
                 for (int i = 0; i < batchTotal; i++) {
                     CamFile pf = currentBatch.get(i);
-                    if (pf == null || pf.video) continue;
+                    if (pf == null) continue;
+                    if (pf.video) {
+                        // 视频只有一个原片通道，始终按视频原文件大小计入整批字节
+                        if (pf.originalUrl == null) continue;
+                        long pvp = plannedSize(pf, false);
+                        if (pvp <= 0) { batchBytesKnown = false; break; }
+                        batchPlan += pvp;
+                        continue;
+                    }
+                    if (fmt == FMT_VIDEO) continue;   // 视频格式不处理照片
                     boolean pj = pf.originalUrl != null && fmt != 1;
                     boolean pr = pf.rawUrl != null && fmt != 0;
                     if (!pj && !pr) continue;
@@ -641,10 +663,14 @@ public final class CameraFilesPage {
                     }
                     batchIndex = i + 1;
                     CamFile f = currentBatch.get(i);
-                    if (f.video) { skip++; Diag.log("dl", "跳过视频 " + f.name); continue; }
-                    boolean wantJpg = f.originalUrl != null && fmt != 1;
-                    boolean wantRaw = f.rawUrl != null && fmt != 0;
-                    channelTotal = (wantJpg ? 1 : 0) + (wantRaw ? 1 : 0);
+                    if (f == null) { skip++; continue; }
+                    boolean isVideo = f.video;
+                    // 视频：用户手动勾选就下载原片，不受照片的 JPG/RAW 格式限制；
+                    // 自动传输通道仍会在别处跳过视频，这里只是手动相册的下载。
+                    boolean wantVideo = isVideo && f.originalUrl != null;
+                    boolean wantJpg = !isVideo && f.originalUrl != null && fmt != 1 && fmt != FMT_VIDEO;
+                    boolean wantRaw = !isVideo && f.rawUrl != null && fmt != 0 && fmt != FMT_VIDEO;
+                    channelTotal = ((wantJpg || wantVideo) ? 1 : 0) + (wantRaw ? 1 : 0);
                     channelDone = 0;
                     // ★ 当前文件的字节记账：两个通道的大小都提前知道才按字节加权，
                     //   否则退回按通道/文件数精确计（都不会回退，也不会提前 100%）。
@@ -654,9 +680,9 @@ public final class CameraFilesPage {
                     fileDoneBytes = 0;
                     fileFraction = 0;
                     progressKnown = false;
-                    long jpgPlan = wantJpg ? plannedSize(f, false) : -1;
+                    long jpgPlan = (wantJpg || wantVideo) ? plannedSize(f, false) : -1;
                     long rawPlan = wantRaw ? plannedSize(f, true) : -1;
-                    fileByteMode = (!wantJpg || jpgPlan > 0) && (!wantRaw || rawPlan > 0);
+                    fileByteMode = (!(wantJpg || wantVideo) || jpgPlan > 0) && (!wantRaw || rawPlan > 0);
                     fileTotalBytes = fileByteMode
                             ? (jpgPlan > 0 ? jpgPlan : 0) + (rawPlan > 0 ? rawPlan : 0)
                             : -1;
@@ -668,13 +694,37 @@ public final class CameraFilesPage {
                         overallFloor = Math.max(overallFloor,
                                 (int) ((batchIndex - 1) * 100L / Math.max(1, batchTotal)));
                     }
-                    if (!wantJpg && !wantRaw) {
+                    if (!wantJpg && !wantRaw && !wantVideo) {
                         skip++;
                         Diag.log("dl", "跳过 " + f.name + "（没有所选格式的通道）");
                         continue;
                     }
                     boolean got = false;
                     String err = null;
+                    if (wantVideo) {
+                        try {
+                            startProgress("[视频] " + f.name);
+                            Diag.log("dl", "相机文件 " + batchIndex + "/" + batchTotal
+                                    + " → " + f.name + "（视频通道）");
+                            File savedVid = cam.download(f, false, LumixCam.defaultDir(), new LumixCam.Progress() {
+                                @Override public void on(long done, long total) { updateProgress(done, total); }
+                            });
+                            got = true;
+                            videoDone++;
+                            Diag.log("dl", "完成视频 " + f.name
+                                    + (savedVid == null ? "" : " " + savedVid.length() + "B"));
+                        } catch (Throwable t) {
+                            Diag.log("dl", "视频失败 " + f.name + "：" + t.getMessage());
+                            final String em = t.getMessage();
+                            err = "视频 " + (em == null ? t.toString() : em);
+                            ui.post(new Runnable() {
+                                @Override public void run() { statusTv.setText("视频下载失败：" + em); }
+                            });
+                        }
+                        chanBaseDone += chanDone;
+                        fileDoneBytes = chanBaseDone;
+                        channelDone++;
+                    }
                     if (wantJpg) {
                         try {
                             startProgress("[JPG] " + f.name);
@@ -736,11 +786,12 @@ public final class CameraFilesPage {
                         failures.add(f.name + "：" + (err == null ? "没有可用通道" : err));
                     }
                 }
-                String msg = "批量完成：成功 " + ok + " 张"
+                String msg = "批量完成：成功 " + ok + " 个"
+                        + (videoDone > 0 ? "（视频 " + videoDone + " 个）" : "")
                         + (fail > 0 ? " · 失败 " + fail : "")
                         + (skip > 0 ? " · 跳过 " + skip : "")
                         + (cancelledAt > 0 ? " · 已取消（停在第 " + cancelledAt + " 项）" : "");
-                Diag.log("dl", msg + "（共 " + batchTotal + " 项，JPG " + jpgDone + " 张）");
+                Diag.log("dl", msg + "（共 " + batchTotal + " 项，JPG " + jpgDone + " 张，视频 " + videoDone + " 个）");
                 finishProgress(msg);
                 busy = false;
                 if (!failures.isEmpty()) {
@@ -750,10 +801,22 @@ public final class CameraFilesPage {
                             StringBuilder sb = new StringBuilder();
                             int n = Math.min(20, failures.size());
                             for (int k = 0; k < n; k++) sb.append("· ").append(failures.get(k)).append('\n');
-                            if (failures.size() > n) sb.append("…还有 ").append(failures.size() - n).append(" 张");
-                            UiDialog.info(a, "有 " + failures.size() + " 张没下载成功", sb.toString());
+                            if (failures.size() > n) sb.append("…还有 ").append(failures.size() - n).append(" 个");
+                            UiDialog.info(a, "有 " + failures.size() + " 个没下载成功", sb.toString());
                         }
                     });
+                }
+                if (allPaths.isEmpty() && jpgPaths.isEmpty()) {
+                    // 这批只有视频：不触发 HDR / 美颜，只提示落盘位置
+                    if (videoDone > 0) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (closed) return;
+                                UiDialog.snack(a, "视频已保存到 Pictures/LumixHub");
+                            }
+                        });
+                    }
+                    return;
                 }
                 boolean autoMerge = false;
                 try { autoMerge = new com.fish.lumixhdr.HdrState(a).getAutoMerge(); } catch (Throwable ignored) { }
@@ -918,26 +981,35 @@ public final class CameraFilesPage {
         long plan = plannedSize(f, raw);
         if (previewBar != null) {
             previewBar.set(f.name, PhotoPicker.PickerKit.sizeText(plan > 0 ? plan : f.size)
-                    + (raw ? " · RAW" : " · JPG"));
+                    + (raw ? " · RAW" : (f.video ? " · 视频" : " · JPG")));
         }
         fileByteMode = plan > 0;
         fileTotalBytes = plan > 0 ? plan : -1;
         worker.execute(new Runnable() {
             @Override public void run() {
-                startProgress(f.name);
+                startProgress((f.video ? "[视频] " : "") + f.name);
                 try {
                     File saved = cam.download(f, raw, LumixCam.defaultDir(), new LumixCam.Progress() {
                         @Override public void on(long done, long total) { updateProgress(done, total); }
                     });
                     finishProgress("完成：" + f.name);
-                    // 单张落盘也让 HdrBoot 检查一次（组凑齐时自动合成 / 手动提示）
-                    try { com.fish.lumixhdr.HdrBoot.requestScan(a); } catch (Throwable ignored) { }
-                    // 单张也是「导入」，直接入队批量美颜（开关关着就什么都不做）
-                    if (!raw) {
-                        if (saved == null) saved = new File(LumixCam.defaultDir(), f.name);
-                        java.util.List<String> one = new java.util.ArrayList<>();
-                        one.add(saved.getAbsolutePath());
-                        try { com.fish.lumixhdr.BeautyAuto.enqueuePaths(a, one); } catch (Throwable ignored) { }
+                    if (f.video) {
+                        // 视频只做手动传输：不触发 HDR 自动扫描，也不进美颜队列
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (!closed) UiDialog.snack(a, "视频已保存到 Pictures/LumixHub");
+                            }
+                        });
+                    } else {
+                        // 单张落盘也让 HdrBoot 检查一次（组凑齐时自动合成 / 手动提示）
+                        try { com.fish.lumixhdr.HdrBoot.requestScan(a); } catch (Throwable ignored) { }
+                        // 单张也是「导入」，直接入队批量美颜（开关关着就什么都不做）
+                        if (!raw) {
+                            if (saved == null) saved = new File(LumixCam.defaultDir(), f.name);
+                            java.util.List<String> one = new java.util.ArrayList<>();
+                            one.add(saved.getAbsolutePath());
+                            try { com.fish.lumixhdr.BeautyAuto.enqueuePaths(a, one); } catch (Throwable ignored) { }
+                        }
                     }
                 } catch (Throwable t) {
                     finishProgress("失败：" + t.getMessage());

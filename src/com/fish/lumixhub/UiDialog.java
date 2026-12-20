@@ -42,6 +42,55 @@ public final class UiDialog {
         confirm(a, title, msg, "知道了", null, null, null);
     }
 
+    /**
+     * 帮助弹窗：与 {@link #info} 同风格，但正文包在限高 ScrollView 里（最高约屏高 60%），
+     * 长说明不会顶出屏幕。给「?」按钮和页面级帮助用。
+     */
+    public static void help(Activity a, String title, String msg) {
+        if (!usable(a)) return;
+        final Dialog d = new Dialog(a);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout box = Ui.vbox(a);
+        box.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGH, Ui.R_XL));
+        int p = Ui.dp(a, Ui.S6);
+        box.setPadding(p, p, p, Ui.dp(a, Ui.S5));
+
+        if (title != null && title.length() > 0) {
+            box.addView(Ui.text(a, title, 18, M3.ON_SURFACE, true), new LinearLayout.LayoutParams(-1, -2));
+        }
+        if (msg != null && msg.length() > 0) {
+            TextView m = Ui.text(a, msg, 14, M3.ON_SURFACE_VARIANT, false);
+            m.setLineSpacing(Ui.dp(a, 3), 1f);
+            int maxH = (int) (a.getResources().getDisplayMetrics().heightPixels * 0.6f);
+            MaxScrollView sv = new MaxScrollView(a, maxH);
+            sv.setVerticalScrollBarEnabled(false);
+            sv.addView(m, new ScrollView.LayoutParams(-1, -2));
+            box.addView(sv, Ui.lpMargin(a, -1, -2, 0,
+                    title == null || title.isEmpty() ? 0 : Ui.S3, 0, 0));
+        }
+
+        LinearLayout row = new LinearLayout(a);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        TextView pos = Ui.button(a, "知道了", Ui.BTN_PRIMARY, new View.OnClickListener() {
+            @Override public void onClick(View v) { d.dismiss(); }
+        });
+        row.addView(pos, new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));
+        box.addView(row, Ui.lpMargin(a, -1, -2, 0, Ui.S5, 0, 0));
+
+        showCentered(a, d, box);
+    }
+
+    /** 限高 ScrollView：内容不足时按内容高，超过 maxH 才滚动。 */
+    private static final class MaxScrollView extends ScrollView {
+        private final int maxH;
+        MaxScrollView(Context c, int maxH) { super(c); this.maxH = maxH; }
+        @Override protected void onMeasure(int wSpec, int hSpec) {
+            super.onMeasure(wSpec, View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
+        }
+    }
+
     /** 确认框：正/负按钮可为空（为空则不显示）。 */
     public static void confirm(Activity a, String title, String msg,
                                String posText, final Runnable onPos,

@@ -2,6 +2,7 @@ package com.fish.lumixhub;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.graphics.PointF;
 import android.graphics.drawable.Drawable;
@@ -13,12 +14,30 @@ import android.widget.ImageView;
 /** 支持双指缩放、单指平移、双击放大/适应、按钮缩放的图片视图，并能把屏幕坐标反算成图片归一化坐标。 */
 public final class ZoomImageView extends ImageView {
 
+    /** 缩放倍率变化回调（缩放百分比读数用）。 */
+    public interface ZoomListener { void onZoom(float zoom); }
+
     public interface TapListener {
         void onDown(float nx, float ny);
         void onTap(float nx, float ny);
         void onDrag(float nx, float ny);
         /** 手指抬起 / 取消（无论是否落在图片范围内都会回调）。 */
         void onRelease();
+    }
+
+    /**
+     * 叠加层：在图片之上画蒙版的中心点 / 环 / 手柄。
+     *
+     * <p>只读矩阵、不动位图：画在视图坐标里，跟着手指走，不必等下一帧渲染。</p>
+     */
+    public interface Overlay {
+        /**
+         * @param c  画布（视图坐标）
+         * @param m  图片像素坐标 -> 视图坐标的矩阵（只读，不要改）
+         * @param iw 当前位图宽（px）
+         * @param ih 当前位图高（px）
+         */
+        void draw(Canvas c, Matrix m, int iw, int ih);
     }
 
     private static final float MAX_ZOOM = 6f;
@@ -30,7 +49,11 @@ public final class ZoomImageView extends ImageView {
     private final ScaleGestureDetector scaleDetector;
     private final GestureDetector gestureDetector;
     private TapListener tapListener;
+    private ZoomListener zoomListener;
+    private Overlay overlay;
     private boolean panEnabled = true;
+    /** 蒙版页关掉双击放大：单指永远归蒙版，不让「双击一下」把画面放大打乱手势。 */
+    private boolean doubleTapEnabled = true;
     private float lastX, lastY;
     private float zoom = 1f;
 
@@ -46,6 +69,7 @@ public final class ZoomImageView extends ImageView {
                 matrix.postScale(factor, factor, d.getFocusX(), d.getFocusY());
                 clamp();
                 setImageMatrix(matrix);
+                notifyZoom();
                 return true;
             }
             @Override public boolean onScaleBegin(ScaleGestureDetector d) {
@@ -54,6 +78,7 @@ public final class ZoomImageView extends ImageView {
         });
         gestureDetector = new GestureDetector(c, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDoubleTap(MotionEvent e) {
+                if (!doubleTapEnabled) return true;
                 // 双击：未放大 → 以双击点为中心放大；已放大 → 回到适应
                 if (zoom > 1.05f) resetZoom();
                 else zoomAt(e.getX(), e.getY(), DOUBLE_TAP_ZOOM);
@@ -63,11 +88,37 @@ public final class ZoomImageView extends ImageView {
     }
 
     public void setTapListener(TapListener l) { tapListener = l; }
+    public void setZoomListener(ZoomListener l) { zoomListener = l; }
+
+    private void notifyZoom() {
+        try { if (zoomListener != null) zoomListener.onZoom(zoom); } catch (Throwable ignored) { }
+    }
     public void setPanEnabled(boolean on) { panEnabled = on; }
+    public void setDoubleTapEnabled(boolean on) { doubleTapEnabled = on; }
+    public void setOverlay(Overlay o) { overlay = o; invalidate(); }
     public float zoom() { return zoom; }
+
+    /** 图片像素 -> 视图像素的缩放系数（把 22dp 的触摸容差换算成图片像素用）。 */
+    public float imageScale() {
+        matrix.getValues(vals);
+        float s = Math.abs(vals[Matrix.MSCALE_X]);
+        return s < 0.0001f ? 1f : s;
+    }
+
+    @Override protected void onDraw(Canvas c) {
+        super.onDraw(c);
+        if (overlay == null) return;
+        Drawable d = getDrawable();
+        if (d == null) return;
+        int iw = d.getIntrinsicWidth(), ih = d.getIntrinsicHeight();
+        if (iw <= 0 || ih <= 0) return;
+        try { overlay.draw(c, matrix, iw, ih); } catch (Throwable ignored) { }
+    }
 
     @Override public void setImageBitmap(Bitmap bm) {
         super.setImageBitmap(bm);
+        // 换一张全新的图：复位到「适应」。同样同步做，别让新图先按旧矩阵画一帧
+        if (getWidth() > 0 && getHeight() > 0) { resetZoom(); return; }
         post(new Runnable() { @Override public void run() { resetZoom(); } });
     }
 
@@ -75,32 +126,60 @@ public final class ZoomImageView extends ImageView {
      * 换预览位图但保留用户的缩放 / 平移。
      *
      * <p>编辑时每次调参数渲染都会换一张位图，旧实现每换一次就 resetZoom() 回到「适应」，
-     * 表现就是「怎么放大都会弹回去 / 放大不了」。这里：位图尺寸没变（普通参数渲染）时
-     * 矩阵原样保留；尺寸变了（旋转 / 裁剪 / 反挤压）时按原倍率与视野中心恢复。</p>
+     * 表现就是「怎么放大都会弹回去 / 放大不了」。现在分两种情况：</p>
+     *
+     * <ul>
+     *   <li><b>同比例换图</b>（曲线 / 蒙版拖动中的实时帧 800px ↔ 松手后的全分辨率帧、
+     *       普通参数渲染）：直接按新旧尺寸把矩阵折算过去，<b>屏幕上的矩形一个像素都不动</b>，
+     *       不复位、不重算、不跨帧。</li>
+     *   <li><b>比例真的变了</b>（旋转 / 裁剪 / 反挤压）：按原倍率与视野中心恢复。</li>
+     * </ul>
+     *
+     * <p>★ 为什么必须同步改矩阵：位图一换上去 ImageView 就 invalidate 了，而曲线拖动是 touch
+     * 事件、在 Choreographer 的 INPUT 阶段进来，<b>同一帧的 TRAVERSAL 就会把「新位图 + 旧矩阵」
+     * 画出去</b>；旧实现把矩阵修正 post 到下一条消息，于是每换一次尺寸左图就缩放一下 ——
+     * 这就是「调节曲线时左图反复缩放」。</p>
      */
     public void setImageBitmapKeepZoom(final Bitmap bm) {
         if (bm == null) { super.setImageBitmap(null); return; }
         Drawable old = getDrawable();
         int ow = old == null ? 0 : old.getIntrinsicWidth();
         int oh = old == null ? 0 : old.getIntrinsicHeight();
+        int nw = bm.getWidth(), nh = bm.getHeight();
         final float prevZoom = zoom;
+        final boolean laidOut = getWidth() > 0 && getHeight() > 0;
         PointF center = null;
-        if (ow > 0 && oh > 0 && getWidth() > 0 && getHeight() > 0) {
+        if (ow > 0 && oh > 0 && laidOut) {
             center = mapPoint(getWidth() * 0.5f, getHeight() * 0.5f);
         }
-        final boolean sameSize = (ow == bm.getWidth() && oh == bm.getHeight());
         super.setImageBitmap(bm);
-        if (sameSize && prevZoom > 1.01f) {
-            return;                      // 尺寸没变：缩放与平移原样保留
-        }
-        final PointF c = center;
-        post(new Runnable() {
-            @Override public void run() {
-                if (prevZoom <= 1.01f || c == null) { resetZoom(); return; }
-                resetZoom();
-                restoreZoom(c.x, c.y, prevZoom);
+
+        // 同比例：屏幕矩形保持一模一样（preScale 把新位图坐标折回旧位图坐标，再走原矩阵）
+        if (ow > 0 && oh > 0 && nw > 0 && nh > 0 && laidOut) {
+            float arOld = ow / (float) oh, arNew = nw / (float) nh;
+            if (Math.abs(arOld - arNew) <= arOld * 0.02f) {
+                matrix.preScale(ow / (float) nw, oh / (float) nh);
+                setImageMatrix(matrix);
+                return;
             }
-        });
+        }
+
+        final PointF c = center;
+        if (!laidOut) {
+            // 视图还没量出尺寸：只能等布局后再复位
+            post(new Runnable() {
+                @Override public void run() {
+                    if (prevZoom <= 1.01f || c == null) { resetZoom(); return; }
+                    resetZoom();
+                    restoreZoom(c.x, c.y, prevZoom);
+                }
+            });
+            return;
+        }
+        // 比例变了（旋转 / 裁剪 / 反挤压）：同样同步恢复，不留「新位图 + 旧矩阵」的那一帧
+        if (prevZoom <= 1.01f || c == null) { resetZoom(); return; }
+        resetZoom();
+        restoreZoom(c.x, c.y, prevZoom);
     }
 
     public void resetZoom() {
@@ -125,6 +204,7 @@ public final class ZoomImageView extends ImageView {
         matrix.set(base);
         zoom = 1f;
         setImageMatrix(matrix);
+        notifyZoom();
     }
 
     public void zoomBy(float factor) {
@@ -140,6 +220,7 @@ public final class ZoomImageView extends ImageView {
         matrix.postScale(factor, factor, fx, fy);
         clamp();
         setImageMatrix(matrix);
+        notifyZoom();
     }
 
     public void setZoom(float z) {
@@ -161,6 +242,7 @@ public final class ZoomImageView extends ImageView {
         matrix.postTranslate(vw * 0.5f - p[0], vh * 0.5f - p[1]);
         clamp();
         setImageMatrix(matrix);
+        notifyZoom();
     }
 
     private void clamp() {
@@ -200,6 +282,12 @@ public final class ZoomImageView extends ImageView {
     @Override public boolean onTouchEvent(MotionEvent e) {
         gestureDetector.onTouchEvent(e);
         scaleDetector.onTouchEvent(e);
+        if (e.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) {
+            // 第二根手指落下：正在进行的单指手势立刻收尾，之后的双指缩放不再驱动蒙版
+            if (tapListener != null) tapListener.onRelease();
+            lastX = e.getX(); lastY = e.getY();
+            return true;
+        }
         if (scaleDetector.isInProgress()) {
             lastX = e.getX(); lastY = e.getY();
             return true;

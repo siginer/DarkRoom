@@ -165,8 +165,8 @@ public final class QrScanPage {
             @Override public void onClick(View v) {
                 UiDialog.info(a, "扫码连接 · 说明",
                         "1. 相机：MENU › Wi-Fi › Wi-Fi 功能 › 新连接 › 用智能手机控制（Remote Shooting & View）。\n"
-                      + "2. 相机屏幕会显示 SSID、密码和二维码；按 MENU/SET 可放大二维码。\n"
-                      + "3. 把二维码放进取景框里，识别成功后 App 会自动填入 SSID/密码并连接热点。\n\n"
+                      + "2. 相机屏幕会显示 SSID、密码与二维码；按 MENU/SET 可放大二维码。\n"
+                      + "3. 将二维码置于取景框内，识别成功后应用会自动填入 SSID/密码并连接热点。\n\n"
                       + "G100D / S5 这类没有 Lab 蓝牙服务的机型，用这个方式最快。");
             }
         });
@@ -208,7 +208,7 @@ public final class QrScanPage {
         LinearLayout center = Ui.vbox(a);
         center.setGravity(Gravity.CENTER);
         center.addView(previewHolder, new LinearLayout.LayoutParams(initW, initH));
-        TextView tip = Ui.caption(a, "把相机屏幕上的二维码放进框内");
+        TextView tip = Ui.caption(a, "将相机屏幕上的二维码置于取景框内");
         tip.setGravity(Gravity.CENTER);
         center.addView(tip, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
         stage.addView(center, new FrameLayout.LayoutParams(-1, -1));
@@ -489,7 +489,7 @@ public final class QrScanPage {
             openCamera();
         } else {
             requestCamera();
-            showPerm(true, "相机权限还没拿到，授权后才能扫码；也可以先用「从相册选二维码」。");
+            showPerm(true, "尚未获得相机权限，授权后才能扫码；也可先使用「从相册选二维码」。");
             setStatus("请允许相机权限后再扫码");
         }
     }
@@ -609,7 +609,7 @@ public final class QrScanPage {
                             session = s;
                             try {
                                 s.setRepeatingRequest(b.build(), null, ui);
-                                setStatus("把相机屏幕上的二维码放进框内");
+                                setStatus("将相机屏幕上的二维码置于取景框内");
                             } catch (Throwable t) {
                                 setStatus("预览启动失败：" + t.getMessage());
                             }

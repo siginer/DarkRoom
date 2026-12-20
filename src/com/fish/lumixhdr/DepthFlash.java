@@ -120,12 +120,126 @@ public final class DepthFlash {
     }
 
     /**
-     * 跑一次深度估计。
+     * 跑一次深度估计（增益场用）。
+     *
+     * <p>输出与历史版本逐字节一致：推理 → 2%~98% 百分位归一化 → 3 次半径 10 盒式低通 → resize，
+     * 运算顺序与取值一步未改（后处理抽到 {@link #gainBranch}，逻辑逐行照搬）。
+     * 法线要用的那份轻度低通深度见 {@link #depthForNormals}；两份一次取齐见 {@link #depthPair}。
+     *
      * @return 长度 outW*outH 的归一化逆深度（0=远 1=近）；失败返回 null
      */
     public static float[] depth(Context ctx, Bitmap bmp, int outW, int outH) {
         if (ctx == null || bmp == null || outW < 16 || outH < 16) return null;
         if (!ensure(ctx)) return null;
+        // 这里【每次都重新推理】，不读缓存 —— 保证返回值与改动前完全一致。
+        // 推理出的归一化结果会写进缓存，供随后同一张图的 depthForNormals/depthPair 复用，不重复跑模型。
+        float[] raw = inferNormalized(ctx, bmp);
+        if (raw == null) return null;
+        rememberRaw(bmp, raw);
+        return gainBranch(raw, outW, outH);
+    }
+
+    /**
+     * 跑一次深度估计（法线用）：同一模型、同一 SIDE=700、同一 2%~98% 百分位归一化，
+     * 但【不做】3 次半径 10 的盒式强低通，改为轻度低通 + 边缘保持（双边），再 resize。
+     * 参数取值理由见 {@link #normalBranch}。
+     *
+     * <p>单独调用也不会重复推理：最近一次推理若用的就是这张 Bitmap（实例 + 尺寸 + generationId 都一致），
+     * 直接复用其归一化结果、只补跑后处理；否则才推理一次并刷新缓存。
+     *
+     * @return 长度 outW*outH 的归一化逆深度（0=远 1=近）；失败返回 null
+     */
+    public static float[] depthForNormals(Context ctx, Bitmap bmp, int outW, int outH) {
+        if (ctx == null || bmp == null || outW < 16 || outH < 16) return null;
+        float[] raw = rawFor(ctx, bmp);
+        if (raw == null) return null;
+        return normalBranch(raw, outW, outH);
+    }
+
+    /**
+     * 一次推理同时拿到两份深度，供「3D 光影重绘」接线用（调用方不必跑两次模型）。
+     *
+     * @return {@link DepthPair}；失败返回 null
+     */
+    public static DepthPair depthPair(Context ctx, Bitmap bmp, int outW, int outH) {
+        if (ctx == null || bmp == null || outW < 16 || outH < 16) return null;
+        float[] raw = rawFor(ctx, bmp);
+        if (raw == null) return null;
+        return new DepthPair(gainBranch(raw, outW, outH), normalBranch(raw, outW, outH));
+    }
+
+    /** 一次推理得到的两份深度（长度都是 outW*outH）。 */
+    public static final class DepthPair {
+        /** 增益场用：强低通版本，与 {@link #depth} 的返回值逐字节一致 */
+        public final float[] gain;
+        /** 法线用：轻度低通 + 边缘保持版本 */
+        public final float[] normal;
+
+        DepthPair(float[] gain, float[] normal) {
+            this.gain = gain;
+            this.normal = normal;
+        }
+    }
+
+    /** 取归一化原始深度：命中缓存则复用（不重复推理），否则推理一次并写缓存。失败返回 null。 */
+    private static float[] rawFor(Context ctx, Bitmap bmp) {
+        float[] raw = cachedRaw(bmp);
+        if (raw != null) return raw;
+        if (!ensure(ctx)) return null;
+        raw = inferNormalized(ctx, bmp);
+        if (raw != null) rememberRaw(bmp, raw);
+        return raw;
+    }
+
+    // ---------- 最近一次推理结果的缓存（700x700 float，约 2MB；Bitmap 只持弱引用，不妨碍回收） ----------
+    private static final Object CACHE_LOCK = new Object();
+    private static java.lang.ref.WeakReference<Bitmap> cacheBmp;
+    private static int cacheGen = -1;
+    private static int cacheW, cacheH;
+    private static float[] cacheRaw;
+
+    private static void rememberRaw(Bitmap bmp, float[] raw) {
+        synchronized (CACHE_LOCK) {
+            cacheBmp = new java.lang.ref.WeakReference<Bitmap>(bmp);
+            cacheGen = genOf(bmp);
+            cacheW = bmp.getWidth();
+            cacheH = bmp.getHeight();
+            cacheRaw = raw;
+        }
+    }
+
+    /** 缓存里的数组是只读共享的（两条后处理分支都先 clone 再原地改），调用方不得写。 */
+    private static float[] cachedRaw(Bitmap bmp) {
+        synchronized (CACHE_LOCK) {
+            if (cacheRaw == null || cacheBmp == null) return null;
+            Bitmap b = cacheBmp.get();
+            if (b == null || b != bmp) return null;
+            if (bmp.getWidth() != cacheW || bmp.getHeight() != cacheH) return null;
+            if (genOf(bmp) != cacheGen) return null; // 像素被改过（画布/滤镜），必须重推
+            return cacheRaw;
+        }
+    }
+
+    /** 丢弃缓存的推理结果（换图/释放大图时调用，避免白占 2MB）。 */
+    public static void clearCache() {
+        synchronized (CACHE_LOCK) {
+            cacheBmp = null;
+            cacheGen = -1;
+            cacheW = 0;
+            cacheH = 0;
+            cacheRaw = null;
+        }
+    }
+
+    private static int genOf(Bitmap bmp) {
+        try { return bmp.getGenerationId(); } catch (Throwable t) { return -1; }
+    }
+
+    /**
+     * 推理 + 2%~98% 百分位归一化，得到 SIDE*SIDE 的归一化逆深度（0 远 1 近）。
+     * 一次推理的结果给两条后处理分支共用；失败返回 null。
+     */
+    private static float[] inferNormalized(Context ctx, Bitmap bmp) {
         Object tensor = null, result = null;
         try {
             Bitmap small = Bitmap.createScaledBitmap(bmp, SIDE, SIDE, true);
@@ -166,14 +280,7 @@ public final class DepthFlash {
             float span = Math.max(1e-6f, hi - lo);
             for (int i = 0; i < n; i++) raw[i] = Math.max(0f, Math.min(1f, (raw[i] - lo) / span));
 
-            // 强低通：只保留大尺度远近。
-            // v33：原来半径 6×2 一次，700px 图上只相当于 0.86% —— 不足以压掉
-            // 8bit 量化台阶，结果背景压暗会出现等高线状"阶梯"。改成 10×3。
-            lowPass(raw, SIDE, SIDE, 10);
-            lowPass(raw, SIDE, SIDE, 10);
-            lowPass(raw, SIDE, SIDE, 10);
-
-            return resize(raw, SIDE, SIDE, outW, outH);
+            return raw;
         } catch (Throwable t) {
             Throwable cause = t;
             if (t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null) cause = t.getCause();
@@ -183,6 +290,101 @@ public final class DepthFlash {
             try { if (result != null) mClose.invoke(result); } catch (Throwable ignored) { }
             try { if (tensor != null) tensor.getClass().getMethod("close").invoke(tensor); } catch (Throwable ignored) { }
         }
+    }
+
+    // ---------- 两条后处理分支（共用同一份归一化原始深度） ----------
+
+    /**
+     * 增益场分支：3 次半径 10 盒式低通 + resize。逻辑与历史版本逐行一致，
+     * {@link #depth} 的返回值全靠它保持不变 —— 改这里等于改历史调参结果，不要动。
+     *
+     * <p>输入先 clone 再原地低通：这样同一份 raw 能同时喂给法线分支，两边互不污染。
+     * clone 不改变任何数值，输出与"直接对 raw 原地低通"逐位相同。
+     */
+    private static float[] gainBranch(float[] raw, int outW, int outH) {
+        float[] a = raw.clone();
+        // 强低通：只保留大尺度远近。
+        // v33：原来半径 6×2 一次，700px 图上只相当于 0.86% —— 不足以压掉
+        // 8bit 量化台阶，结果背景压暗会出现等高线状"阶梯"。改成 10×3。
+        lowPass(a, SIDE, SIDE, 10);
+        lowPass(a, SIDE, SIDE, 10);
+        lowPass(a, SIDE, SIDE, 10);
+        return resize(a, SIDE, SIDE, outW, outH);
+    }
+
+    /**
+     * 法线分支：轻度低通 + 边缘保持（双边）+ resize，供求法线（n = normalize(-∂z/∂x·k, -∂z/∂y·k, 1)）用。
+     *
+     * <p>为什么不能复用增益场那份：3 次半径 10 的盒式低通等效 σ≈10.5px、支撑约 ±30px
+     * （占 700px 的 4.3%），人物/背景的深度台阶会被摊成 ±30px 的缓坡。求梯度时缓坡两端
+     * 梯度反号，法线在人物轮廓处翻转 —— 这正是"细节被抹平、轮廓处法线翻转"的来源。
+     *
+     * <p>参数取值理由（都在 SIDE=700 的归一化逆深度上，0 远 1 近）：
+     * <ul>
+     *   <li>轻度低通 = 盒式半径 2（5×5）一次：8bit 量化台阶是 1/255≈0.0039，5×5 平均把单像素
+     *       台阶摊成约 1/25 的斜坡，2~3px 差分跨度上的台阶噪声降到 ~0.0006 量级，足以压掉
+     *       "假光照条纹"；而 5px 只占 700px 的 0.7%，≥10px 的结构（发丝束、栏杆、五官起伏）基本保留。</li>
+     *   <li>双边半径 3（7×7）、σs=2.0：窗口边缘的空间权重仍有 exp(-9/8)≈0.32，窗口内权重连续、
+     *       无截断振铃；7px 覆盖约 1% 宽度，能抹平树冠/叶缝那类 2~4px 的碎纹理高频（DA2 在
+     *       这类纹理上估出的高频是噪声，见类注释），又不会把轮廓抹宽。</li>
+     *   <li>范围核 σr=0.06（有理式 1/(1+(Δ/σr)²)，省掉 exp）：平坦区残余噪声 <0.01，σr 是它的
+     *       6 倍以上 → 平坦区被充分平均；人物/背景的归一化落差通常 ≥0.15（现有 buildGain 的
+     *       梯度守卫把单像素 Δ≥0.2 视作硬边），Δ=0.15 时权重只剩 1/(1+6.25)≈0.14、Δ=0.3 时
+     *       ≈0.04 —— 跨轮廓几乎不混色，台阶不被摊平。σr 再小平坦区压不住（法线细碎抖动），
+     *       再大就退化成普通低通、轮廓重新被抹。</li>
+     * </ul>
+     * <p>代价：700×700×49≈2.4e7 次加权，纯 Java 约 0.1~0.3s，只在换图时跑一次。
+     * <p>注意：边缘保持后轮廓处的深度梯度仍然很大且集中在 1~2px 内，法线在那里会陡变，
+     * 合成端仍需保留梯度守卫（方案 §4.3），否则会劈出白描边。
+     */
+    private static float[] normalBranch(float[] raw, int outW, int outH) {
+        float[] a = raw.clone();
+        lowPass(a, SIDE, SIDE, 2);
+        float[] b = bilateral(a, SIDE, SIDE, 3, 2.0f, 0.06f);
+        return resize(b, SIDE, SIDE, outW, outH);
+    }
+
+    /**
+     * 双边滤波（范围核用有理式 1/(1+(Δ/σr)²)，等价于高斯范围核的廉价近似，省掉 2.4e7 次 exp）。
+     * 越界按"夹取到边缘"处理（等价于边缘复制），与 lowPass 的截断窗口口径一致，不引入黑边。
+     * 中心点权重恒为 1，wsum 不会为 0。
+     */
+    private static float[] bilateral(float[] src, int w, int h, int radius, float sigmaS, float sigmaR) {
+        final int side = 2 * radius + 1;
+        // 空间权重只和偏移有关，先算成表
+        float[] ws = new float[side * side];
+        final float inv2s2 = 1f / (2f * sigmaS * sigmaS);
+        for (int dy = -radius; dy <= radius; dy++) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                ws[(dy + radius) * side + (dx + radius)] =
+                        (float) Math.exp(-(dx * dx + dy * dy) * inv2s2);
+            }
+        }
+        final float invR2 = 1f / (sigmaR * sigmaR);
+        float[] out = new float[w * h];
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                final float c = src[y * w + x];
+                float sum = 0f, wsum = 0f;
+                for (int dy = -radius; dy <= radius; dy++) {
+                    int yy = y + dy;
+                    if (yy < 0) yy = 0; else if (yy > h - 1) yy = h - 1;
+                    final int row = yy * w;
+                    final int wrow = (dy + radius) * side + radius;
+                    for (int dx = -radius; dx <= radius; dx++) {
+                        int xx = x + dx;
+                        if (xx < 0) xx = 0; else if (xx > w - 1) xx = w - 1;
+                        final float v = src[row + xx];
+                        final float d = v - c;
+                        final float wgt = ws[wrow + dx] / (1f + d * d * invR2);
+                        sum += v * wgt;
+                        wsum += wgt;
+                    }
+                }
+                out[y * w + x] = sum / wsum;
+            }
+        }
+        return out;
     }
 
     /**

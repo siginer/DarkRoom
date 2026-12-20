@@ -12,6 +12,8 @@ public final class AppSettings {
     private static final String K_REMOTE_BG = "remote_bg_keys";
     private static final String K_AUTO_TRANSFER = "auto_transfer";
     private static final String K_DIAG_LOG = "diag_log";
+    private static final String K_REMEMBER = "remember_device";
+    private static final String K_WIFI_AUTO = "wifi_auto_join";
 
     private static SharedPreferences sp;
 
@@ -54,4 +56,12 @@ public final class AppSettings {
     /** 诊断日志：默认关闭；排查问题时在「设置 → 诊断」开启（写 diag.log + 显示页内日志）。 */
     public static boolean diagLog() { return get(K_DIAG_LOG, false); }
     public static void setDiagLog(boolean v) { put(K_DIAG_LOG, v); }
+
+    /** 无感连接：记住连过的相机，下次打开 App 自动重连（默认关闭）。 */
+    public static boolean rememberDevice() { return get(K_REMEMBER, false); }
+    public static void setRememberDevice(boolean v) { put(K_REMEMBER, v); }
+
+    /** 无感连接：把记住的相机热点加入系统 Wi-Fi 自动连接（默认关闭，需同时开启记住设备）。 */
+    public static boolean wifiAutoJoin() { return get(K_WIFI_AUTO, false); }
+    public static void setWifiAutoJoin(boolean v) { put(K_WIFI_AUTO, v); }
 }

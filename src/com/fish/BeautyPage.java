@@ -3,12 +3,15 @@ package com.fish;
 import android.app.Activity;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Matrix;
+import android.graphics.Paint;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.animation.DecelerateInterpolator;
@@ -36,8 +39,11 @@ import com.fish.lumixhdr.HdrState;
 import com.fish.lumixhdr.Makeup;
 import com.fish.lumixhdr.OutputStore;
 import com.fish.lumixhdr.Portrait;
+import com.fish.lumixhdr.Relight;
 import com.fish.lumixhdr.RunLog;
 import com.fish.lumixhdr.SlimFit;
+import com.fish.lumixhdr.SpotInpaint;
+import com.fish.lumixhub.ModelStore;
 
 /**
  * 「人像美化」独立页（v0.8）。
@@ -101,12 +107,12 @@ public final class BeautyPage {
             com.fish.lumixhdr.SkinTone.P_BRIGHT, com.fish.lumixhdr.SkinTone.P_SAT,
             com.fish.lumixhdr.SkinTone.P_SHADOW};
 
-    static final String[] TAB_NAMES = {"皮肤", "塑形", "肤色", "闪光模拟", "化妆", "调整"};
+    static final String[] TAB_NAMES = {"皮肤", "塑形", "肤色", "光影重构", "化妆", "调整"};
     static final String[] TAB_HINTS = {
             "",
             "",
             "",
-            "",
+            "拖方框里的光点定光位 · 强度参数与基础补光默认收起",
             "",
             "曝光 / 对比度 / 高光 / 阴影 / 饱和度 / 色温 · 对预览和「保存」出来的成片同时生效",
     };
@@ -136,6 +142,16 @@ public final class BeautyPage {
     static final int PRESET_P_MAKEUP = 16;
     /** 预设里闪光 7 项的起始列 */
     static final int PRESET_P_FLASH = 27;
+
+    /**
+     * v85：灯位预设（只改光位 X/Y，不动强度）。数值是 Relight.P_LX / P_LY：
+     * -100 = 画面最左 / 最上，+100 = 画面最右 / 最下。
+     */
+    static final String[] LIGHT_POS_NAMES = {"正面", "左上", "右上", "左侧", "右侧", "顶光", "底光"};
+    static final int[][] LIGHT_POS = {
+            {0, 0}, {-70, -70}, {70, -70}, {-100, 0}, {100, 0}, {0, -100}, {0, 100}};
+    /** v85：光位动了但 4 项强度全是 0（画面看不出任何变化）时，自动把主光强度抬到这个值 */
+    static final int LIGHT_AUTO_KEY = 50;
 
     /** 预览长边（任务书：缩略到长边 720） */
     private static final int PREVIEW_SIDE = 720;
@@ -167,6 +183,19 @@ public final class BeautyPage {
     private float panX, panY, previewBoxW, previewBoxH;
     /** v29：预览双指缩放（1=适应，最大 6x） */
     private float zoomScale = 1f;
+    /** 适应 / 填充：false = 适应（整张看得全），true = 填充（撑满画布，竖构图不再只占一半宽） */
+    private boolean fillMode;
+    private TextView fitPill;
+    /** 可拖动前后分屏：分隔线左侧是原图，右侧是效果 */
+    private boolean splitOn;
+    private boolean splitDragging;
+    private float splitFrac = 0.5f;
+    private FrameLayout splitClip;
+    private ImageView splitOrig;
+    private View splitLine;
+    private TextView splitPill;
+    /** 预览直方图：与编辑器同一套观感（调肤色 / 闪光时缺一个客观参考） */
+    private com.fish.lumixhub.HistogramView previewHistogram;
     /** 分组 Tab（Ui.Chip；窄屏横向滚动） */
     private Ui.Chip[] tabPills;
     private int curGroup = 0;
@@ -229,6 +258,38 @@ public final class BeautyPage {
     private final int[] adjParams = Adjust.defaults();
     private Ui.Slider[] adjBars = new Ui.Slider[Adjust.COUNT];
 
+    /** v83：「光影」参数（Relight.P_*，6 项），默认全 0 = 未启用（出图与改动前逐字节一致） */
+    private final int[] relightParams = Relight.defaults();
+    private Ui.Slider[] relightBars = new Ui.Slider[Relight.COUNT];
+    /** 光影强度参数区是否已展开：竖屏只留一个入口按钮，不占大块空间 */
+    private boolean relightOpen = false;
+    /** v85：光位触控板（方形，拖光点 = 灯移到哪边）；当前分组没建时为 null */
+    private LightPad lightPad;
+    /** v85：灯位预设芯片（只改光位 X/Y） */
+    private Ui.Chip[] lightPosPills;
+    /** v85：光位读数（方向 + 主光强度），程序设值时刷新 */
+    private TextView lightReadout;
+    /** v85：「基础补光」（原闪光模拟）是否已展开：默认收起，竖屏只留入口 */
+    private boolean flashOpen = false;
+
+    /** v84：AI 祛痘（SpotInpaint / MI-GAN）—— 独立开关，默认关；不持久化，每次进页面都从关开始 */
+    private boolean spotAiOn = false;
+    /** AI 祛痘强度 0..100（开关打开但强度 0 = 不处理） */
+    private int spotStrength = 0;
+    /** AI 祛痘参数区是否已展开：竖屏只留一个入口按钮，不占大块空间 */
+    private boolean spotOpen = false;
+    private Ui.SwitchRow spotSwitch;
+    private Ui.Slider spotBar;
+    private TextView spotStatus, spotDlBtn;
+    private ProgressBar spotProgress;
+    /** 模型下载中 / 请求取消（下载线程读，所以要 volatile） */
+    private volatile boolean spotDownloading = false;
+    private volatile boolean spotCancel = false;
+    /** 最近一次状态文案（卡片重建时接着显示） */
+    private String spotState = "";
+    /** 最近一次下载是否失败（失败文案要保留到用户重试） */
+    private boolean spotFailed = false;
+
     private File srcFile;
     /** v19.1：预览分辨率的人物几何（身体塑形预览用） */
     private com.fish.lumixhdr.BodySlim.Geo prevBodyGeo;
@@ -248,6 +309,8 @@ public final class BeautyPage {
     private com.fish.lumixhdr.BodyPose.Result prevBodyPose;
     /** v22：预览分辨率深度图缓存（深度闪光预览用） */
     private float[] prevDepth;
+    /** v83：预览分辨率的法线用深度（光影预览用，与 prevDepth 一次推理同时拿到） */
+    private float[] prevDepthN;
     /** 预览分辨率（长边 720、已按 EXIF 摆正） */
     private int prevW, prevH;
     private byte[] prevR, prevG, prevB;
@@ -269,6 +332,8 @@ public final class BeautyPage {
     private volatile boolean saving = false;
     private boolean previewBusy = false;
     private boolean previewPending = false;
+    /** 用户是否真正动过参数：没动过就不写 KEY_*，免得打开页面把「自动美化」存好的参数冲成全 0。 */
+    private boolean userEdited = false;
     private final Runnable debounce = new Runnable() {
         @Override public void run() { startPreviewNow(); }
     };
@@ -276,28 +341,31 @@ public final class BeautyPage {
     private BeautyPage(Activity act) {
         a = act;
         den = act.getResources().getDisplayMetrics().density;
-        // 打开即套用「当前参数」：优先读上次持久化的值（自动美化也用同一份），没有就用出厂默认
-        int[] def = BeautyEngine.defaultParams();
-        System.arraycopy(def, 0, values, 0, P_COUNT);
-        int[] df = BeautyEngine.defaultFlash();
-        System.arraycopy(df, 0, flashParams, 0, flashParams.length);
-        int[] dt = com.fish.lumixhdr.SkinTone.preset(0);
-        System.arraycopy(dt, 0, toneParams, 0, toneParams.length);
+        // 打开即「无效果」：滑杆全 0、参数全中性、预设条高亮「无效果」、预览显示原图。
+        // 刻意不读上次的参数（KEY_VALS / KEY_FLASH / KEY_TONE / KEY_MAKEUP / adj_vals / relight_vals），
+        // 也不拿出厂默认当初值 —— 出厂值是「重置」和预设点选时才用的。
+        // 「自动美化」（BeautyAuto）读的仍是同一份 KEY_*；本页在用户真正调整前不写盘，见 persistCurrent()。
+        for (int i = 0; i < P_COUNT; i++) values[i] = 0;
+        for (int i = 0; i < adjParams.length; i++) adjParams[i] = 0;
+        for (int i = 0; i < flashParams.length; i++) flashParams[i] = 0;
+        for (int i = 0; i < toneParams.length; i++) toneParams[i] = 0;
+        for (int i = 0; i < relightParams.length; i++) relightParams[i] = 0;
         int[] dm = Makeup.defaults();
-        System.arraycopy(dm, 0, makeupParams, 0, makeupParams.length);
+        for (int i = 0; i < makeupParams.length; i++) makeupParams[i] = i < dm.length ? dm[i] : 0;
+        tonePreset = 0;
+        selectedPreset = NO_EFFECT_PRESET;
+        selectedUser = -1;
+        flashPresetSel = 0;   // 闪光落在「关闭」预设
+        spotAiOn = false;
+        spotStrength = 0;
         try {
             android.content.SharedPreferences sp = act.getSharedPreferences(
                     BeautyAuto.PREF, Activity.MODE_PRIVATE);
             autoEnabled = sp.getBoolean(BeautyAuto.KEY_AUTO, false);
-        try { autoSaveOn = BeautyAuto.getAutoSave(a); } catch (Throwable ignored) { }
-        try { delOriginalOn = BeautyAuto.getDeleteOriginal(a); } catch (Throwable ignored) { }
-        try { hdrBeautyOn = BeautyAuto.getHdrBeauty(a); } catch (Throwable ignored) { }
-            copyInto(jsonArr(sp.getString(BeautyAuto.KEY_VALS, null)), values);
-            copyInto(jsonArr(sp.getString(BeautyAuto.KEY_FLASH, null)), flashParams);
-            copyInto(jsonArr(sp.getString(BeautyAuto.KEY_TONE, null)), toneParams);
-            copyInto(jsonArr(sp.getString(BeautyAuto.KEY_MAKEUP, null)), makeupParams);
-            copyInto(jsonArr(sp.getString("adj_vals", null)), adjParams);
-        sanitizeMakeup();
+            try { autoSaveOn = BeautyAuto.getAutoSave(a); } catch (Throwable ignored) { }
+            try { delOriginalOn = BeautyAuto.getDeleteOriginal(a); } catch (Throwable ignored) { }
+            try { hdrBeautyOn = BeautyAuto.getHdrBeauty(a); } catch (Throwable ignored) { }
+            sanitizeMakeup();
         } catch (Throwable ignored) { }
     }
 
@@ -475,35 +543,23 @@ public final class BeautyPage {
 
     // ================= 布局 =================
 
-    // v81 布局（风格 B · 纯黑专业工作台）：
-    //   宽屏（≥720dp）：Ui.panes 左右双栏 —— 左侧纯黑预览画布占满，右侧参数列
-    //                    （自动化状态 → 功能模块芯片 → 参数区 → 预设条 → 操作条）。
-    //   窄屏：上下布局 —— 预览画布（30% 屏高）→ 分隔线 → 参数区 → 底部操作条。
+    // 布局（风格 B · 纯黑专业工作台）：
+    //   横屏（Ui.sideMode：横向且 ≥600dp）：Ui.workbench 左右双栏 —— 左侧纯黑预览画布吃剩余宽度，
+    //                    右栏固定 Ui.rightColumnWidth（30%，夹 320–420dp），内容为
+    //                    功能模块芯片 → 参数区 → 预设条 → 操作条；
+    //                    自动化状态条与批量设置挪到顶栏下面（不再占右栏顶部）。
+    //   竖屏：上下布局 —— 预览画布（30% 屏高）→ 分隔线 → 参数区 → 底部操作条。
     // 一次只显示一个分组的参数；预设条单行横向滚动，不换行堆高。
 
-    /** 宽屏左右分栏时左栏（预览）占比。 */
-    private static final float PANE_LEFT = 0.56f;
-
     /**
-     * 是否用左右分栏。
+     * 是否用左右分栏：与其它「画面 + 控制」页统一走 {@link Ui#sideMode}（横屏且 ≥600dp）。
      *
      * <p>★ 不能只看 {@code Ui.wide()}：这台平板竖屏就有 800dp，wide 为真，但分栏后右栏只剩
-     * 约 330dp ——「自动化」三个按钮、标签行、预设条和底部操作条都会被右边缘切掉
-     * （实机截图确认）。必须同时满足「横向」才分栏，竖屏一律上下堆叠。</p>
+     * 约 330dp —— 标签行、预设条和底部操作条都会被右边缘切掉（实机截图确认）。
+     * 必须同时满足「横向」才分栏，竖屏一律上下堆叠。</p>
      */
     private boolean twoPane() {
-        // 右栏至少要 300dp 才放得下底栏按钮：窗口宽 < 700dp 时不分栏（折叠屏/小设备横屏走上下堆叠）
-        if (Ui.screenWidthDp(a) < 700) return false;
-        try {
-            int o = a.getResources().getConfiguration().orientation;
-            if (o == android.content.res.Configuration.ORIENTATION_PORTRAIT) return false;
-            if (o == android.content.res.Configuration.ORIENTATION_LANDSCAPE) return Ui.wide(a);
-        } catch (Throwable ignored) { }
-        try {
-            return Ui.wide(a) && Ui.screenWidthPx(a) > Ui.screenHeightPx(a);
-        } catch (Throwable t) {
-            return false;
-        }
+        return Ui.sideMode(a);
     }
 
     private void build() {
@@ -538,10 +594,21 @@ public final class BeautyPage {
         barView = bar.view;
         col.addView(barView, new LinearLayout.LayoutParams(-1, -2));
 
-        // 2) 参数列：自动化状态条（紧凑一行）→ 批量设置（默认收起）→ 功能模块切换 → 参数区 → 预设条
+        final boolean side = twoPane();
+
+        // 横屏：自动化状态条 + 批量设置挪到顶栏下面，右栏顶部只留分组标签
+        // （原来这张卡展开后约 150px，横屏也照占右栏）。
+        if (side) {
+            col.addView(buildBatchBar(), Ui.lp(-1, Ui.dp(a, Ui.TOUCH)));
+            col.addView(buildBatchSettings(), Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        }
+
+        // 2) 参数列：功能模块切换 → 参数区 → 预设条
         LinearLayout paramCol = Ui.vbox(a);
-        paramCol.addView(buildBatchBar(), Ui.lp(-1, Ui.dp(a, Ui.TOUCH)));
-        paramCol.addView(buildBatchSettings(), Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        if (!side) {
+            paramCol.addView(buildBatchBar(), Ui.lp(-1, Ui.dp(a, Ui.TOUCH)));
+            paramCol.addView(buildBatchSettings(), Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        }
         paramCol.addView(buildTabs(), Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
 
         ScrollView sc = new ScrollView(a);
@@ -562,14 +629,11 @@ public final class BeautyPage {
         // 4) 操作条：宽屏放右侧栏底部，窄屏放屏幕底部
         View action = buildActionBar();
 
-        if (twoPane()) {
+        if (side) {
             paramCol.addView(action, Ui.lp(-1, -2));
-            LinearLayout left = Ui.vbox(a);
-            left.addView(pv, Ui.lpWeight(-1, 0, 1f));
-            LinearLayout panes = Ui.panes(a, left, paramCol, PANE_LEFT);
-            fillHeight(left);
-            fillHeight(paramCol);
-            col.addView(panes, Ui.lpWeight(-1, 0, 1f));
+            // 右栏宽度与专业调色 / HDR / 取景 / 灯光统一（窗口宽 30%，夹 320–420dp），
+            // 相邻两个修图页的画布大小不再跳变。
+            col.addView(Ui.workbench(a, pv, paramCol), Ui.lpWeight(-1, 0, 1f));
         } else {
             final int screenH = Ui.screenHeightPx(a);
             final int previewH = Math.max(Ui.dp(a, 200), (int) (screenH * 0.30f));
@@ -710,6 +774,21 @@ public final class BeautyPage {
         pv.addView(preview, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // 可拖动前后分屏：裁切容器的宽度 = 分隔线位置，里面的原图视图保持整幅画布尺寸
+        // 并跟着平移 / 缩放，所以分隔线两侧的像素严格对齐（左原图、右效果）。
+        splitClip = new FrameLayout(a);
+        splitClip.setVisibility(View.GONE);
+        splitOrig = new ImageView(a);
+        splitOrig.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        splitClip.addView(splitOrig, new FrameLayout.LayoutParams(-1, -1));
+        pv.addView(splitClip, new FrameLayout.LayoutParams(0, -1, Gravity.START));
+
+        splitLine = new View(a);
+        splitLine.setBackgroundColor(M3.ON_SURFACE);
+        splitLine.setVisibility(View.GONE);
+        pv.addView(splitLine, new FrameLayout.LayoutParams(
+                Math.max(1, Ui.dp(a, 2)), -1, Gravity.START));
+
         pv.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override public void onLayoutChange(View v, int l, int t, int r, int b,
                                                  int ol, int ot, int orr, int ob) {
@@ -717,6 +796,7 @@ public final class BeautyPage {
                 previewBoxH = b - t;
                 clampPan();
                 applyPreviewPan();
+                applySplitLayout();
             }
         });
         final android.view.GestureDetector gd = new android.view.GestureDetector(a,
@@ -768,6 +848,25 @@ public final class BeautyPage {
                 });
         pv.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, android.view.MotionEvent e) {
+                // 分屏开着时，落在分隔线附近的那一下是拖分隔线，不交给平移 / 缩放
+                if (splitOn) {
+                    int act = e.getActionMasked();
+                    if (act == android.view.MotionEvent.ACTION_DOWN) {
+                        splitDragging = Math.abs(e.getX() - splitFrac * previewBoxW) <= Ui.dp(a, 28);
+                    } else if (act == android.view.MotionEvent.ACTION_UP
+                            || act == android.view.MotionEvent.ACTION_CANCEL) {
+                        splitDragging = false;
+                    }
+                    if (splitDragging) {
+                        if (act == android.view.MotionEvent.ACTION_DOWN
+                                || act == android.view.MotionEvent.ACTION_MOVE) {
+                            splitFrac = Math.max(0.02f,
+                                    Math.min(0.98f, e.getX() / Math.max(1f, previewBoxW)));
+                            applySplitLayout();
+                        }
+                        return true;
+                    }
+                }
                 // v33：两个 detector 都必须接收【全部】事件。
                 // 上一版按指针数分流，导致 ScaleGestureDetector 收不到 ACTION_DOWN，
                 // 手势永远不初始化 → 捏合和双击全废。
@@ -810,6 +909,36 @@ public final class BeautyPage {
         pkp.leftMargin = Ui.dp(a, Ui.S3);
         pkp.topMargin = Ui.dp(a, Ui.S3);
         pv.addView(peek, pkp);
+
+        // 右上角工具：分屏对比 / 适应·填充
+        LinearLayout pvTools = Ui.hbox(a);
+        splitPill = overlayPill("分屏对比");
+        splitPill.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleSplit(); }
+        });
+        pvTools.addView(splitPill, Ui.lpMargin(a, -2, -2, 0, 0, Ui.S2, 0));
+        fitPill = overlayPill("适应");
+        fitPill.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                fillMode = !fillMode;
+                applyFitMode();
+            }
+        });
+        pvTools.addView(fitPill, Ui.lp(-2, -2));
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        tlp.rightMargin = Ui.dp(a, Ui.S3);
+        tlp.topMargin = Ui.dp(a, Ui.S3);
+        pv.addView(pvTools, tlp);
+
+        // 直方图：与编辑器同一套观感
+        previewHistogram = new com.fish.lumixhub.HistogramView(a);
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
+                Ui.dp(a, 124), Ui.dp(a, 58), Gravity.TOP | Gravity.END);
+        hlp.rightMargin = Ui.dp(a, Ui.S3);
+        hlp.topMargin = Ui.dp(a, Ui.S3) + Ui.dp(a, 40);
+        pv.addView(previewHistogram, hlp);
 
         // 底部左边：文件名 + 状态（一行一条小字）
         LinearLayout info = Ui.vbox(a);
@@ -918,6 +1047,73 @@ public final class BeautyPage {
         preview.setTranslationY(panY);
         preview.setScaleX(zoomScale);
         preview.setScaleY(zoomScale);
+        if (splitOrig != null && splitOn) {
+            splitOrig.setTranslationX(panX);
+            splitOrig.setTranslationY(panY);
+            splitOrig.setScaleX(zoomScale);
+            splitOrig.setScaleY(zoomScale);
+        }
+    }
+
+    /** 适应 / 填充：预览与分屏里的原图必须同一个缩放类型，否则两侧对不齐。 */
+    private void applyFitMode() {
+        try {
+            android.widget.ImageView.ScaleType st = fillMode
+                    ? android.widget.ImageView.ScaleType.CENTER_CROP
+                    : android.widget.ImageView.ScaleType.FIT_CENTER;
+            if (preview != null) preview.setScaleType(st);
+            if (splitOrig != null) splitOrig.setScaleType(st);
+            if (fitPill != null) fitPill.setText(fillMode ? "填充" : "适应");
+            clampPan();
+            applyPreviewPan();
+        } catch (Throwable ignored) { }
+    }
+
+    /** 开 / 关可拖动前后分屏。 */
+    private void toggleSplit() {
+        try {
+            if (!splitOn && (prevOrigBmp == null || prevOrigBmp.isRecycled())) {
+                snack("还没有原图可以对比");
+                return;
+            }
+            splitOn = !splitOn;
+            if (splitPill != null) splitPill.setText(splitOn ? "退出分屏" : "分屏对比");
+            if (splitClip != null) splitClip.setVisibility(splitOn ? View.VISIBLE : View.GONE);
+            if (splitLine != null) splitLine.setVisibility(splitOn ? View.VISIBLE : View.GONE);
+            if (splitOn && splitOrig != null && prevOrigBmp != null) {
+                splitOrig.setImageBitmap(prevOrigBmp);
+            }
+            applySplitLayout();
+        } catch (Throwable ignored) { }
+    }
+
+    /** 分屏几何：裁切容器宽 = 分隔线位置；里面的原图保持整幅画布尺寸。 */
+    private void applySplitLayout() {
+        try {
+            if (splitClip == null || splitOrig == null || splitLine == null) return;
+            int bw = (int) previewBoxW, bh = (int) previewBoxH;
+            if (bw <= 0 || bh <= 0) return;
+            int x = Math.max(0, Math.min(bw, Math.round(splitFrac * bw)));
+            FrameLayout.LayoutParams clp = (FrameLayout.LayoutParams) splitClip.getLayoutParams();
+            clp.width = splitOn ? x : 0;
+            clp.height = bh;
+            splitClip.setLayoutParams(clp);
+
+            FrameLayout.LayoutParams olp = (FrameLayout.LayoutParams) splitOrig.getLayoutParams();
+            olp.width = bw;
+            olp.height = bh;
+            splitOrig.setLayoutParams(olp);
+            splitOrig.setTranslationX(panX);
+            splitOrig.setTranslationY(panY);
+            splitOrig.setScaleX(zoomScale);
+            splitOrig.setScaleY(zoomScale);
+
+            FrameLayout.LayoutParams llp = (FrameLayout.LayoutParams) splitLine.getLayoutParams();
+            llp.width = Math.max(1, Ui.dp(a, 2));
+            llp.height = bh;
+            llp.leftMargin = Math.max(0, x - Ui.dp(a, 1));
+            splitLine.setLayoutParams(llp);
+        } catch (Throwable ignored) { }
     }
 
     /**
@@ -1007,7 +1203,7 @@ public final class BeautyPage {
                         }
                     }
                 });
-        swSave = new Ui.SwitchRow(a, "自动保存", "加载完直接输出，不用点保存", autoSaveOn,
+        swSave = new Ui.SwitchRow(a, "自动保存", "加载完成后直接输出，无需手动保存", autoSaveOn,
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override public void onCheckedChanged(CompoundButton btn, boolean checked) {
                         if (syncing) return;
@@ -1131,10 +1327,17 @@ public final class BeautyPage {
         for (int i = 0; i < tempPills.length; i++) tempPills[i] = null;
         for (int i = 0; i < flashPresetPills.length; i++) flashPresetPills[i] = null;
         for (int i = 0; i < makeupBars.length; i++) makeupBars[i] = null;
+        for (int i = 0; i < relightBars.length; i++) relightBars[i] = null;
+        lightPad = null; lightReadout = null; lightPosPills = null;   // v85：光位控件随分组重建
+        spotSwitch = null; spotBar = null; spotStatus = null; spotDlBtn = null; spotProgress = null;
 
         if (g == 0) {
             LinearLayout card = addParamCard(groupBox, "皮肤", "磨皮 · 美白 · 祛斑 · 亮眼");
             for (int i = 0; i < SKIN_COUNT; i++) addSliderRow(card, i);
+            // v84：「AI 祛痘」卡 —— 默认只留一个入口按钮，展开后才出现开关/强度/下载入口
+            LinearLayout spotCard = addParamCard(groupBox, "AI 祛痘",
+                    "MI-GAN 修复痘印斑点 · 默认关 · 模型按需下载（约 27 MB，不进安装包）");
+            addSpotGroup(spotCard);
         } else if (g == 1) {
             LinearLayout card = addParamCard(groupBox, "塑形", "脸部轮廓与身体比例");
             for (int i = SKIN_COUNT; i < P_COUNT; i++) addSliderRow(card, i);
@@ -1163,15 +1366,14 @@ public final class BeautyPage {
             }
             for (int i = 0; i < 5; i++) addToneSliderRow(card, i);
         } else if (g == 3) {
-            // v22：与 HTML「闪光」Tab 完全一致的 7 项（6 根滑杆 + 色温芯片）
-            // v82：顶部先放「场景预设」芯片（关闭 / 自然补光 / 柔光 / 强闪 / 影棚感 / 夜景），下面保留原滑杆
-            LinearLayout card = addParamCard(groupBox, "闪光模拟", "一键场景预设 · 补光强度与氛围");
-            addFlashPresetRow(card);
-            for (int i = 0; i < com.fish.lumixhdr.FlashLook.COUNT; i++) {
-                if (i == com.fish.lumixhdr.FlashLook.P_TEMP) continue;
-                addFlashSliderRow(card, i);
-            }
-            addTempRow(card);
+            // v85：参考像素蛋糕等修图 App 的光位交互 —— 顶部是方形光位触控板 + 灯位预设，
+            //      4 项强度滑杆收进二级；原来的「闪光模拟」7 项整体收成「基础补光」子组（默认收起）
+            LinearLayout card = addParamCard(groupBox, "光位 · 3D 重打光",
+                    "在方框里拖光点：光从哪边来，脸就往哪边亮 · 全部为 0 时不生效");
+            addRelightGroup(card);
+            LinearLayout flashCard = addParamCard(groupBox, "基础补光",
+                    "原「闪光模拟」· 场景预设 + 补光强度与氛围（默认收起）");
+            addFlashGroup(flashCard);
         } else if (g == 4) {
             // v13.3 化妆：口红/眼影/腮红/眉毛（478 关键点区域 + LAB 色度合成）
             // v19：色相不再用拨杆 —— 改成可直接看到颜色的色板（用户要求）
@@ -1227,6 +1429,8 @@ public final class BeautyPage {
         paintSliders();
         paintToneBits();
         paintFlashBits();
+        paintRelightBits();
+        paintSpotBits();
         paintMakeupBits();
         paintTabs();
         if (statusTxt != null && statusTxt.getText().length() == 0) {
@@ -1538,7 +1742,9 @@ public final class BeautyPage {
                     "· 皮肤：磨皮、美白、祛斑、亮眼\n"
                     + "· 塑形：瘦脸、鼻子嘴唇、身体轮廓\n"
                     + "· 肤色：冷暖、亮度、饱和度\n"
-                    + "· 闪光模拟：顶部场景预设一键切换（关闭 / 自然补光 / 柔光 / 强闪等），滑杆可继续细调\n"
+                    + "· 光影重构：在方框里拖光点定光位（左右 = 左右打光，上下 = 上下打光），"
+                    + "「展开强度参数」调主光 / 高光 / 遮蔽 / 环境光；"
+                    + "「基础补光」是原来的闪光模拟（场景预设一键切换 + 滑杆细调），默认收起\n"
                     + "· 化妆：口红、眼影、腮红、眉毛\n"
                     + "· 调整：曝光、对比度、高光、阴影、饱和度、色温\n\n"
                     + "拖动滑杆，预览会立刻跟着变；点「保存」按原尺寸另存为「原名-美化.jpg」，"
@@ -1636,6 +1842,8 @@ public final class BeautyPage {
         for (int i = 0; i < adjParams.length; i++) adjParams[i] = 0;
         for (int i = 0; i < flashParams.length; i++) flashParams[i] = 0;
         for (int i = 0; i < toneParams.length; i++) toneParams[i] = 0;
+        for (int i = 0; i < relightParams.length; i++) relightParams[i] = 0;   // v83：光影同步归零
+        spotAiOn = false; spotStrength = 0;   // v84：AI 祛痘同步关掉
         int[] dmk = Makeup.defaults();
         for (int i = 0; i < makeupParams.length; i++) {
             makeupParams[i] = i < dmk.length ? dmk[i] : 0;
@@ -1648,6 +1856,8 @@ public final class BeautyPage {
         paintAdjust();
         paintToneBits();
         paintFlashBits();
+        paintRelightBits();
+        paintSpotBits();
         paintMakeupBits();
         paintPresetPills();
         persistCurrent();
@@ -1659,6 +1869,7 @@ public final class BeautyPage {
 
     /** v13「恢复默认」：皮肤 6 + 塑形 5 + 肤色 6 + 闪光 5 全部复位到出厂默认值 */
     private void resetAll() {
+        userEdited = true;   // 用户点了「重置」：这是明确动作，照常写盘
         int[] def = BeautyEngine.defaultParams();
         for (int i = 0; i < P_COUNT; i++) values[i] = def[i];
         int[] df = BeautyEngine.defaultFlash();
@@ -1677,11 +1888,15 @@ public final class BeautyPage {
         selectedPreset = -1;
         selectedUser = -1;
         for (int i = 0; i < adjParams.length; i++) adjParams[i] = 0;
+        for (int i = 0; i < relightParams.length; i++) relightParams[i] = 0;   // v83：出厂默认就是全 0
+        spotAiOn = false; spotStrength = 0;   // v84：AI 祛痘出厂默认就是关
         paintSliders();
         paintAdjust();
         paintPresetPills();
         paintToneBits();
         paintFlashBits();
+        paintRelightBits();
+        paintSpotBits();
         paintMakeupBits();
         clearFlashPresetHighlight();
         persistCurrent();
@@ -1690,16 +1905,21 @@ public final class BeautyPage {
 
     /** 「重置为原图」：所有滑杆归零（不动肤色/闪光） */
     private void zeroAll() {
+        userEdited = true;   // 用户点了「重置为原图」：照常写盘
         for (int i = 0; i < P_COUNT; i++) values[i] = 0;
         for (int i = 0; i < adjParams.length; i++) adjParams[i] = 0;
         int[] dmk = Makeup.defaults();
         for (int i = 0; i < makeupParams.length; i++) makeupParams[i] = i < dmk.length ? dmk[i] : 0;
+        for (int i = 0; i < relightParams.length; i++) relightParams[i] = 0;   // v83
+        spotAiOn = false; spotStrength = 0;   // v84：AI 祛痘同步关掉
         selectedPreset = -1;
         selectedUser = -1;
         paintSliders();
         paintAdjust();
         paintPresetPills();
         paintMakeupBits();
+        paintRelightBits();
+        paintSpotBits();
         persistCurrent();
         statusTxt.setText(faceTrusted ? "已重置为原图（滑杆全 0）" : ("瘦脸已跳过：" + faceGate));
     }
@@ -2041,6 +2261,37 @@ public final class BeautyPage {
 
     // ================= 闪光分组 =================
 
+    /**
+     * v85：「基础补光」子组（原「闪光模拟」）：默认只留一个入口按钮，展开后是
+     * 场景预设芯片 + 6 根滑杆 + 色温芯片。参数与展开前完全一致（FlashLook 7 项），只是收进二级。
+     */
+    private void addFlashGroup(LinearLayout parent) {
+        final LinearLayout box = Ui.vbox(a);
+        final TextView[] toggle = new TextView[1];
+        toggle[0] = Ui.button(a, flashOpen ? "收起补光参数" : "展开补光参数", Ui.BTN_GHOST,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        flashOpen = !flashOpen;
+                        toggle[0].setText(flashOpen ? "收起补光参数" : "展开补光参数");
+                        box.setVisibility(flashOpen ? View.VISIBLE : View.GONE);
+                        if (statusTxt != null) {
+                            statusTxt.setText(flashOpen
+                                    ? "基础补光已展开：场景预设一键填入，滑杆可继续细调"
+                                    : "基础补光已收起");
+                        }
+                    }
+                });
+        parent.addView(toggle[0], Ui.lp(-1, -2));
+        addFlashPresetRow(box);
+        for (int i = 0; i < com.fish.lumixhdr.FlashLook.COUNT; i++) {
+            if (i == com.fish.lumixhdr.FlashLook.P_TEMP) continue;
+            addFlashSliderRow(box, i);
+        }
+        addTempRow(box);
+        box.setVisibility(flashOpen ? View.VISIBLE : View.GONE);
+        parent.addView(box, Ui.lp(-1, -2));
+    }
+
     /** 闪光滑杆（0~100，步进 5）。 */
     private void addFlashSliderRow(LinearLayout parent, final int idx) {
         Ui.Slider s = new Ui.Slider(a, com.fish.lumixhdr.FlashLook.NAMES[idx], "", 0, 100, 5,
@@ -2174,6 +2425,489 @@ public final class BeautyPage {
                 if (c != null) c.setOn(i == flashPresetSel);
             }
         } finally { syncing = false; }
+    }
+
+    // ================= v83：光影分组（3D 光影重绘）=================
+
+    /**
+     * 「光影」参数组：默认只留一个入口按钮（竖屏不占大块空间），展开后才出现 6 根滑杆 + 重置。
+     *
+     * <p>6 项：光位 X / 光位 Y（-100~100，带正负号）/ 主光强度 / 高光强度 / 环境光遮蔽 / 环境光（0~100）。
+     * 默认全部 0 —— Relight.isOff() 时引擎与预览都完全不进新代码路径，出图与改动前逐字节一致。</p>
+     */
+    private void addRelightGroup(LinearLayout parent) {
+        // ---- v85：光位触控板（方形；横向 = 左右打光，纵向 = 上下打光）----
+        lightPad = new LightPad(a, relightParams[Relight.P_LX], relightParams[Relight.P_LY],
+                new OnLightPos() {
+                    @Override public void onLight(int lx, int ly, boolean fromUser) {
+                        if (!fromUser || syncing) return;
+                        relightParams[Relight.P_LX] = lx;
+                        relightParams[Relight.P_LY] = ly;
+                        boolean auto = autoEnableKey();
+                        leaveNoEffect();
+                        paintRelightBits();
+                        schedulePreview(300);
+                        if (auto && statusTxt != null) {
+                            statusTxt.setText("已自动打开主光强度 " + LIGHT_AUTO_KEY
+                                    + "（只动光位、强度全 0 时画面看不出变化）");
+                        }
+                    }
+                });
+        LinearLayout padHost = Ui.vbox(a);
+        padHost.setGravity(Gravity.CENTER_HORIZONTAL);
+        padHost.addView(lightPad, Ui.lp(-1, -2));
+        parent.addView(padHost, Ui.lp(-1, -2));
+
+        // ---- 读数：把 -100..100 翻译成「偏左 70 · 偏上 40」----
+        lightReadout = Ui.caption(a, "");
+        parent.addView(lightReadout, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+
+        // ---- 灯位预设（只改光位 X/Y，不动强度）----
+        LinearLayout posRow = Ui.vbox(a);
+        posRow.addView(Ui.label(a, "灯位预设"), Ui.lp(-1, -2));
+        lightPosPills = new Ui.Chip[LIGHT_POS_NAMES.length];
+        Ui.Chip[] posChips = new Ui.Chip[LIGHT_POS_NAMES.length];
+        for (int i = 0; i < LIGHT_POS_NAMES.length; i++) {
+            final int idx = i;
+            Ui.Chip c = Ui.chip(a, LIGHT_POS_NAMES[i], false);
+            c.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    relightParams[Relight.P_LX] = LIGHT_POS[idx][0];
+                    relightParams[Relight.P_LY] = LIGHT_POS[idx][1];
+                    boolean auto = autoEnableKey();
+                    leaveNoEffect();
+                    paintRelightBits();
+                    schedulePreview(120);
+                    if (statusTxt != null) {
+                        statusTxt.setText("灯位「" + LIGHT_POS_NAMES[idx] + "」已应用"
+                                + (auto ? "（主光强度自动开到 " + LIGHT_AUTO_KEY + "）" : ""));
+                    }
+                }
+            });
+            lightPosPills[i] = c;
+            posChips[i] = c;
+        }
+        posRow.addView(Ui.chipScroll(a, posChips), Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        parent.addView(posRow, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
+
+        final LinearLayout box = Ui.vbox(a);
+        final TextView[] toggle = new TextView[1];
+        toggle[0] = Ui.button(a, relightOpen ? "收起强度参数" : "展开强度参数", Ui.BTN_GHOST,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        relightOpen = !relightOpen;
+                        toggle[0].setText(relightOpen ? "收起强度参数" : "展开强度参数");
+                        box.setVisibility(relightOpen ? View.VISIBLE : View.GONE);
+                        if (statusTxt != null) {
+                            statusTxt.setText(relightOpen
+                                    ? "光影已展开：6 项默认全 0，全部为 0 时不生效"
+                                    : "光影已收起");
+                        }
+                    }
+                });
+        parent.addView(toggle[0], Ui.lp(-1, -2));
+        for (int i = 0; i < Relight.COUNT; i++) {
+            if (i == Relight.P_LX || i == Relight.P_LY) continue;   // v85：光位改用触控板
+            final int idx = i;
+            final boolean signed = false;
+            final int lo = signed ? -100 : 0;
+            Ui.Slider s = new Ui.Slider(a, Relight.NAMES[idx], "", lo, 100, 5,
+                    snapTo(relightParams[idx], lo, 100, 5),
+                    new Ui.OnSlider() {
+                        @Override public void onChanged(int v, boolean fromUser) {
+                            if (!fromUser || syncing) return;
+                            relightParams[idx] = v;
+                            leaveNoEffect();
+                            schedulePreview(300);
+                        }
+                    });
+            if (signed) s.setSigned(true);
+            relightBars[idx] = s;
+            box.addView(s.view, Ui.lp(-1, -2));
+        }
+        TextView zero = Ui.button(a, "重置光影", Ui.BTN_GHOST, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                for (int i = 0; i < relightParams.length; i++) relightParams[i] = 0;
+                paintRelightBits();
+        paintSpotBits();
+                schedulePreview(80);
+                if (statusTxt != null) statusTxt.setText("光影已重置：6 项全部归零（不生效）");
+            }
+        });
+        box.addView(zero, Ui.lp(-1, -2));
+        box.setVisibility(relightOpen ? View.VISIBLE : View.GONE);
+        parent.addView(box, Ui.lp(-1, -2));
+        paintRelightBits();   // v85：卡片重建后把触控板 / 读数 / 预设芯片刷成当前值
+    }
+
+    /** 把 relightParams 刷到触控板 / 读数 / 灯位预设 / 强度滑杆上（程序设值，不触发回调）。 */
+    private void paintRelightBits() {
+        syncing = true;
+        try {
+            for (int i = 0; i < Relight.COUNT; i++) {
+                Ui.Slider s = relightBars[i];
+                if (s == null) continue;
+                int lo = (i == Relight.P_LX || i == Relight.P_LY) ? -100 : 0;
+                s.setValue(snapTo(relightParams[i], lo, 100, 5));
+            }
+            final int lx = relightParams[Relight.P_LX], ly = relightParams[Relight.P_LY];
+            final boolean off = Relight.isOff(relightParams);
+            if (lightPad != null) {
+                lightPad.setLight(lx, ly);
+                lightPad.setActive(!off);
+            }
+            if (lightReadout != null) {
+                lightReadout.setText(lightText(lx, ly)
+                        + (off ? " · 全部为 0（未启用）" : " · 主光 " + relightParams[Relight.P_KEY]));
+            }
+            if (lightPosPills != null) {
+                for (int i = 0; i < lightPosPills.length; i++) {
+                    Ui.Chip c = lightPosPills[i];
+                    if (c != null) c.setOn(lx == LIGHT_POS[i][0] && ly == LIGHT_POS[i][1]);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            syncing = false;
+        }
+    }
+
+    /** 光位读数文案：把 -100..100 翻译成「偏左 70 · 偏上 40」这种一眼能看懂的话。 */
+    private static String lightText(int lx, int ly) {
+        String h = lx == 0 ? "水平居中" : (lx < 0 ? "偏左 " + (-lx) : "偏右 " + lx);
+        String v = ly == 0 ? "垂直居中" : (ly < 0 ? "偏上 " + (-ly) : "偏下 " + ly);
+        return "光位：" + h + " · " + v;
+    }
+
+    /**
+     * v85：4 项强度全是 0 时把主光强度抬到 LIGHT_AUTO_KEY，返回是否动了手。
+     *
+     * <p>只在用户主动拖光点 / 点灯位预设时调用 —— 默认档不会被它碰，出图仍与改动前逐字节一致。</p>
+     */
+    private boolean autoEnableKey() {
+        if (relightParams[Relight.P_KEY] != 0 || relightParams[Relight.P_SPEC] != 0
+                || relightParams[Relight.P_AO] != 0 || relightParams[Relight.P_AMBIENT] != 0) {
+            return false;
+        }
+        relightParams[Relight.P_KEY] = LIGHT_AUTO_KEY;
+        return true;
+    }
+
+    // ================= v85：光位触控板 =================
+
+    /** 光位变化回调（fromUser = 用户在触控板上拖动 / 点按）。 */
+    private interface OnLightPos { void onLight(int lx, int ly, boolean fromUser); }
+
+    /**
+     * 方形光位触控板：面板中心 = 正对相机的正面光；光点拖到哪，灯就在画面哪一侧。
+     *
+     * <p>只管「光位 X/Y」两项（Relight.P_LX / P_LY，-100..100，步长 5），强度在下面的滑杆里。
+     * 程序设值走 {@link #setLight}，不会回调；拖动时要求外层滚动容器别抢触摸事件。</p>
+     */
+    private static final class LightPad extends View {
+        private static final int MAX_DP = 260;    // 面板最大边长
+        private static final int MIN_DP = 120;    // 再窄也要能拖
+        private static final int INSET_DP = 18;   // 光点可达范围离边框的距离
+        private int lx, ly;
+        private boolean active;
+        private boolean dragging;
+        private final OnLightPos cb;
+        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        LightPad(android.content.Context c, int lx, int ly, OnLightPos cb) {
+            super(c);
+            this.lx = lx;
+            this.ly = ly;
+            this.cb = cb;
+            setBackground(Ui.bg(c, M3.SURFACE_CONTAINER_HIGH, Ui.R_M));
+            setClickable(true);
+            setFocusable(true);
+        }
+
+        /** 程序设值（不触发回调）。 */
+        void setLight(int nx, int ny) {
+            if (lx == nx && ly == ny) return;
+            lx = nx;
+            ly = ny;
+            invalidate();
+        }
+
+        /** 光影整体是否已启用（全 0 = 未启用时光点画淡一些）。 */
+        void setActive(boolean a) {
+            if (active == a) return;
+            active = a;
+            invalidate();
+        }
+
+        @Override protected void onMeasure(int wSpec, int hSpec) {
+            int side = Ui.dp(getContext(), MAX_DP);
+            int wMode = MeasureSpec.getMode(wSpec), wSize = MeasureSpec.getSize(wSpec);
+            if (wMode == MeasureSpec.AT_MOST || wMode == MeasureSpec.EXACTLY) {
+                side = Math.min(side, wSize);
+            }
+            int hMode = MeasureSpec.getMode(hSpec), hSize = MeasureSpec.getSize(hSpec);
+            if (hMode == MeasureSpec.EXACTLY) side = Math.min(side, hSize);
+            int min = Ui.dp(getContext(), MIN_DP);
+            if (side < min) side = min;
+            setMeasuredDimension(side, side);
+        }
+
+        /** 光点可达范围的半边长（留出内边距，光点不会压到边框上）。 */
+        private float half() {
+            return Math.max(1f, Math.min(getWidth(), getHeight()) / 2f
+                    - Ui.dp(getContext(), INSET_DP));
+        }
+
+        @Override protected void onDraw(Canvas cv) {
+            super.onDraw(cv);
+            final float cx = getWidth() / 2f, cy = getHeight() / 2f, hf = half();
+            // 网格：四象限淡线 + 中心十字
+            line.setStyle(Paint.Style.STROKE);
+            line.setStrokeWidth(Ui.dp(getContext(), 1));
+            line.setColor(Ui.alpha(M3.TEXT_3, 0.30f));
+            cv.drawLine(cx - hf, cy - hf / 2f, cx + hf, cy - hf / 2f, line);
+            cv.drawLine(cx - hf, cy + hf / 2f, cx + hf, cy + hf / 2f, line);
+            cv.drawLine(cx - hf / 2f, cy - hf, cx - hf / 2f, cy + hf, line);
+            cv.drawLine(cx + hf / 2f, cy - hf, cx + hf / 2f, cy + hf, line);
+            line.setColor(Ui.alpha(M3.ON_SURFACE_VARIANT, 0.45f));
+            cv.drawLine(cx - hf, cy, cx + hf, cy, line);
+            cv.drawLine(cx, cy - hf, cx, cy + hf, line);
+            // 中心小圆 = 主体（脸）
+            line.setColor(Ui.alpha(M3.ON_SURFACE_VARIANT, 0.60f));
+            cv.drawCircle(cx, cy, Ui.dp(getContext(), 10), line);
+            // 光点 + 指向主体的连线
+            final float px = cx + hf * lx / 100f, py = cy + hf * ly / 100f;
+            dot.setStyle(Paint.Style.STROKE);
+            dot.setStrokeWidth(Ui.dp(getContext(), 1.5f));
+            dot.setColor(Ui.alpha(M3.PRIMARY, active ? 0.55f : 0.25f));
+            cv.drawLine(cx, cy, px, py, dot);
+            dot.setStyle(Paint.Style.FILL);
+            dot.setColor(Ui.alpha(M3.PRIMARY, active ? 0.22f : 0.10f));
+            cv.drawCircle(px, py, Ui.dp(getContext(), 22), dot);
+            dot.setColor(Ui.alpha(M3.PRIMARY, active ? 1f : 0.55f));
+            cv.drawCircle(px, py, Ui.dp(getContext(), dragging ? 11 : 9), dot);
+        }
+
+        /** 触摸位置 → 光位（-100..100，步长 5）。 */
+        private void apply(float x, float y, boolean fromUser) {
+            final float cx = getWidth() / 2f, cy = getHeight() / 2f, hf = half();
+            int nx = Math.round((x - cx) / hf * 100f);
+            int ny = Math.round((y - cy) / hf * 100f);
+            if (nx < -100) nx = -100; else if (nx > 100) nx = 100;
+            if (ny < -100) ny = -100; else if (ny > 100) ny = 100;
+            nx = Math.round(nx / 5f) * 5;   // 步长 5，和滑杆一致
+            ny = Math.round(ny / 5f) * 5;
+            if (nx == lx && ny == ly) return;
+            lx = nx;
+            ly = ny;
+            invalidate();
+            if (cb != null) cb.onLight(nx, ny, fromUser);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            final int act = e.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                dragging = true;
+                android.view.ViewParent p = getParent();
+                if (p != null) p.requestDisallowInterceptTouchEvent(true);   // 别让外层滚动把拖动抢走
+                apply(e.getX(), e.getY(), true);
+                invalidate();
+                return true;
+            }
+            if (act == MotionEvent.ACTION_MOVE) {
+                if (dragging) apply(e.getX(), e.getY(), true);
+                return true;
+            }
+            if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                dragging = false;
+                android.view.ViewParent p = getParent();
+                if (p != null) p.requestDisallowInterceptTouchEvent(false);
+                invalidate();
+                return true;
+            }
+            return super.onTouchEvent(e);
+        }
+    }
+
+    // ================= v84：AI 祛痘（SpotInpaint / MI-GAN）=================
+
+    /**
+     * 「AI 祛痘」参数组：默认只留一个入口按钮（竖屏不占大块空间），展开后是
+     * 开关 + 强度滑杆 + 模型状态文案 + 下载/取消入口 + 进度条。
+     *
+     * <p>开关默认关；关闭时既不传 pendingSpot 也不进预览的 AI 分支，出图与改动前逐字节一致。
+     * 模型未就绪时必须给下载入口（ModelStore.download：多候选地址、断点续传、进度、可取消、
+     * 先校验后原子改名），不让用户打开开关后毫无反应。</p>
+     */
+    private void addSpotGroup(LinearLayout parent) {
+        final LinearLayout box = Ui.vbox(a);
+        final TextView[] toggle = new TextView[1];
+        toggle[0] = Ui.button(a, spotOpen ? "收起 AI 祛痘" : "展开 AI 祛痘", Ui.BTN_GHOST,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        spotOpen = !spotOpen;
+                        toggle[0].setText(spotOpen ? "收起 AI 祛痘" : "展开 AI 祛痘");
+                        box.setVisibility(spotOpen ? View.VISIBLE : View.GONE);
+                        if (statusTxt != null) {
+                            statusTxt.setText(spotOpen
+                                    ? "AI 祛痘已展开：默认关；打开后若模型未下载请先点「下载模型」"
+                                    : "AI 祛痘已收起");
+                        }
+                    }
+                });
+        parent.addView(toggle[0], Ui.lp(-1, -2));
+
+        spotSwitch = new Ui.SwitchRow(a, "AI 祛痘",
+                "用 MI-GAN 修复痘印 / 斑点 · 关闭时完全不影响出图", spotAiOn,
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton v, boolean on) {
+                        if (syncing || on == spotAiOn) return;
+                        spotAiOn = on;
+                        if (on && spotStrength <= 0) spotStrength = 50;   // 打开即给一个能看见效果的强度
+                        if (on && !spotReady()) {
+                            snack("AI 祛痘模型尚未下载，请先点「下载 AI 祛痘模型」");
+                        }
+                        paintSpotBits();
+                        schedulePreview(300);
+                    }
+                });
+        box.addView(spotSwitch.view, Ui.lp(-1, -2));
+
+        spotBar = new Ui.Slider(a, "AI 祛痘强度", "", 0, 100, 5,
+                snapTo(spotStrength, 0, 100, 5),
+                new Ui.OnSlider() {
+                    @Override public void onChanged(int v, boolean fromUser) {
+                        if (!fromUser || syncing) return;
+                        spotStrength = v;
+                        schedulePreview(300);
+                    }
+                });
+        box.addView(spotBar.view, Ui.lp(-1, -2));
+
+        spotStatus = Ui.caption(a, "模型状态：" + currentSpotState());
+        box.addView(spotStatus, Ui.lp(-1, -2));
+
+        spotProgress = new ProgressBar(a, null, android.R.attr.progressBarStyleHorizontal);
+        spotProgress.setMax(100);
+        spotProgress.setVisibility(spotDownloading ? View.VISIBLE : View.GONE);
+        box.addView(spotProgress, Ui.lp(-1, -2));
+
+        spotDlBtn = Ui.button(a, "下载 AI 祛痘模型（约 27 MB）", Ui.BTN_GHOST,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (spotDownloading) {
+                            spotCancel = true;
+                            if (statusTxt != null) statusTxt.setText("正在取消下载（已下载部分保留，可续传）…");
+                        } else {
+                            startSpotDownload();
+                        }
+                    }
+                });
+        box.addView(spotDlBtn, Ui.lp(-1, -2));
+
+        box.setVisibility(spotOpen ? View.VISIBLE : View.GONE);
+        parent.addView(box, Ui.lp(-1, -2));
+        paintSpotBits();
+    }
+
+    /** 模型是否已落盘（字节数与清单一致；完整 SHA-256 由下载流程校验）。 */
+    private boolean spotReady() {
+        try {
+            return ModelStore.has(a, SpotInpaint.MODEL);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 当前模型状态文案：未下载 / 下载中 xx% / 已就绪 / 校验失败可重试。 */
+    private String currentSpotState() {
+        if (spotDownloading) return spotState.length() == 0 ? "下载中 0%" : spotState;
+        if (spotFailed) return spotState.length() == 0 ? "下载失败，可重试" : spotState;
+        return spotReady() ? "已就绪" : "未下载";
+    }
+
+    /** 把 AI 祛痘的开关 / 滑杆 / 状态 / 下载入口刷到控件上（程序设值，不触发回调）。 */
+    private void paintSpotBits() {
+        syncing = true;
+        try {
+            if (spotSwitch != null) spotSwitch.setChecked(spotAiOn);
+            if (spotBar != null) spotBar.setValue(snapTo(spotStrength, 0, 100, 5));
+            spotState = currentSpotState();
+            if (spotStatus != null) spotStatus.setText("模型状态：" + spotState);
+            if (spotDlBtn != null) {
+                spotDlBtn.setText(spotDownloading ? "取消下载" : "下载 AI 祛痘模型（约 27 MB）");
+                // 已就绪且没在下载时不占地方；未就绪 / 下载中必须留入口
+                spotDlBtn.setVisibility(spotDownloading || !spotReady() ? View.VISIBLE : View.GONE);
+            }
+            if (spotProgress != null) {
+                spotProgress.setVisibility(spotDownloading ? View.VISIBLE : View.GONE);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            syncing = false;
+        }
+    }
+
+    /** 下载模型（后台线程）：进度回调刷状态文案，可取消，失败可重试。 */
+    private void startSpotDownload() {
+        if (spotDownloading) return;
+        spotDownloading = true;
+        spotCancel = false;
+        spotFailed = false;
+        spotState = "下载中 0%";
+        paintSpotBits();
+        if (statusTxt != null) statusTxt.setText("正在下载 AI 祛痘模型（约 27 MB，可取消、可续传）…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String err = null;
+                try {
+                    ModelStore.download(a, SpotInpaint.MODEL, new ModelStore.Listener() {
+                        @Override public void onProgress(final long done, final long total) {
+                            final int pct = total > 0 ? (int) (done * 100L / total) : 0;
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    spotState = "下载中 " + pct + "%";
+                                    if (spotProgress != null) {
+                                        spotProgress.setVisibility(View.VISIBLE);
+                                        spotProgress.setProgress(pct);
+                                    }
+                                    if (spotStatus != null) spotStatus.setText("模型状态：" + spotState);
+                                }
+                            });
+                        }
+
+                        @Override public boolean isCancelled() {
+                            return spotCancel;
+                        }
+                    });
+                } catch (Throwable t) {
+                    err = (t.getMessage() == null) ? String.valueOf(t) : t.getMessage();
+                }
+                final String ferr = err;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        spotDownloading = false;
+                        if (ferr == null) {
+                            spotFailed = false;
+                            spotState = "已就绪";
+                            if (statusTxt != null) statusTxt.setText("AI 祛痘模型已下载并校验通过");
+                            snack("AI 祛痘模型已就绪");
+                        } else if (spotCancel) {
+                            spotFailed = false;
+                            spotState = "已取消（可续传）";
+                            if (statusTxt != null) statusTxt.setText("模型下载已取消，再点一次可续传");
+                        } else {
+                            spotFailed = true;
+                            spotState = (ferr.indexOf("校验") >= 0 ? "校验失败，可重试：" : "下载失败，可重试：") + ferr;
+                            if (statusTxt != null) statusTxt.setText("模型下载失败：" + ferr);
+                        }
+                        paintSpotBits();
+                        if (spotAiOn && spotStrength > 0) schedulePreview(200);
+                    }
+                });
+            }
+        }, "SpotModelDl").start();
     }
 
     // ================= 自定义预设（SharedPreferences JSON 列表）=================
@@ -2717,6 +3451,7 @@ public final class BeautyPage {
                         prevSeg = null;
                         prevBodyPose = null;
                         prevDepth = null;
+                        prevDepthN = null;
                         if (fplanes != null) {
                             try {
                                 // v38：主链路 = 分割 + RTMPose-s 真实骨骼
@@ -2746,7 +3481,7 @@ public final class BeautyPage {
                                 statusTxt.setText("没有识别到可用的人脸（瘦脸跳过）· 身体塑形仍可用");
                                 setControlsEnabled(true);
                             } else {
-                                statusTxt.setText("没有识别到可用的人脸，只能预览原图");
+                                statusTxt.setText("未识别到可用人脸，仅可预览原图");
                                 setControlsEnabled(false);
                             }
                         } else {
@@ -2769,8 +3504,10 @@ public final class BeautyPage {
                         Log.d("LumixBeauty", "load " + fc.getName() + " " + prevW + "x" + prevH
                                 + " detector=" + (fff == null ? "none" : fff.kind)
                                 + " log=" + (fff == null ? "" : fff.log));
-                        // 首次预览（全部 0 = 原图；有预设/历史值时立即算）
-                        schedulePreview(20);
+                        // 首次预览：打开即「无效果」→ 直接刷原图。刻意不走 schedulePreview（它会写盘），
+                        // 否则每次打开页面都会把「自动美化」存好的参数冲成全 0。
+                        ui.removeCallbacks(debounce);
+                        ui.postDelayed(debounce, 20);
                     }
                 });
             }
@@ -2825,6 +3562,7 @@ public final class BeautyPage {
     // ================= 预览 =================
 
     private void schedulePreview(int delayMs) {
+        userEdited = true;   // 走到这里都是用户 / 预设动作：此后才允许写 KEY_*
         persistCurrent();
         ui.removeCallbacks(debounce);
         ui.postDelayed(debounce, Math.max(0, delayMs));
@@ -2835,6 +3573,7 @@ public final class BeautyPage {
      *（当前选中的预设 或 用户手动调整后的当前滑杆值，皮肤 + 塑形 + 肤色 + 闪光全套）。
      */
     private void persistCurrent() {
+        if (!userEdited) return;   // 页面刚打开、用户还没动过：不写盘
         try {
             android.content.SharedPreferences sp = a.getSharedPreferences(
                     BeautyAuto.PREF, Activity.MODE_PRIVATE);
@@ -2844,6 +3583,7 @@ public final class BeautyPage {
                     .putString(BeautyAuto.KEY_TONE, toJson(toneParams).toString())
                     .putString(BeautyAuto.KEY_MAKEUP, toJson(makeupParams).toString())
                     .putString("adj_vals", toJson(adjParams).toString())
+                    .putString("relight_vals", toJson(relightParams).toString())
                     .putInt(BeautyAuto.KEY_PRESET, selectedPreset)
                     .putBoolean(BeautyAuto.KEY_AUTO, autoEnabled)
                     .apply();
@@ -2869,6 +3609,7 @@ public final class BeautyPage {
             // v80：只调「调整」分组（曝光等）时没脸也要出预览，否则滑杆看着像坏的
             // 「无效果」必须把预览刷回原图（无人脸的全身照也一样）
             if (!bodyOnPrev && Adjust.isOff(adjParams)
+                    && Relight.isOff(relightParams)   // v83：只调光影时没脸也要出预览
                     && selectedPreset != NO_EFFECT_PRESET) return;
         }
         if (previewBusy) { previewPending = true; return; }
@@ -2920,6 +3661,40 @@ public final class BeautyPage {
             prevPlan.radMul = BeautyEngine.radMulFor(vals, Math.max(w, h));
             prevPlan.applyBeauty(r, g, b, w, h);
         }
+        // v84：AI 祛痘预览 —— 与导出同一条 SpotInpaint 链路（皮肤之后、化妆之前）。
+        // 开关关 / 强度 0 时整段不进；apply 返回 null（模型不可用 / 失败 / 没找到斑点）时
+        // 保持现有阈值祛斑的预览不变。预览会慢（导出效果优先，用户已接受）。
+        if (spotAiOn && spotStrength > 0 && prevPlan != null && prevPlan.mask != null) {
+            try {
+                long tsp = System.currentTimeMillis();
+                int[] spx = new int[n];
+                for (int i = 0; i < n; i++) {
+                    spx[i] = 0xFF000000 | ((r[i] & 0xFF) << 16) | ((g[i] & 0xFF) << 8) | (b[i] & 0xFF);
+                }
+                Bitmap srcBmp = Bitmap.createBitmap(spx, w, h, Bitmap.Config.ARGB_8888);
+                spx = null;
+                Bitmap fixed = SpotInpaint.apply(a, srcBmp, prevPlan.mask, prevPlan.protect,
+                        spotStrength, 0);
+                if (fixed != null && fixed.getWidth() == w && fixed.getHeight() == h) {
+                    int[] fpx = new int[n];
+                    fixed.getPixels(fpx, 0, w, 0, 0, w, h);
+                    for (int i = 0; i < n; i++) {
+                        int c = fpx[i];
+                        r[i] = (byte) ((c >> 16) & 0xFF);
+                        g[i] = (byte) ((c >> 8) & 0xFF);
+                        b[i] = (byte) (c & 0xFF);
+                    }
+                    fpx = null;
+                    Log.d(TAG, "预览 AI 祛痘生效 用时 " + (System.currentTimeMillis() - tsp) + "ms");
+                } else {
+                    Log.d(TAG, "预览 AI 祛痘未生效（apply 返回 null），保持现有祛斑");
+                }
+                try { if (srcBmp != null && !srcBmp.isRecycled()) srcBmp.recycle(); } catch (Throwable ignored) { }
+                try { if (fixed != null && !fixed.isRecycled()) fixed.recycle(); } catch (Throwable ignored) { }
+            } catch (Throwable st) {
+                Log.d(TAG, "预览 AI 祛痘失败：" + st);
+            }
+        }
         // v13.3 化妆：LAB 色度合成（放在皮肤之后、肤色/闪光之前，避免被磨平）
         if (prevMakeupPlan != null && Makeup.isOn(makeupParams)) {
             try {
@@ -2940,19 +3715,30 @@ public final class BeautyPage {
         // （r=2.2×脸宽、补光上限 0.7×、背景亮处少补），与「完成」保存走同一条实现
         // v22：预览也走【深度驱动闪光】—— 之前预览还是旧的径向补光（exp(-(d/r)^2) 按脸宽算距离），
         // 所以屏幕上看到的永远像"强行拉对比度"，只有保存才是真深度。现在两条路径同源。
-        if (!com.fish.lumixhdr.FlashLook.isOff(flashParams)) {
-            float[] dmap = prevDepth;
-            if (dmap == null && shownBmp != null && !shownBmp.isRecycled()) {
-                try {
-                    long t0 = System.currentTimeMillis();
-                    dmap = com.fish.lumixhdr.DepthFlash.depth(a, shownBmp, w, h);
-                    prevDepth = dmap;
-                    Log.d("LumixBeauty", "预览深度图 " + w + "x" + h + " 用时 "
-                            + (System.currentTimeMillis() - t0) + "ms dRef=");
-                } catch (Throwable dt) {
-                    Log.d("LumixBeauty", "预览深度失败：" + dt);
+        // v83：闪光或光影任一启用才跑深度；用 depthPair 一次推理同时拿「增益用」与「法线用」两份
+        //（不能用 depth() + depthForNormals()，那样会推理两次）。两份数值与改动前逐字节相同。
+        final boolean prevFlashOn = !com.fish.lumixhdr.FlashLook.isOff(flashParams);
+        final boolean prevRelightOn = !Relight.isOff(relightParams);
+        if ((prevFlashOn || prevRelightOn)
+                && (prevDepth == null || (prevRelightOn && prevDepthN == null))
+                && shownBmp != null && !shownBmp.isRecycled()) {
+            try {
+                long t0 = System.currentTimeMillis();
+                com.fish.lumixhdr.DepthFlash.DepthPair pair =
+                        com.fish.lumixhdr.DepthFlash.depthPair(a, shownBmp, w, h);
+                if (pair != null) {
+                    prevDepth = pair.gain;
+                    prevDepthN = pair.normal;
                 }
+                Log.d("LumixBeauty", "预览深度图 " + w + "x" + h + " 用时 "
+                        + (System.currentTimeMillis() - t0) + "ms"
+                        + (pair == null ? "（失败）" : ""));
+            } catch (Throwable dt) {
+                Log.d("LumixBeauty", "预览深度失败：" + dt);
             }
+        }
+        if (prevFlashOn) {
+            float[] dmap = prevDepth;
             if (dmap != null) {
                 // 人物深度参考 = 脸部区域深度中位数
                 float dRef = 0.45f;
@@ -2985,6 +3771,37 @@ public final class BeautyPage {
                 int[] fx = new int[n];
                 com.fish.lumixhdr.FlashLook.applyField(px, fx, w, h, 0, 0, fld);
                 px = fx;
+            }
+        }
+        // v83：光影预览 —— 独立一层，叠加在闪光之后；参数全 0 时整段不进（默认档预览不变）
+        if (prevRelightOn && prevDepthN != null) {
+            try {
+                long tr = System.currentTimeMillis();
+                float dRefN = 0.45f;
+                if (facePrev != null && facePrev.geom != null) {
+                    try {
+                        int fx0 = clamp(Math.round(facePrev.geom.cx), 0, w - 1);
+                        int fy0 = clamp(Math.round(facePrev.geom.cy), 0, h - 1);
+                        int rw2 = Math.max(4, Math.round(facePrev.geom.fw * 0.45f));
+                        float sum = 0f; int cnt = 0;
+                        for (int yy = Math.max(0, fy0 - rw2); yy < Math.min(h, fy0 + rw2); yy++) {
+                            int row = yy * w;
+                            for (int xx = Math.max(0, fx0 - rw2); xx < Math.min(w, fx0 + rw2); xx++) {
+                                sum += prevDepthN[row + xx]; cnt++;
+                            }
+                        }
+                        if (cnt > 16) dRefN = Math.max(0.12f, sum / cnt);
+                    } catch (Throwable ignored) { }
+                }
+                Relight.Field rf = Relight.buildField(prevDepthN, w, h, relightParams.clone(), dRefN);
+                if (rf != null) {
+                    int[] fx = px.clone();
+                    Relight.applyBand(fx, w, h, 0, rf, w, h);
+                    px = fx;
+                }
+                Log.d("LumixBeauty", "预览光影 用时 " + (System.currentTimeMillis() - tr) + "ms");
+            } catch (Throwable rt) {
+                Log.d("LumixBeauty", "预览光影失败：" + rt);
             }
         }
         SlimFit.Field field = faceTrusted ? SlimFit.build(facePrev.geom, w, h,
@@ -3035,6 +3852,10 @@ public final class BeautyPage {
         if (!peeking && !comparing) preview.setImageBitmap(bmp);
         clampPan();
         applyPreviewPan();
+        if (previewHistogram != null && bmp != null && !bmp.isRecycled()) {
+            try { previewHistogram.updateFrom(bmp); } catch (Throwable ignored) { }
+        }
+        if (splitOn) applySplitLayout();
         if (shownBmp != null && shownBmp != bmp && shownBmp != prevOrigBmp && !shownBmp.isRecycled()) {
             try { shownBmp.recycle(); } catch (Throwable ignored) { }
         }
@@ -3117,12 +3938,20 @@ public final class BeautyPage {
         final int[] fl = flashParams.clone();
         final int[] toneNow = toneParams.clone();
         final int[] adjNow = adjParams.clone();
+        final int[] rlNow = relightParams.clone();   // v83：光影参数走引擎的 pending 通道
+        // v84：AI 祛痘走引擎自己的 pending 通道；开关关 / 强度 0 时传 null，引擎完全不走 AI
+        final int[] spotNow = (spotAiOn && spotStrength > 0)
+                ? new int[]{1, spotStrength, 0} : null;
         final File src = srcFile;
         new Thread(new Runnable() {
             @Override public void run() {
                 BeautyEngine.pendingAdjust = adjNow;
+                BeautyEngine.pendingRelight = rlNow;
+                BeautyEngine.pendingSpot = spotNow;
                 final BeautyEngine.Result rr = BeautyEngine.applyFull(a, src, vals, fl, toneNow, "-美化");
                 BeautyEngine.pendingAdjust = null;
+                BeautyEngine.pendingRelight = null;
+                BeautyEngine.pendingSpot = null;
                 ui.post(new Runnable() {
                     @Override public void run() {
                         saving = false;

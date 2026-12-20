@@ -49,14 +49,8 @@ public final class ShareProvider extends ContentProvider {
     }
 
     @Override public String getType(Uri uri) {
-        String n;
-        try { n = fileOf(uri).getName().toLowerCase(java.util.Locale.US); }
+        try { return ShareUtil.mimeOf(fileOf(uri).getName()); }
         catch (java.io.FileNotFoundException e) { return "application/octet-stream"; }
-        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
-        if (n.endsWith(".png")) return "image/png";
-        if (n.endsWith(".rw2")) return "image/x-panasonic-rw2";
-        if (n.endsWith(".mp4")) return "video/mp4";
-        return "application/octet-stream";
     }
 
     @Override public Uri insert(Uri uri, ContentValues values) { throw new UnsupportedOperationException(); }

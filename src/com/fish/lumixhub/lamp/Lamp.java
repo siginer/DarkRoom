@@ -307,14 +307,19 @@ public final class Lamp {
 
     private void stopScan0() { stopScan0(false); }
 
-    /** @param byUser 用户点了「终止扫描」：不再往状态栏写「没扫到」那类判读文案 */
-    private void stopScan0(boolean byUser) {
-        boolean was = state == S_SCANNING;
+    /** 只收摊扫描相关的定时器 / 广播 / LE 扫描（不动连接状态）。 */
+    private void cancelScanWork() {
         H.removeCallbacks(stopScan);
         H.removeCallbacks(startClassicTask);
         stopLe();
         try { if (A != null && A.isDiscovering()) A.cancelDiscovery(); } catch (Throwable ignored) { }
         if (rx != null) { try { app.unregisterReceiver(rx); } catch (Throwable ignored) { } rx = null; }
+    }
+
+    /** @param byUser 用户点了「停止扫描」：不再往状态栏写「没扫到」那类判读文案 */
+    private void stopScan0(boolean byUser) {
+        boolean was = state == S_SCANNING;
+        cancelScanWork();
         if (was) state = S_IDLE;
         int n;
         synchronized (found) { n = found.size(); }
@@ -493,21 +498,33 @@ public final class Lamp {
         fire();
     }
 
+    /**
+     * 用户主动断开：不管正在扫描、连接中还是已连接，都一口气停干净回到空闲。
+     * 页面上的「断开 / 取消连接 / 停止扫描」都走这里；旧 GATT 的迟到回调会被 g != G 挡掉。
+     */
     public void disconnect() {
         closed = true;
+        cancelScanWork();
         H.removeCallbacks(keepAlive);
-        try { if (G != null) G.disconnect(); } catch (Throwable ignored) { }
-        try { if (G != null) G.close(); } catch (Throwable ignored) { }
+        BluetoothGatt g = G;
         G = null;
+        wc = null; nc = null; kc = null;
+        try { if (g != null) g.disconnect(); } catch (Throwable ignored) { }
+        try { if (g != null) g.close(); } catch (Throwable ignored) { }
         state = S_IDLE;
         armed = false;
         filling = false;
+        lastError = "";
+        retry = 0;
+        Log.i(TAG, "灯：已断开 / 已停止扫描");
         fire();
     }
 
     private final BluetoothGattCallback CB = new BluetoothGattCallback() {
 
         @Override public void onConnectionStateChange(BluetoothGatt g, int status, int ns) {
+            // 已被断开/重连替换掉的旧 GATT 回调迟到：不能让它改掉当前状态或错误文案
+            if (g != G) return;
             if (ns == BluetoothProfile.STATE_CONNECTED) {
                 retry = 0;
                 lastError = "";
@@ -532,6 +549,7 @@ public final class Lamp {
         }
 
         @Override public void onServicesDiscovered(BluetoothGatt g, int status) {
+            if (g != G) return;
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 lastError = "灯服务发现失败"; state = S_IDLE; fire(); return;
             }
@@ -572,10 +590,12 @@ public final class Lamp {
         }
 
         @Override public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
+            if (g != G) return;
             parse(c.getValue());
         }
 
         @Override public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c, int st) {
+            if (g != G) return;
             if (st == 0 && c.getValue() != null) {
                 String s = new String(c.getValue()).trim();
                 if (s.length() > 0 && !s.startsWith("FC")) { /* 固件版本串，忽略 */ }
