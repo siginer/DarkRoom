@@ -1111,14 +1111,19 @@ final class LivePhotoExport {
         }
     }
 
-    /** 回读校验：偏移量指到的位置必须正好是 MP4 的 ftyp。 */
+    /**
+     * 回读校验：offset 是「从文件末尾往回数到 MP4 起始位置」的字节数（MicroVideoOffset 语义），
+     * 所以 total - offset 应落在 MP4 的 ftyp；MP4 本身长度应等于 offset（紧跟在 JPEG 后、末尾无其他数据）。
+     */
     private static void verifyMotionPhoto(File f, long offset, long mp4Len) throws Exception {
         long total = f.length();
-        if (offset <= 0L || offset > total) throw new Exception("动态照片偏移量超出文件长度");
-        if (total - offset != mp4Len) throw new Exception("动态照片偏移量与片段长度对不上");
+        if (offset <= 0L || offset >= total) throw new Exception("动态照片偏移量超出文件长度");
+        if (mp4Len <= 0L || offset != mp4Len) throw new Exception("动态照片偏移量与片段长度对不上");
+        long mp4Start = total - offset;
+        if (mp4Start < 2L || total - mp4Start != mp4Len) throw new Exception("动态照片偏移量与片段长度对不上");
         RandomAccessFile raf = new RandomAccessFile(f, "r");
         try {
-            raf.seek(total - offset);
+            raf.seek(mp4Start);
             byte[] head = new byte[8];
             raf.readFully(head);
             String box;

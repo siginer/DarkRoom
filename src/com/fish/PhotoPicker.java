@@ -577,10 +577,10 @@ public final class PhotoPicker {
                             if (closed) return;
                             if (idx < cellBmps.length) cellBmps[idx] = bmp;
                             View cell = idx < cells.length ? cells[idx] : null;
-                            if (cell instanceof LinearLayout && ((LinearLayout) cell).getChildCount() > 0) {
-                                View v = ((LinearLayout) cell).getChildAt(0);
-                                if (v instanceof ImageView) ((ImageView) v).setImageBitmap(bmp);
-                            }
+                            // 格子是 FrameLayout（子 0 是缩略图 ImageView）：按 ViewGroup 取第 0 个子视图。
+                            // 之前写成 instanceof LinearLayout 永远不成立，缩略图解码了也贴不进格子 → 全是黑底。
+                            View v = (cell instanceof ViewGroup) ? ((ViewGroup) cell).getChildAt(0) : null;
+                            if (v instanceof ImageView) ((ImageView) v).setImageBitmap(bmp);
                         }
                     });
                 }

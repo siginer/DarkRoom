@@ -62,6 +62,15 @@ public final class HdrMertens {
         public float sharpen = DEFAULT_SHARPEN;  // USM
         /** 运动鬼影抑制（局部 NCC 一致性），保守默认值 */
         public final HdrGhost.Options ghost = new HdrGhost.Options();
+        public boolean rotation, strongGhost, needDetailWeights;
+        public byte[] motion;
+        public void setGhost(int level) {
+            ghost.enabled = level > 0;
+            strongGhost = level >= 3;
+            ghost.t0 = level == 1 ? .48f : strongGhost ? .78f : .60f;
+            ghost.t1 = level == 1 ? .15f : strongGhost ? .42f : .25f;
+            ghost.floor = level == 1 ? .52f : strongGhost ? .02f : .20f;
+        }
     }
 
     /** UI「HDR 强度」滑块 0~100 → 三个观感参数（页面已去掉滑块，保留供调试）。 */
@@ -104,6 +113,8 @@ public final class HdrMertens {
     public static final class FloatResult {
         public int w, h;
         public float[] r, g, b;
+        Transforms transforms;
+        byte[][] confidence;
     }
 
     /**
@@ -120,7 +131,8 @@ public final class HdrMertens {
         final int N = w * h;
         if (n < 1 || w < 8 || h < 8) return null;
 
-        Transforms tr = estimateTransforms(frames, refIndex, w, h, cb);
+        Transforms tr = estimateTransforms(frames, refIndex, w, h, cb, p.rotation);
+        byte[][] confidence = p.needDetailWeights ? new byte[n][] : null;
         if (cb != null) cb.onStep("对齐完成（" + describeShifts(tr, refIndex) + "）");
 
         // ---- Pass 1: 原始权重 + 逐像素归一化（v81：在旋转+平移对齐后的图上算权重）
@@ -143,7 +155,13 @@ public final class HdrMertens {
                 float[] lum = luma(r, g, b, N);
                 float[] f = HdrGhost.factor(refLum, lum, w, h, p.ghost);
                 float ratio = HdrGhost.penalizedRatio(f);
-                if (ratio < 0.5f) {
+                if (p.motion != null && p.motion.length >= N) for (int i=0;i<N;i++)
+                    p.motion[i]=(byte)Math.max(p.motion[i]&255, Math.round(255*(1-f[i])));
+                if (confidence != null) {
+                    confidence[k]=new byte[N];
+                    for(int i=0;i<N;i++) confidence[k][i]=(byte)Math.round(255*f[i]);
+                }
+                if (ratio < 0.5f || p.strongGhost) {
                     float[] wk = W[k];
                     for (int i = 0; i < N; i++) wk[i] *= f[i];
                     if (cb != null) cb.onStep("鬼影抑制 f" + k + "：降权 "
@@ -270,6 +288,7 @@ public final class HdrMertens {
         FloatResult fr = new FloatResult();
         fr.w = w;
         fr.h = h;
+        fr.transforms = tr; fr.confidence = confidence;
         fr.r = rr;
         fr.g = rg;
         fr.b = rb;
@@ -703,6 +722,10 @@ public final class HdrMertens {
     static final int[][] SHIFT_RADIUS = {{6, 4, 4, 4}};
 
     static Transforms estimateTransforms(int[][] frames, int refIndex, int w, int h, Progress cb) {
+        return estimateTransforms(frames,refIndex,w,h,cb,ROTATION_ENABLED);
+    }
+
+    private static Transforms estimateTransforms(int[][] frames, int refIndex, int w, int h, Progress cb, boolean rotation) {
         final int n = frames.length;
         Transforms out = new Transforms();
         out.t = new float[n][2];
@@ -733,9 +756,13 @@ public final class HdrMertens {
                 for (int oy = -rad; oy <= rad; oy++) {
                     for (int ox = -rad; ox <= rad; ox++) {
                         float c = ncc(feat[refIndex][l], feat[k][l], fw, fh, cy + oy, cx + ox);
-                        if (c > best) { best = c; bestY = cy + oy; bestX = cx + ox; }
+                        if (c > best || (c == best && oy * oy + ox * ox < (bestY - cy) * (bestY - cy) + (bestX - cx) * (bestX - cx))) {
+                            best = c; bestY = cy + oy; bestX = cx + ox;
+                        }
                     }
                 }
+                // 低纹理或整片剪白时，保留上一层可信位置，不要选搜索窗左上角。
+                if (best < 0.08f) continue;
                 dy = bestY * f;
                 dx = bestX * f;
             }
@@ -747,7 +774,7 @@ public final class HdrMertens {
                 float cyP = ncc(feat[refIndex][3], feat[k][3], w, h, dy + 1, dx);
                 float cxM = ncc(feat[refIndex][3], feat[k][3], w, h, dy, dx - 1);
                 float cxP = ncc(feat[refIndex][3], feat[k][3], w, h, dy, dx + 1);
-                if (c0 > -1.9f && cyM > -1.9f && cyP > -1.9f && cxM > -1.9f && cxP > -1.9f) {
+                if (c0 >= 0.08f && cyM > -1.9f && cyP > -1.9f && cxM > -1.9f && cxP > -1.9f) {
                     float denY = cyM - 2f * c0 + cyP;
                     if (denY < -1e-6f) {
                         float t = 0.5f * (cyM - cyP) / denY;
@@ -766,7 +793,7 @@ public final class HdrMertens {
             // ---- v81：旋转补偿（默认关闭，见 ROTATION_ENABLED 注释）。相机手持每帧有约
             //   0.1~0.3° 的滚转；实测角度估计不稳，故当前只用亚像素平移。
             float bestTh = 0f;
-            if (ROTATION_ENABLED) try {
+            if (rotation && w>=320 && h>=320) try {
                 final int f = 2;
                 int fw = w / f, fh = h / f;
                 float[] a = feat[refIndex][2], bf = feat[k][2];
@@ -795,8 +822,8 @@ public final class HdrMertens {
                 }
                 // 守门：角度太大 / NCC 太差 / 相对不旋转没有提升 → 回退纯平移
                 float c0rot = nccRot(a, bf, fw, fh, cy, cx, 0f);
-                if (bestC < 0.2f || Math.abs(bestTh) > Math.toRadians(0.8)
-                        || bestC <= c0rot + 0.0015f) {
+                if (bestC < 0.45f || Math.abs(bestTh) > Math.toRadians(0.48)
+                        || bestC <= c0rot + 0.015f) {
                     bestTh = 0f;
                 } else {
                     // 旋转后在全分辨率上做一次亚像素平移（3x3 NCC + 抛物线）
@@ -837,6 +864,13 @@ public final class HdrMertens {
                 }
             } catch (Throwable ignored) {
                 bestTh = 0f;
+            }
+            // 只有全分辨率复核也优于纯平移时才使用旋转。
+            if (bestTh != 0f) {
+                float[] a = feat[refIndex][3], b = feat[k][3];
+                float initial = nccRot(a,b,w,h,Math.round(fdy),Math.round(fdx),0f);
+                float candidate = nccRot(a,b,w,h,Math.round(out.t[k][0]),Math.round(out.t[k][1]),bestTh);
+                if(candidate < initial + .01f) { bestTh=0; out.t[k][0]=fdy; out.t[k][1]=fdx; }
             }
             out.rot[k] = bestTh;
         }

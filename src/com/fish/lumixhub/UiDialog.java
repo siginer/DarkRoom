@@ -379,7 +379,7 @@ public final class UiDialog {
             if (old != null && old.getParent() == content) content.removeView(old);
 
             final TextView t = Ui.text(a, msg, 14, M3.ON_SURFACE, false);
-            t.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGHEST, 20));
+            t.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGHEST, Ui.R_BTN));
             t.setPadding(Ui.dp(a, 18), Ui.dp(a, Ui.S3), Ui.dp(a, 18), Ui.dp(a, Ui.S3));
             t.setTag("lumix-hud");   // 与 TransferHud 一致：首页触摸闸门会跳过它
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2,

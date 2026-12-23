@@ -104,6 +104,9 @@ public final class LutStudioPage {
     private LinearLayout camBox;
     private final List<LumixLabClient.LutSlot> camSlots = new ArrayList<LumixLabClient.LutSlot>();
     private int pendingUploadSlot = -1;
+    /** 导入前选的 LUT 类型 / 色彩空间，选文件期间暂存。 */
+    private int pendingImportType = LutMeta.TYPE_LOOK;
+    private String pendingImportSpace = LutMeta.SPACE_709;
     /** 本机 LUT 卡片预览用的样片；只解一次，所有 LUT 共用。 */
     private Bitmap lutSample;
     private boolean lutSampleTried;
@@ -301,8 +304,7 @@ public final class LutStudioPage {
         });
         bar.addText("导入 .cube", new View.OnClickListener() {
             @Override public void onClick(View v) {
-                pendingUploadSlot = -1;
-                pickCube();
+                pickCubeWithMeta(-1);
             }
         });
         bar.addIcon(M3Icon.REFRESH, new View.OnClickListener() {
@@ -617,8 +619,7 @@ public final class LutStudioPage {
                     "右上角「导入 .cube」，或在「官方 LUT」里下载社区风格。",
                     "导入 .cube", new View.OnClickListener() {
                         @Override public void onClick(View v) {
-                            pendingUploadSlot = -1;
-                            pickCube();
+                            pickCubeWithMeta(-1);
                         }
                     }));
             return;
@@ -638,8 +639,7 @@ public final class LutStudioPage {
                     "右上角「导入 .cube」，或在「官方 LUT」里下载社区风格。",
                     "导入 .cube", new View.OnClickListener() {
                         @Override public void onClick(View v) {
-                            pendingUploadSlot = -1;
-                            pickCube();
+                            pickCubeWithMeta(-1);
                         }
                     }));
             return;
@@ -771,7 +771,9 @@ public final class LutStudioPage {
         TextView nm = Ui.oneLine(Ui.text(a, name, 13, M3.ON_SURFACE, true));
         nm.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         card.addView(nm, Ui.lpMargin(a, -1, -2, 0, Ui.S2, Ui.S2, 0));
-        card.addView(Ui.caption(a, metaOf(f)), Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
+        TextView metaTv = Ui.oneLine(Ui.caption(a, metaOf(f)));
+        metaTv.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(metaTv, Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
 
         TextView use = Ui.button(a, "套照片", Ui.BTN_SECONDARY, Ui.TOUCH, new View.OnClickListener() {
             @Override public void onClick(View v) { pickPhotoForLut(name); }
@@ -780,10 +782,12 @@ public final class LutStudioPage {
         return card;
     }
 
-    private static String metaOf(File f) {
+    private String metaOf(File f) {
         String low = f.getName().toLowerCase(Locale.US);
         String kind = low.endsWith(".cube") ? "cube" : (low.endsWith(".3dl") ? "3dl" : "png");
-        return kind + " · " + String.format(Locale.US, "%.1f KB", f.length() / 1024.0);
+        String tag = LutMeta.brief(a, f.getName());
+        String size = String.format(Locale.US, "%.1f KB", f.length() / 1024.0);
+        return (tag.isEmpty() ? "" : tag + " · ") + kind + " · " + size;
     }
 
     /** 本机 LUT 卡片预览：用最近一张本机照片套这个 LUT，后台生成后回填。 */
@@ -939,6 +943,8 @@ public final class LutStudioPage {
         // 名称
         LinearLayout nameCard = Ui.card(a);
         nameCard.addView(Ui.h3(a, name), new LinearLayout.LayoutParams(-1, -2));
+        nameCard.addView(new Ui.Kv(a, "类型", LutMeta.describe(a, f.getName())).view,
+                Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         nameCard.addView(new Ui.Kv(a, "格式", formatOf(f)).view,
                 Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         nameCard.addView(new Ui.Kv(a, "大小", String.format(Locale.US, "%.1f KB", f.length() / 1024.0)).view,
@@ -1114,6 +1120,7 @@ public final class LutStudioPage {
                 "删除", new Runnable() {
                     @Override public void run() {
                         f.delete();
+                        LutMeta.remove(a, f.getName());
                         renderLocalGrid();
                         toast("已删除");
                     }
@@ -1346,7 +1353,7 @@ public final class LutStudioPage {
         TextView rk = Ui.text(a, "#" + rank, 11, rank <= 3 ? M3.PRIMARY : M3.TEXT_3, rank <= 3);
         rk.setGravity(Gravity.CENTER);
         rk.setPadding(Ui.dp(a, Ui.S2), Ui.dp(a, 2), Ui.dp(a, Ui.S2), Ui.dp(a, 2));
-        rk.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGHEST, 10));
+        rk.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGHEST, Ui.R_BTN));
         FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
         rlp.leftMargin = Ui.dp(a, Ui.S2);
         rlp.topMargin = Ui.dp(a, Ui.S2);
@@ -1711,8 +1718,7 @@ public final class LutStudioPage {
             LinearLayout acts = Ui.hbox(a);
             TextView write = Ui.button(a, "写入", Ui.BTN_SECONDARY, Ui.TOUCH, new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    pendingUploadSlot = sl.id;
-                    pickCube();
+                    pickCubeWithMeta(sl.id);
                 }
             });
             acts.addView(write, lpWeightL(0, 1f));
@@ -1916,6 +1922,19 @@ public final class LutStudioPage {
 
     // ==================== 文件 / 图片 ====================
 
+    /** 导入前先选 LUT 类型 / 色彩空间，再打开文件选择器；取消不改任何状态。 */
+    private void pickCubeWithMeta(final int slot) {
+        pendingUploadSlot = -1;
+        LutMeta.pick(a, new LutMeta.OnPicked() {
+            @Override public void onPicked(int type, String space) {
+                pendingImportType = type;
+                pendingImportSpace = space;
+                pendingUploadSlot = slot;
+                pickCube();
+            }
+        });
+    }
+
     private void pickCube() {
         try {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -1942,6 +1961,8 @@ public final class LutStudioPage {
             while (is != null && (n = is.read(buf)) > 0) fos.write(buf, 0, n);
             if (is != null) is.close();
             fos.close();
+            LutMeta.put(a, dest.getName(), pendingImportType, pendingImportSpace);
+            String tag = LutMeta.shortLabel(new LutMeta.Meta(pendingImportType, pendingImportSpace));
             renderLocalGrid();
             if (pendingUploadSlot >= 0 && dest.getName().toLowerCase(Locale.US).endsWith(".cube")) {
                 int slot = pendingUploadSlot;
@@ -1949,7 +1970,7 @@ public final class LutStudioPage {
                 sendFileToSlot(dest, slot);
             } else {
                 pendingUploadSlot = -1;
-                status(Ui.TONE_OK, "已加入本机 LUT 库：" + dest.getName());
+                status(Ui.TONE_OK, "已加入本机 LUT 库：" + dest.getName() + "（" + tag + "）");
                 toast("已加入本机 LUT 库：" + dest.getName());
             }
         } catch (Throwable t) {

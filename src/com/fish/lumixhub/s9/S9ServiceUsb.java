@@ -12,6 +12,7 @@ import android.hardware.usb.UsbManager;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Locale;
 
 /**
  * 服务模式 04DA:2370 的厂商接口协议（移植自仓库 tools/mlservice.py）。
@@ -253,6 +254,31 @@ public final class S9ServiceUsb implements AutoCloseable {
         byte[] afterLive = readCbw(pktConfig(0x10, true));
         byte[] expect = Arrays.copyOf(st.cfgLive, st.cfgLive.length);
         expect[0x680] = 0x01;
+        expect[0x681] = 0x00;
+        if (!Arrays.equals(afterLive, expect)) {
+            int diffAt = -1;
+            for (int i = 0; i < Math.min(afterLive.length, expect.length); i++) {
+                if (afterLive[i] != expect[i]) { diffAt = i; break; }
+            }
+            throw new IOException("live RAM 回读与预期不一致（首个差异偏移 0x" + Integer.toHexString(diffAt) + "）");
+        }
+        byte[] after10 = readCbw(pktConfig(0x10, false));
+        byte[] after11 = readCbw(pktConfig(0x11, false));
+        if (!Arrays.equals(after10, st.cfg10) || !Arrays.equals(after11, st.cfg11))
+            throw new IOException("存档配置 bank 0x10/0x11 被意外改动，已中止！");
+    }
+
+    /** 写 RAM 选择子 0x9340=0（关闭串口控制台）并按校验逻辑回读核对；与 mlservice.py disable-console 一致。 */
+    public void disableConsole(Probe st) throws IOException {
+        if (st.w10 != 0 || st.w11 != 0)
+            throw new IOException(String.format(Locale.US,
+                    "存档配置的 0x9340 非原厂值（saved 0x10=0x%04X / 0x11=0x%04X），已中止", st.w10, st.w11));
+        byte[] ack = exchange(pktSelector(0), 0x01);
+        for (byte b : ack) if (b != 0) throw new IOException("selector ACK 非全零: " + hex(ack));
+
+        byte[] afterLive = readCbw(pktConfig(0x10, true));
+        byte[] expect = Arrays.copyOf(st.cfgLive, st.cfgLive.length);
+        expect[0x680] = 0x00;
         expect[0x681] = 0x00;
         if (!Arrays.equals(afterLive, expect)) {
             int diffAt = -1;

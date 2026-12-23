@@ -49,8 +49,8 @@ public final class AppSettings {
     public static boolean remoteInBackground() { return get(K_REMOTE_BG, true); }
     public static void setRemoteInBackground(boolean v) { put(K_REMOTE_BG, v); }
 
-    /** 自动传输新照片：相机拍完后自动下载到本机（默认开，可在「拍摄与传输」里关）。 */
-    public static boolean autoTransfer() { return get(K_AUTO_TRANSFER, true); }
+    /** 自动传输新照片：相机拍完后自动下载到本机（自动化功能出厂默认关闭，可在「拍摄与传输」里开）。 */
+    public static boolean autoTransfer() { return get(K_AUTO_TRANSFER, false); }
     public static void setAutoTransfer(boolean v) { put(K_AUTO_TRANSFER, v); }
 
     /** 诊断日志：默认关闭；排查问题时在「设置 → 诊断」开启（写 diag.log + 显示页内日志）。 */

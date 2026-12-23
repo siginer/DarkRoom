@@ -143,6 +143,7 @@ public final class LocalGallery {
         LinearLayout selLine = Ui.hbox(a);
         selectionTv = Ui.text(a, "已选 0", PhotoPicker.PickerKit.SP_BODY, M3.ON_SURFACE, true);
         selLine.addView(selectionTv, new LinearLayout.LayoutParams(0, -2, 1f));
+        selLine.addView(action("同步调色", v -> EditorPage.syncLook(a,selectedPaths)),Ui.lp(-2,Ui.dp(a,Ui.TOUCH)));
         selLine.addView(action("取消", new View.OnClickListener() {
             @Override public void onClick(View v) { exitSelection(); }
         }), new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));

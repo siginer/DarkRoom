@@ -46,12 +46,16 @@ public final class CameraFilesPage {
     /** 关页后置 true：排队中的 UI 回调一律作废，不再往已移除的页面刷新或弹窗。 */
     private volatile boolean closed;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    /** 图库读取独立线程：读取可取消，下载不再排在 40 页全量扫描后面。 */
+    private final ExecutorService loader = Executors.newSingleThreadExecutor();
 
     private LumixCam cam;
     private CamGallery gallery;
     private TextView statusTv;
     /** 顶部预览条：当前下载 / 最近操作的照片文件名 + 大小（与另两处选片页共用）。 */
     private PhotoPicker.PickerKit.PreviewBar previewBar;
+    private View previewBarView;
+    private LinearLayout ctrlCard;
     private LinearLayout emptyBox;
     private LinearLayout loadingBox;
     private LinearLayout progressBox;
@@ -62,7 +66,10 @@ public final class CameraFilesPage {
     private ProgressBar totalBar;
 
     private int batchIndex, batchTotal;
-    private boolean busy;
+    private volatile boolean busy;
+    /** 图库读取中（独立于下载 busy）；refreshCancelled 让分页读取尽快停下。 */
+    private volatile boolean refreshing;
+    private volatile boolean refreshCancelled;
     private boolean permDialogShown;
 
     // 下载速度 / 双进度（worker 写，UI 线程读）
@@ -171,7 +178,10 @@ public final class CameraFilesPage {
         I.closed = true;
         // 收尾回调会被 closed 挡掉，这里补一次，别让屏幕一直亮着
         try { I.a.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); } catch (Throwable ignored) { }
+        I.refreshCancelled = true;
+        try { if (I.cam != null) I.cam.cancelList(); } catch (Throwable ignored) { }
         I.worker.shutdownNow();
+        try { I.loader.shutdownNow(); } catch (Throwable ignored) { }
         try {
             ViewGroup p = (ViewGroup) I.root.getParent();
             if (p != null) p.removeView(I.root);
@@ -218,11 +228,12 @@ public final class CameraFilesPage {
         // 顶部预览条：与另两处选片页共用（当前操作 / 最近下载的照片文件名 + 大小）
         previewBar = PhotoPicker.PickerKit.previewBar(a);
         previewBar.set("未选择照片", "");
+        previewBarView = previewBar.view;
         LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(-1, -2);
         pblp.leftMargin = pad;
         pblp.rightMargin = pad;
         pblp.topMargin = Ui.dp(a, Ui.S2);
-        root.addView(previewBar.view, pblp);
+        root.addView(previewBarView, pblp);
 
         // 控制卡：下载格式（分段控件）+ 手动合成入口（原来挤在顶栏第二行）
         LinearLayout ctrl = Ui.card(a);
@@ -257,6 +268,7 @@ public final class CameraFilesPage {
             ctrl.addView(hdrBtn, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S3, 0, 0));
         }
 
+        ctrlCard = ctrl;
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
         clp.leftMargin = pad;
         clp.rightMargin = pad;
@@ -276,8 +288,10 @@ public final class CameraFilesPage {
                 @Override public void onDownload(CamFile f, boolean raw) { download(f, raw); }
                 @Override public void onDownloadSelected(List<CamFile> list) { downloadSelected(list); }
                 @Override public void onComposeSelected(List<CamFile> list) { composeSelected(list); }
+                @Override public void onSelectionModeChanged(boolean selecting) { applySelectionChrome(selecting); }
             });
         }
+        applySelectionChrome(gallery != null && gallery.isSelecting());
         stage.addView(gallery.view(), new FrameLayout.LayoutParams(-1, -1));
 
         // 加载中占位：读取相机图库的时候给个进度条，不要留白屏
@@ -391,6 +405,7 @@ public final class CameraFilesPage {
 
             root.removeAllViews();
             build(false);
+            applySelectionChrome(gallery != null && gallery.isSelecting());
 
             // ---- 数据接回去 ----
             if (previewBar != null && pvName.length() > 0) previewBar.set(pvName, pvMeta);
@@ -457,9 +472,53 @@ public final class CameraFilesPage {
      */
     private static List<CamFile> cachedList;
 
+    /** 选择模式下隐藏预览条 / 下载格式控制卡，把屏幕让给网格和操作条。 */
+    private void applySelectionChrome(boolean selecting) {
+        try {
+            if (previewBarView != null) previewBarView.setVisibility(selecting ? View.GONE : View.VISIBLE);
+            if (ctrlCard != null) ctrlCard.setVisibility(selecting ? View.GONE : View.VISIBLE);
+        } catch (Throwable ignored) { }
+    }
+
+    /** 开始下载前让后台图库读取尽快停下，避免两个请求同时占相机；最多等 8 秒。 */
+    private void stopBackgroundRefresh() {
+        refreshCancelled = true;
+        try { if (cam != null) cam.cancelList(); } catch (Throwable ignored) { }
+        long deadline = System.currentTimeMillis() + 8000L;
+        while (refreshing && !closed && System.currentTimeMillis() < deadline) {
+            try { Thread.sleep(80); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (closed) return;
+                if (loadingBox != null && loadingBox.getVisibility() == View.VISIBLE) {
+                    loadingBox.setVisibility(View.GONE);
+                }
+                if (gallery != null && gallery.view().getVisibility() != View.VISIBLE
+                        && cachedList != null && !cachedList.isEmpty()) {
+                    gallery.view().setVisibility(View.VISIBLE);
+                }
+            }
+        });
+    }
+
+    /** 全量图库扫完 / 失败后恢复网格缩略图；下载或大图正占用相机时交给它们收尾再恢复。 */
+    private void maybeUnpauseThumbs() {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (closed || busy || refreshCancelled) return;
+                if (gallery != null && !gallery.hasDetail()) gallery.setThumbPaused(false);
+            }
+        });
+    }
+
     private void refresh() {
-        cam = WifiPage.currentCam();
-        if (cam == null) {
+        final LumixCam c = WifiPage.currentCam();
+        cam = c;
+        if (c == null) {
             gallery.view().setVisibility(View.GONE);
             emptyBox.setVisibility(View.VISIBLE);
             loadingBox.setVisibility(View.GONE);
@@ -467,52 +526,107 @@ public final class CameraFilesPage {
             if (previewBar != null) previewBar.set("未选择照片", "相机未连接");
             return;
         }
-        if (busy) return;
-        busy = true;
-        // 不能先铺上次的缓存：一铺就会立刻给 74 张旧图排队拉缩略图，
+        if (busy || refreshing) return;
+        refreshing = true;
+        refreshCancelled = false;
+        // 不能先铺上次的缓存：一铺就会立刻给旧图排队拉缩略图，
         // 相机媒体接口一次只处理一个请求，refresh 自己的 gallery/info 反而被挤成
-        // 403/401，页面永远停在“正在刷新…”，新拍的照片也永远进不来。
-        // 这里先把网格清空，等 listAll 真正返回新列表后再统一加载缩略图。
+        // 403/401。这里先把网格清空，等第一批结果回来再铺。
         try { gallery.setFiles(new java.util.ArrayList<CamFile>()); } catch (Throwable ignored) { }
-        // 读取中：网格先藏起来，只留进度占位（原来清空网格后空状态和进度会叠在一起）
         gallery.view().setVisibility(View.INVISIBLE);
         emptyBox.setVisibility(View.GONE);
         loadingBox.setVisibility(View.VISIBLE);
         statusTv.setText("正在读取相机…");
         if (previewBar != null) previewBar.set("正在读取相机图库…", "");
-        worker.execute(new Runnable() {
+        loader.execute(new Runnable() {
             @Override public void run() {
                 try {
-                    final List<CamFile> list = cam.listAll(2000);
-                    cachedList = list;
-                    // 读图库会把相机切到 play；读完立刻切回拍摄态，避免"看一次图库就拍不了照"
-
+                    final boolean isLab = c.lab;
+                    final int QUICK = 80;
+                    List<CamFile> quick = null;
+                    boolean needFull = false;
+                    try {
+                        // 第一步先取最新的一批（Lab 只读 1~2 页），网格尽快出来；
+                        // 剩余的在后台继续读：可以取消，下载也不用排在 40 页全量扫描后面。
+                        quick = isLab ? c.listAll(QUICK) : c.listAll(2000);
+                        if (refreshCancelled || closed) return;
+                        needFull = isLab && quick != null && !quick.isEmpty()
+                                && (quick.size() >= QUICK || c.lastListPartial());
+                        final boolean pauseThumbs = needFull;
+                        final List<CamFile> show = quick;
+                        cachedList = show;
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (closed || refreshCancelled) return;
+                                gallery.setCam(c);
+                                // 全量还在后台扫时先暂停缩略图：相机一次只接一个请求，
+                                // 避免几十张缩略图把 gallery/info 挤成 403；网格先出文件名/时间。
+                                if (pauseThumbs) gallery.setThumbPaused(true);
+                                gallery.setFiles(show);
+                                gallery.view().setVisibility(View.VISIBLE);
+                                gallery.scrollToTop();
+                                emptyBox.setVisibility(View.GONE);
+                                loadingBox.setVisibility(View.GONE);
+                                int n = show == null ? 0 : show.size();
+                                statusTv.setText(n + " 张 · " + (c.model == null ? "" : c.model)
+                                        + " · 退出相册后自动恢复拍摄");
+                                if (previewBar != null) previewBar.set("未选择照片", "共 " + n + " 张");
+                                if (!pauseThumbs) maybeUnpauseThumbs();
+                            }
+                        });
+                    } catch (Throwable t) {
+                        if (refreshCancelled || closed) return;
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (closed) return;
+                                loadingBox.setVisibility(View.GONE);
+                                gallery.view().setVisibility(View.VISIBLE);
+                                statusTv.setText("读取失败：" + t.getMessage() + "（回相机页检查连接）");
+                                if (previewBar != null) previewBar.set("读取失败", "");
+                            }
+                        });
+                        return;
+                    }
+                    if (!needFull) return;
+                    // 第二步：继续读全量（上限 2000），期间不占 busy，用户可以立刻勾选 / 下载
+                    List<CamFile> full = null;
+                    try {
+                        full = c.listAll(2000);
+                    } catch (Throwable t) {
+                        Diag.log("wifi", "图库全量读取失败（保留前 "
+                                + (quick == null ? 0 : quick.size()) + " 张）：" + t.getMessage());
+                    }
+                    if (refreshCancelled || closed || full == null || full.isEmpty()) {
+                        maybeUnpauseThumbs();
+                        return;
+                    }
+                    List<CamFile> merged = full;
+                    if (c.lastListPartial() && quick != null && !quick.isEmpty()) {
+                        // 半途超时：full 可能只覆盖较早的一段，把先拿到的最新一批并回来
+                        merged = new java.util.ArrayList<CamFile>(quick);
+                        java.util.Set<String> ids = new java.util.HashSet<String>();
+                        for (CamFile f : quick) if (f != null) ids.add(f.id);
+                        for (CamFile f : full) if (f != null && ids.add(f.id)) merged.add(f);
+                    }
+                    if (quick != null && merged.size() <= quick.size()) {
+                        maybeUnpauseThumbs();
+                        return;
+                    }
+                    cachedList = merged;
+                    final List<CamFile> showFull = merged;
                     ui.post(new Runnable() {
                         @Override public void run() {
-                            if (closed) return;
-                            gallery.setCam(cam);
-                            gallery.setFiles(list);
-                            gallery.view().setVisibility(View.VISIBLE);
-                            gallery.scrollToTop();
-                            emptyBox.setVisibility(View.GONE);
-                            loadingBox.setVisibility(View.GONE);
-                            statusTv.setText(list.size() + " 张 · " + (cam.model == null ? "" : cam.model)
+                            if (closed || refreshCancelled) return;
+                            gallery.updateFiles(showFull);
+                            int n = showFull.size();
+                            statusTv.setText(n + " 张 · " + (c.model == null ? "" : c.model)
                                     + " · 退出相册后自动恢复拍摄");
-                            if (previewBar != null) previewBar.set("未选择照片", "共 " + list.size() + " 张");
-                        }
-                    });
-                } catch (Throwable t) {
-                    ui.post(new Runnable() {
-                        @Override public void run() {
-                            if (closed) return;
-                            loadingBox.setVisibility(View.GONE);
-                            gallery.view().setVisibility(View.VISIBLE);
-                            statusTv.setText("读取失败：" + t.getMessage() + "（回相机页检查连接）");
-                            if (previewBar != null) previewBar.set("读取失败", "");
+                            if (previewBar != null) previewBar.set("未选择照片", "共 " + n + " 张");
+                            if (!busy && !gallery.hasDetail()) gallery.setThumbPaused(false);
                         }
                     });
                 } finally {
-                    busy = false;
+                    refreshing = false;
                 }
             }
         });
@@ -626,6 +740,15 @@ public final class CameraFilesPage {
                 final java.util.List<String> jpgPaths = new java.util.ArrayList<>();
                 final java.util.List<String> allPaths = new java.util.ArrayList<>();
                 final java.util.List<String> failures = new java.util.ArrayList<>();
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (closed) return;
+                        progressBox.setVisibility(View.VISIBLE);
+                        progressBar.setIndeterminate(true);
+                        progressTv.setText("准备下载…");
+                    }
+                });
+                stopBackgroundRefresh();
                 Diag.log("dl", "相机文件批量下载开始：选中 " + batchTotal + " 项 · 格式=" + fmt);
                 // 整批的字节总量：每个文件的通道大小都提前知道，整批进度才按字节加权
                 long batchPlan = 0;
@@ -865,6 +988,15 @@ public final class CameraFilesPage {
         batchCancelled = false;
         worker.execute(new Runnable() {
             @Override public void run() {
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (closed) return;
+                        progressBox.setVisibility(View.VISIBLE);
+                        progressBar.setIndeterminate(true);
+                        progressTv.setText("准备合成…");
+                    }
+                });
+                stopBackgroundRefresh();
                 final java.util.List<String> paths = new java.util.ArrayList<>();
                 final java.util.List<String> failures = new java.util.ArrayList<>();
                 int i = 0;
@@ -988,6 +1120,7 @@ public final class CameraFilesPage {
         worker.execute(new Runnable() {
             @Override public void run() {
                 startProgress((f.video ? "[视频] " : "") + f.name);
+                stopBackgroundRefresh();
                 try {
                     File saved = cam.download(f, raw, LumixCam.defaultDir(), new LumixCam.Progress() {
                         @Override public void on(long done, long total) { updateProgress(done, total); }
@@ -1021,6 +1154,8 @@ public final class CameraFilesPage {
     }
 
     private void startProgress(String name) {
+        // 下载时暂停网格缩略图：相机媒体接口一次只接一个请求，别再让几十张缩略图抢通道
+        if (gallery != null) { try { gallery.setThumbPaused(true); } catch (Throwable ignored) { } }
         ui.post(new Runnable() {
             @Override public void run() {
                 try { a.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); }
@@ -1201,6 +1336,7 @@ public final class CameraFilesPage {
     }
 
     private void finishProgress(final String msg) {
+        if (gallery != null) { try { gallery.setThumbPaused(false); } catch (Throwable ignored) { } }
         ui.removeCallbacks(progressRender);
         ui.post(new Runnable() {
             @Override public void run() {

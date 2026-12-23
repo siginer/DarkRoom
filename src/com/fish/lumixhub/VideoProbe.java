@@ -269,7 +269,7 @@ public final class VideoProbe {
         if (mime == null || mime.length() == 0) return out;
         MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
         MediaCodecInfo[] infos = list.getCodecInfos();
-        if (infos == null) return out;
+        if (infos == null) return null;
         boolean hasSize = info.width > 0 && info.height > 0;
         for (int i = 0; i < infos.length; i++) {
             MediaCodecInfo ci = infos[i];
@@ -709,7 +709,7 @@ public final class VideoProbe {
         if (mime == null || mime.length() == 0) { r.unknown = true; return r; }
         r.mime = mime;
         r.source = info.source == null ? "" : info.source;
-        if (caps == null || caps.isEmpty()) { r.unknown = true; return r; }
+        if (caps == null) { r.unknown = true; return r; }
 
         List<Caps> ds = new ArrayList<Caps>();
         for (int i = 0; i < caps.size(); i++) {

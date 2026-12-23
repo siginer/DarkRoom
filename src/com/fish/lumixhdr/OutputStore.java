@@ -17,7 +17,7 @@ import java.io.FilterOutputStream;
 import java.io.OutputStream;
 
 /**
- * v0.3：输出写盘改走 MediaStore.insert()，拿到 Uri 立刻登记所有权。
+ * v0.3：输出写盘改走 MediaStore.insert()，成片回读成功后登记所有权。
  *
  * 为什么不再直接 FileOutputStream 写文件：
  *   登记表记的是 Uri + _ID，File 路径在 Android 10+ 已经不是稳定标识；
@@ -25,8 +25,8 @@ import java.io.OutputStream;
  *   后续的删除才敢按这个 Uri 去 ContentResolver.delete。
  *
  * 流程（API 29+）：
- *   insert(IS_PENDING=1) → 拿到 uri/_id → 立刻 SafeDelete.register()
- *   → 写字节 → IS_PENDING=0 → 回读 DISPLAY_NAME/_SIZE 修正登记表
+ *   insert(IS_PENDING=1) → 拿到 uri/_id → 写入并回读
+ *   → IS_PENDING=0 → 回读 DISPLAY_NAME/_SIZE 后登记
  *   → 返回给调用方写 run-log。
  */
 public final class OutputStore {
@@ -43,6 +43,7 @@ public final class OutputStore {
         public long bytes = 0;
         public boolean registered = false;   // 是否进了登记表（= 将来可被安全删除）
         public boolean mediaStore = false;
+        public boolean verified;
     }
 
     private OutputStore() { }
@@ -53,101 +54,134 @@ public final class OutputStore {
      */
     public static Written writeJpeg(Context ctx, Bitmap bmp, String absDir, String displayName,
                                     String groupKey, int quality) {
-        Written w = new Written();
-        w.relativePath = toRelativePath(absDir);
-        String name = uniqueName(ctx, w.relativePath, absDir, displayName);
-        w.name = name;
+        return writeJpeg(ctx, bmp, absDir, displayName, groupKey, quality, null);
+    }
 
+    /** 成片必须关闭、校验长度和尾标、重新解码成功；任何失败均不得授权清理源片。 */
+    public static Written writeJpeg(Context ctx, Bitmap bmp, String absDir, String displayName,
+                                    String groupKey, int quality, File exifSource) {
+        final Written w = new Written();
+        w.relativePath = toRelativePath(absDir);
+        final String name = uniqueName(ctx, w.relativePath, absDir, displayName);
         if (Build.VERSION.SDK_INT >= 29) {
+            ContentResolver cr = ctx.getContentResolver();
+            Uri uri = null;
             try {
-                ContentResolver cr = ctx.getContentResolver();
                 ContentValues v = new ContentValues();
                 v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
                 v.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg");
                 v.put(MediaStore.MediaColumns.RELATIVE_PATH, w.relativePath);
                 v.put(MediaStore.MediaColumns.IS_PENDING, 1);
-                Uri uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
-
+                uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
                 if (uri != null) {
-                    long id = parseId(uri);
-                    // ★★ 记名：insert 一返回就登记，写字节之前就完成，失败也留在表里
-                    SafeDelete.register(ctx, uri, id, new File(absDir, name).getAbsolutePath(),
-                            name, 0, groupKey);
-                    w.registered = true;
-                    w.uri = uri;
-                    w.id = id;
-                    w.mediaStore = true;
-
-                    OutputStream os = cr.openOutputStream(uri);
-                    CountingStream cs = new CountingStream(os);
-                    BufferedOutputStream bos = new BufferedOutputStream(cs, 1 << 16);
-                    try {
-                        if (!bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos)) {
-                            throw new java.io.IOException("Bitmap.compress 返回 false");
+                    long size = encode(bmp, quality, cr.openOutputStream(uri));
+                    if (exifSource != null) {
+                        try (android.os.ParcelFileDescriptor fd = cr.openFileDescriptor(uri, "rw")) {
+                            if (fd == null) throw new java.io.IOException("无法写入拍摄信息");
+                            copyExif(exifSource, new android.media.ExifInterface(fd.getFileDescriptor()));
+                            size = fd.getStatSize();
                         }
-                        bos.flush();
-                    } finally {
-                        try { bos.close(); } catch (Throwable ignored) { }
                     }
-                    w.bytes = cs.count;
-
+                    check(cr, uri, null, size, bmp.getWidth(), bmp.getHeight());
                     ContentValues clr = new ContentValues();
                     clr.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                    cr.update(uri, clr, null, null);
-
-                    // 回读真实落盘名/大小（MediaStore 可能改名）
-                    Cursor cur = null;
-                    try {
-                        cur = cr.query(uri, new String[]{
-                                MediaStore.MediaColumns.DISPLAY_NAME,
-                                MediaStore.MediaColumns.SIZE}, null, null, null);
-                        if (cur != null && cur.moveToFirst()) {
-                            String fn = cur.getString(0);
-                            if (fn != null && !fn.isEmpty()) name = fn;
-                            long size = cur.getLong(1);
-                            if (size > 0) w.bytes = size;
-                        }
-                    } finally {
-                        if (cur != null) try { cur.close(); } catch (Throwable ignored) { }
+                    if (cr.update(uri, clr, null, null) != 1) throw new java.io.IOException("无法发布成片");
+                    try (Cursor row = cr.query(uri, new String[]{ MediaStore.MediaColumns.DISPLAY_NAME,
+                            MediaStore.MediaColumns.SIZE }, null, null, null)) {
+                        if (row == null || !row.moveToFirst() || row.getLong(1) != size)
+                            throw new java.io.IOException("成片长度不符");
+                        w.name = row.getString(0);
                     }
-                    w.name = name;
-                    w.absPath = new File(absDir, name).getAbsolutePath();
-                    SafeDelete.updateBytes(ctx, uri, w.bytes);
+                    if (w.name == null || w.name.isEmpty()) throw new java.io.IOException("文件名不可用");
+                    w.uri = uri;
+                    w.id = parseId(uri);
+                    w.absPath = new File(absDir, w.name).getAbsolutePath();
+                    w.bytes = size;
+                    w.mediaStore = true;
+                    w.verified = true;
+                    try {
+                        SafeDelete.register(ctx, uri, w.id, w.absPath, w.name, size, groupKey);
+                        w.registered = true;
+                    } catch (RuntimeException ignored) { }
                     return w;
                 }
-            } catch (Throwable t) {
-                // 落到下面的文件直写；此时没有 Uri，登记表里也不会出现这条
-                w.mediaStore = false;
-            }
-            if (w.uri != null) {
-                // 已 insert 但写失败：把自己这条 pending 记录收掉（本函数自己 insert 的，不经过门禁）
-                try { ctx.getContentResolver().delete(w.uri, null, null); } catch (Throwable ignored) { }
-                w.uri = null;
-                w.registered = false;
-                w.id = -1;
+            } catch (Exception problem) {
+                // 只清理本次 insert 的记录。不扩大允许删除的目录。
+                if (uri != null) {
+                    try { cr.delete(uri, null, null); } catch (Exception ignored) { }
+                }
             }
         }
-
-        // ---- 回落：直接写文件（API 28 及以下，或 MediaStore 不可用）----
-        File out = new File(absDir, name);
+        File destination = new File(absDir, name);
+        boolean created = false;
         try {
-            FileOutputStream fos = new FileOutputStream(out);
-            CountingStream cs = new CountingStream(fos);
-            BufferedOutputStream bos = new BufferedOutputStream(cs, 1 << 16);
-            try {
-                bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos);
-                bos.flush();
-            } finally {
-                try { bos.close(); } catch (Throwable ignored) { }
+            if (!destination.createNewFile()) throw new java.io.IOException("文件已存在，请重试");
+            created = true;
+            long size = encode(bmp, quality, new FileOutputStream(destination));
+            if (exifSource != null) {
+                copyExif(exifSource, new android.media.ExifInterface(destination.getAbsolutePath()));
+                size = destination.length();
             }
-            w.absPath = out.getAbsolutePath();
-            w.name = out.getName();
-            w.bytes = cs.count;
-            w.registered = false;
-        } catch (Throwable t) {
-            w.absPath = out.getAbsolutePath();
+            check(null, null, destination, size, bmp.getWidth(), bmp.getHeight());
+            w.absPath = destination.getAbsolutePath();
+            w.name = destination.getName();
+            w.bytes = size;
+            w.verified = true;
+            try { android.media.MediaScannerConnection.scanFile(ctx, new String[]{w.absPath}, null, null); }
+            catch (RuntimeException ignored) { }
+            return w;
+        } catch (Exception failure) {
+            if (created) try { destination.delete(); } catch (RuntimeException ignored) { }
+            throw new IllegalStateException("照片写入或回读失败，原片已保留：" + failure.getMessage(), failure);
         }
-        return w;
+    }
+
+    private static long encode(Bitmap bmp, int quality, OutputStream os) throws java.io.IOException {
+        if (os == null) throw new java.io.IOException("无法打开输出流");
+        CountingStream cs = new CountingStream(os);
+        try (BufferedOutputStream bos = new BufferedOutputStream(cs, 65536)) {
+            if (!bmp.compress(Bitmap.CompressFormat.JPEG, quality, bos))
+                throw new java.io.IOException("JPEG 编码失败");
+            bos.flush();
+            if (os instanceof FileOutputStream) ((FileOutputStream) os).getFD().sync();
+        }
+        return cs.count;
+    }
+
+    private static java.io.InputStream open(ContentResolver cr, Uri uri, File file) throws java.io.IOException {
+        java.io.InputStream in = file == null ? cr.openInputStream(uri) : new java.io.FileInputStream(file);
+        if (in == null) throw new java.io.IOException("无法读取成片");
+        return in;
+    }
+
+    private static void check(ContentResolver cr, Uri uri, File file, long expected, int width, int height)
+            throws java.io.IOException {
+        try (java.io.InputStream in = open(cr, uri, file)) { JpegCheck.verify(in, expected); }
+        android.graphics.BitmapFactory.Options info = new android.graphics.BitmapFactory.Options();
+        info.inJustDecodeBounds = true;
+        try (java.io.InputStream in = open(cr, uri, file)) { android.graphics.BitmapFactory.decodeStream(in, null, info); }
+        if (info.outWidth != width || info.outHeight != height) throw new java.io.IOException("成片尺寸不符");
+        info.inJustDecodeBounds = false;
+        info.inSampleSize = 1;
+        while (Math.max(width,height) / info.inSampleSize > 768) info.inSampleSize *= 2;
+        try (java.io.InputStream in = open(cr, uri, file)) {
+            Bitmap thumb = android.graphics.BitmapFactory.decodeStream(in, null, info);
+            if (thumb == null) throw new java.io.IOException("成片解码失败");
+            thumb.recycle();
+        }
+    }
+
+    // 仅白名单中的拍摄参数，禁止复制 GPS、序列号、旧缩略图与旋转方向。
+    private static void copyExif(File source, android.media.ExifInterface dst) throws java.io.IOException {
+        android.media.ExifInterface src = new android.media.ExifInterface(source.getAbsolutePath());
+        for (String tag : new String[]{"DateTimeOriginal", "DateTimeDigitized", "DateTime", "Make", "Model",
+                "LensModel", "FocalLength", "FNumber", "ExposureTime", "ISOSpeedRatings", "ExposureBiasValue",
+                "WhiteBalance", "Flash", "MeteringMode", "FocalLengthIn35mmFilm"}) {
+            String value = src.getAttribute(tag);
+            if (value != null) dst.setAttribute(tag, value);
+        }
+        dst.setAttribute("Orientation", "1");
+        dst.saveAttributes();
     }
 
     // ---------------------------------------------------------------

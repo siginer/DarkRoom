@@ -43,6 +43,8 @@ public final class BeautyAuto {
     public static final String KEY_TONE = "cur_tone";
     public static final String KEY_MAKEUP = "cur_makeup";
     public static final String KEY_PRESET = "cur_preset";
+    /** 自动美颜的男女程度：[男, 女]，-1 跟随当前（100%）、0 关、1..100 按比例 */
+    public static final String KEY_GENDER_PCT = "auto_gender_pct";
     private static final String KEY_WATERMARK = "mtime";
     private static final String KEY_DONE = "done";
     /** v50：美化成功后删除手机里的原片（相机机身里还有） */
@@ -101,6 +103,27 @@ public final class BeautyAuto {
 
     public static void releaseMergeHold() {
         synchronized (LOCK) { mergeHold = false; }
+    }
+
+    /** 自动美颜男女程度：[男, 女]；默认 [-1,-1] 跟随当前（不改旧用户的行为） */
+    public static int[] getGenderPct(Context ctx) {
+        int[] out = {-1, -1};
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
+            copy(sp.getString(KEY_GENDER_PCT, null), out);
+        } catch (Throwable ignored) { }
+        for (int i = 0; i < 2; i++) if (out[i] < -1 || out[i] > 100) out[i] = -1;
+        return out;
+    }
+
+    public static void setGenderPct(Context ctx, int male, int female) {
+        if (ctx == null) return;
+        int m = male < -1 ? -1 : Math.min(100, male);
+        int f = female < -1 ? -1 : Math.min(100, female);
+        try {
+            ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_GENDER_PCT, "[" + m + "," + f + "]").apply();
+        } catch (Throwable ignored) { }
     }
 
     public static boolean getAutoSave(Context ctx) {
@@ -690,21 +713,36 @@ public final class BeautyAuto {
             }
             Log.d("LumixBeautyAuto", "自动美化： " + src.getName() + " · " + ff.log
                     + " · 用当前参数 preset=" + preset[0]);
-            BeautyEngine.Result r = BeautyEngine.applyFull(ctx, src, vals, flash, tone, makeup, "-美化");
+            int[] adj = new int[com.fish.Adjust.COUNT], lights = new int[Relight.COUNT];
+            copy(sp.getString("adj_vals", null), adj);
+            copy(sp.getString("relight_vals", null), lights);
+            BeautyEngine.Extras ex = new BeautyEngine.Extras(adj, lights, null,
+                    com.fish.PortraitStudio.batch(sp.getString("studio_light", "")));
+            ex.genderPct = getGenderPct(ctx);
+            BeautyEngine.Result r = BeautyEngine.applyFull(ctx, src, vals, flash, tone, makeup, "-美化", ex);
             long cost = System.currentTimeMillis() - t0;
             Log.d("LumixBeautyAuto", "完成：" + r.message + " cost=" + cost + "ms"
                     + " beauty=" + r.costMs + "ms faces=" + r.faces
                     + " trusted=" + r.trusted + (r.gate == null || r.gate.isEmpty() ? "" : " gate=" + r.gate));
             logEvent(ctx, "beauty_auto", src, r.outPath, ff, r.trusted ? "ok" : ("gate:" + r.gate),
                     cost, faceMs, vals, preset[0], makeup);
-            if (r.outPath == null || r.outPath.length() == 0) {
-                Log.d("LumixBeautyAuto", "保存失败：" + r.message);
-            } else if (getDeleteOriginal(ctx) && !src.getName().toLowerCase().contains("-hdr")) {
+            if (r.outPath == null || r.outPath.length() == 0 || r.bytes <= 0) {
+                if (r.message != null && r.message.contains("没有效果")) {
+                    // 参数全零 / 男女程度都关：不产生无效果副本，也不删原片；记为已处理避免反复重试
+                    Log.d("LumixBeautyAuto", "跳过（无效果）：" + src.getName());
+                    logEvent(ctx, "beauty_auto_skip", src, null, ff, "no_effect",
+                            cost, faceMs, vals, preset[0], makeup);
+                    markDone(sp, key, mtime);
+                    return;
+                }
+                Log.d("LumixBeautyAuto", "保存失败，允许重试：" + r.message);
+                return;
+            } else if (r.completeEffects && getDeleteOriginal(ctx) && !src.getName().toLowerCase().contains("-hdr")) {
                 // v0.5.32：HDR 成片不参与「美化后删原片」—— 删了就只剩美颜版，
                 // 用户想回看合成原片时找不回来。普通照片仍按开关删除。
                 // v50：美化成功且开关打开 → 删手机里的原片（相机机身里还有那张，不受影响）
                 File outF = new File(r.outPath);
-                if (outF.isFile() && outF.length() > 1024) {
+                if (outF.isFile() && outF.length() == r.bytes && r.bytes > 1024) {
                     Rw2Exif e = new Rw2Exif();
                     e.path = src.getAbsolutePath();
                     e.name = src.getName();
@@ -767,6 +805,7 @@ public final class BeautyAuto {
             o.put("faces", ff == null ? 0 : ff.faces);
             o.put("face_log", ff == null ? "" : (ff.log == null ? "" : ff.log));
             o.put("params_source", preset >= 0 ? ("preset:" + preset) : "custom_current");
+            if (ctx != null) { int[] gp = getGenderPct(ctx); if (gp[0] >= 0 || gp[1] >= 0) o.put("gender_pct", gp[0] + "," + gp[1]); }
             JSONObject mk = new JSONObject();
             if (makeup != null) {
                 for (int i = 0; i < makeup.length && i < Makeup.COUNT; i++) {

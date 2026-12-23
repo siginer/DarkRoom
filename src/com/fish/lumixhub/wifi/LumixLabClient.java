@@ -45,6 +45,12 @@ public final class LumixLabClient {
     private final String host;
     private final LumixCam.Log log;
     private final Object ioLock = new Object();
+    /** 媒体接口（缩略图 / 缩图 / 原图下载）相机一次只处理一个请求，单独串行，避免彼此把对方卡死。 */
+    private final Object mediaLock = new Object();
+    /** 图库分页读取的取消标记：页面关闭或开始下载时尽快收手。 */
+    private volatile boolean galleryCancelled;
+    /** 最近一次 gallery 是否只拿到部分列表（超时 / 中途失败）。 */
+    public volatile boolean lastGalleryPartial;
     public String token = "";
     public String preferredSd = "SD1";
     public String lastError = "";
@@ -72,19 +78,24 @@ public final class LumixLabClient {
     }
 
     private HttpsURLConnection open(String path, String body, String tok, String accept) throws Exception {
-        return open(path, body, tok, "application/json", accept);
+        return open(path, body, tok, "application/json", accept, 15000);
     }
 
     private HttpsURLConnection open(String path, String body, String tok,
                                     String contentType, String accept) throws Exception {
+        return open(path, body, tok, contentType, accept, 15000);
+    }
+
+    private HttpsURLConnection open(String path, String body, String tok,
+                                    String contentType, String accept, int timeoutMs) throws Exception {
         URL u = new URL("https://" + host + path);
         HttpsURLConnection c = (HttpsURLConnection) u.openConnection();
         c.setSSLSocketFactory(trustAll().getSocketFactory());
         c.setHostnameVerifier(new HostnameVerifier() {
             @Override public boolean verify(String h, SSLSession s) { return true; }
         });
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(15000);
+        c.setConnectTimeout(timeoutMs);
+        c.setReadTimeout(timeoutMs);
         c.setRequestMethod("POST");
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", contentType == null ? "application/json" : contentType);
@@ -126,12 +137,16 @@ public final class LumixLabClient {
     }
 
     private String postJson(String path, String body) throws Exception {
-        return postJson(path, body, token);
+        return postJson(path, body, token, 15000);
     }
 
     private String postJson(String path, String body, String tok) throws Exception {
+        return postJson(path, body, tok, 15000);
+    }
+
+    private String postJson(String path, String body, String tok, int timeoutMs) throws Exception {
         synchronized (ioLock) {
-            HttpsURLConnection c = open(path, body, tok, "application/json");
+            HttpsURLConnection c = open(path, body, tok, "application/json", "application/json", timeoutMs);
             try {
                 byte[] d = read(c);
                 String s = new String(d, StandardCharsets.UTF_8);
@@ -568,8 +583,18 @@ public final class LumixLabClient {
         public String burstId = "";
     }
 
+    /** 让正在进行的图库分页读取在下一页边界处尽快停止。 */
+    public void cancelGallery() {
+        galleryCancelled = true;
+    }
+
     public List<Item> gallery(int max) throws Exception {
         List<Item> out = new ArrayList<Item>();
+        galleryCancelled = false;
+        lastGalleryPartial = false;
+        final long startedAt = System.currentTimeMillis();
+        final long deadline = 18000L;
+        final int reqTimeout = 6000;
         try {
             // 本会话已经成功选过一次卡槽就直接沿用：S9 上每次重新轮询 SD1/SSD/SD2/SD
             // 要多花约 2 秒，相机忙着传图时这几个请求还会全部回 403（真机实测）。
@@ -577,12 +602,16 @@ public final class LumixLabClient {
                 // HTTP 200 里也可能是 err_param；只有 ResponseCode=200 且 Data.Result=0 才算选中。
                 boolean slotSelected = false;
                 String lastSlot = "";
+                long sdStartedAt = System.currentTimeMillis();
                 for (String slot : new String[]{preferredSd, "SD1", "SSD", "SD2", "SD"}) {
+                    if (galleryCancelled) break;
                     if (slot == null || slot.isEmpty() || slot.equals(lastSlot)) continue;
                     lastSlot = slot;
+                    // 相机忙 / 底座刚跑完时 current-sd 会超时：最多试 6 秒，不在候选上耗一分钟。
+                    if (System.currentTimeMillis() - sdStartedAt > 6000L) break;
                     try {
                         String cs = postJson("/media/gallery/current-sd",
-                                "{\"CurrentSd\":\"" + slot + "\"}");
+                                "{\"CurrentSd\":\"" + slot + "\"}", token, 4500);
                         JSONObject slotRoot = new JSONObject(cs);
                         if (zeroResult(slotRoot)) {
                             slotSelected = true;
@@ -601,7 +630,7 @@ public final class LumixLabClient {
             }
             int total = 0;
             try {
-                String countRaw = postJson("/media/gallery/count", "");
+                String countRaw = postJson("/media/gallery/count", "", token, reqTimeout);
                 JSONObject countRoot = new JSONObject(countRaw);
                 if (businessOk(countRoot)) total = countAny(countRoot);
                 else if (log != null) log.line("gallery/count 业务错误：" + businessError(countRoot));
@@ -613,35 +642,58 @@ public final class LumixLabClient {
             int guard = 0;
             int pageCount = 0;
             int shapeRetries = 0;
-            while (out.size() < max && guard++ < 200) {
+            while (out.size() < max && guard++ < 200 && !galleryCancelled) {
+                if (System.currentTimeMillis() - startedAt > deadline) {
+                    lastGalleryPartial = true;
+                    if (log != null) log.line("gallery/info 超过 " + (deadline / 1000)
+                            + "s，先返回已读到的 " + out.size() + " 张");
+                    break;
+                }
                 String info = null;
                 JSONObject infoRoot = null;
                 // 相机刚切 play / 刚退出传输时会短暂回 403 err_critical；
-                // 以前这里一次失败就整页“读取失败”，现在最多补 3 次，间隔 500ms。
-                for (int attempt = 0; attempt < 4; attempt++) {
-                    try {
-                        info = postJson("/media/gallery/info",
-                                "{\"StartIndex\":" + start + ",\"Limit\":" + page + ",\"Rating\":null}");
-                        infoRoot = new JSONObject(info);
-                        if (businessOk(infoRoot)) break;
-                        String err = businessError(infoRoot);
-                        if (attempt < 3 && (err.contains("403") || err.contains("401"))) {
-                            if (log != null) log.line("gallery/info 暂时 " + err + "，500ms 后重试 "
-                                    + (attempt + 1) + "/3");
-                            Thread.sleep(500);
-                            continue;
+                // 只补一次（每次 6s 超时），避免一页卡 4×15s 让整页无限加载。
+                try {
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        if (galleryCancelled) break;
+                        try {
+                            info = postJson("/media/gallery/info",
+                                    "{\"StartIndex\":" + start + ",\"Limit\":" + page + ",\"Rating\":null}",
+                                    token, reqTimeout);
+                            infoRoot = new JSONObject(info);
+                            if (businessOk(infoRoot)) break;
+                            String err = businessError(infoRoot);
+                            if (attempt < 1 && (err.contains("403") || err.contains("401"))) {
+                                if (log != null) log.line("gallery/info 暂时 " + err + "，400ms 后重试 1/1");
+                                Thread.sleep(400);
+                                continue;
+                            }
+                            throw new Exception("gallery/info " + err);
+                        } catch (Exception e) {
+                            String em = e.getMessage();
+                            if (attempt < 1 && !(em != null && em.startsWith("gallery/info "))) {
+                                if (log != null) log.line("gallery/info 请求失败：" + em
+                                        + "，400ms 后重试 1/1");
+                                Thread.sleep(400);
+                                continue;
+                            }
+                            throw e;
                         }
-                        throw new Exception("gallery/info " + err);
-                    } catch (Exception e) {
-                        if (attempt < 3 && !(e.getMessage() != null
-                                && e.getMessage().startsWith("gallery/info "))) {
-                            if (log != null) log.line("gallery/info 请求失败：" + e.getMessage()
-                                    + "，500ms 后重试 " + (attempt + 1) + "/3");
-                            Thread.sleep(500);
-                            continue;
-                        }
-                        throw e;
                     }
+                } catch (Exception pageErr) {
+                    if (!out.isEmpty() || pageCount > 0) {
+                        lastGalleryPartial = true;
+                        if (log != null) log.line("gallery/info 第 " + (pageCount + 1)
+                                + " 页失败：" + pageErr.getMessage()
+                                + "，先返回已读到的 " + out.size() + " 张");
+                        break;
+                    }
+                    throw pageErr;
+                }
+                if (galleryCancelled) {
+                    lastGalleryPartial = true;
+                    if (log != null) log.line("gallery 已取消，先返回已读到的 " + out.size() + " 张");
+                    break;
                 }
                 if (infoRoot == null) throw new Exception("gallery/info 无响应");
                 pageCount++;
@@ -671,7 +723,7 @@ public final class LumixLabClient {
             });
             if (out.size() > max) out = new ArrayList<Item>(out.subList(0, max));
             if (log != null) log.line("Lab 图库 " + out.size() + " 张（总数 " + total
-                    + "，分页 " + pageCount + " 次）"
+                    + "，分页 " + pageCount + " 次" + (lastGalleryPartial ? "，部分" : "") + "）"
                     + (out.isEmpty() ? "" : "，首项 token长度=" + out.get(0).authToken.length()
                     + " burst=" + out.get(0).burstId));
         } catch (Throwable t) {
@@ -792,7 +844,7 @@ public final class LumixLabClient {
         // 相机这条媒体接口一次只接一个请求。之前缩略图不走 ioLock，
         // CamGallery 两个线程同时打过去，相机会接受 TCP 但迟迟不回，
         // 两个 worker 都被占住，整页缩略图就一直停在“...”。
-        synchronized (ioLock) {
+        synchronized (mediaLock) {
             JSONObject req = new JSONObject();
             req.put("ImageId", imageId);
             req.put("ThumbnailCategory", 1);
@@ -825,16 +877,18 @@ public final class LumixLabClient {
     public byte[] image(String imageId, int type, long size) throws Exception {
         // 官方 LlcService.f：ImageSize 是枚举值（1=原图，2=缩图），不是字节数；
         // 请求头固定 Content-Type: application/octet-stream, Accept: binary/octet-stream。
-        JSONObject req = new JSONObject();
-        req.put("ImageId", imageId);
-        req.put("Type", type);
-        req.put("ImageSize", 1);
-        HttpsURLConnection c = open("/media/image", req.toString(), token,
-                "application/octet-stream", "binary/octet-stream");
-        try {
-            return read(c);
-        } finally {
-            c.disconnect();
+        synchronized (mediaLock) {
+            JSONObject req = new JSONObject();
+            req.put("ImageId", imageId);
+            req.put("Type", type);
+            req.put("ImageSize", 1);
+            HttpsURLConnection c = open("/media/image", req.toString(), token,
+                    "application/octet-stream", "binary/octet-stream");
+            try {
+                return read(c);
+            } finally {
+                c.disconnect();
+            }
         }
     }
 
@@ -846,7 +900,7 @@ public final class LumixLabClient {
      * 用同一张图的 ImageSize=2 至少能把网格和详情填出来，不能让整页一直空着。</p>
      */
     public byte[] imageScaled(String imageId, int type) throws Exception {
-        synchronized (ioLock) {
+        synchronized (mediaLock) {
             JSONObject req = new JSONObject();
             req.put("ImageId", imageId);
             req.put("Type", type);
@@ -907,7 +961,13 @@ public final class LumixLabClient {
     }
 
     /** 流式 + Range 断点续传下载原图，对齐官方 LlcService.f（ImageSize=1、octet-stream、16MB 窗口）。 */
-    public long downloadToFile(String imageId, int type, long expectedSize,                               java.io.File part, LumixCam.Progress progress) throws Exception {
+    public long downloadToFile(String imageId, int type, long expectedSize, java.io.File part, LumixCam.Progress progress) throws Exception {
+        synchronized (mediaLock) {
+            return downloadToFileLocked(imageId, type, expectedSize, part, progress);
+        }
+    }
+
+    private long downloadToFileLocked(String imageId, int type, long expectedSize, java.io.File part, LumixCam.Progress progress) throws Exception {
         final long WINDOW = 16777215L; // 官方 LlcService.java: 0x00FFFFFF (~16MB)
         long t0 = System.currentTimeMillis();
         long startHave = part.exists() ? part.length() : 0;
@@ -930,8 +990,8 @@ public final class LumixLabClient {
             c.setHostnameVerifier(new HostnameVerifier() {
                 @Override public boolean verify(String h, SSLSession s) { return true; }
             });
-            c.setConnectTimeout(12000);
-            c.setReadTimeout(60000);
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(25000);
             c.setRequestMethod("POST");
             c.setDoOutput(true);
             c.setRequestProperty("Content-Type", "application/octet-stream");
@@ -988,14 +1048,14 @@ public final class LumixLabClient {
                 //   9MB 的原图不可能几十字节，也不可能以 '{' 开头（JPG=FF D8，RW2=II/MM）。
                 //   必须把这段 JSON 从 .part 删掉：否则它会被当成"已下载 58 字节"，
                 //   下一次 Range 就从 58 起，永远续不上，还会无限重试把相机打到彻底不响应。
-                if (have > 0 && have <= 512 && expectedSize > have && looksJsonBody(head)) {
+                if (have > 0 && have <= 512 && (expectedSize <= 0 || expectedSize > have) && looksJsonBody(head)) {
                     part.delete();
                     // 顺带做一次「缩图」探测：ImageSize=2 数据量小、走同一接口。
                     // 缩图能取 → 接口本身是通的，只是原图那一档被相机拒绝；
                     // 缩图也被拒 → 问题不在 ImageSize，而在会话/权限层面。
-                    String probe = probeImageSize2(imageId, type);
+                    // 不再额外打一次缩图探测：相机已经在拒绝时，多一个请求只会更慢更容易把 err_busy 打成 err_critical。
                     throw new Exception("相机拒绝取图（业务错误）：" + bodyText(head)
-                            + "  [ImageId=" + imageId + " Type=" + type + "] 缩图探测=" + probe);
+                            + "  [ImageId=" + imageId + " Type=" + type + "]");
                 }
                 if (!ranged || chunk <= 0) break;
                 if (expectedSize > 0 && have >= expectedSize) break;

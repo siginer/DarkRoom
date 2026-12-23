@@ -27,6 +27,7 @@ public final class S9Console implements AutoCloseable {
 
     public static final int VID = 0x04DA;
     public static final int PID_SERVICE = 0x2370;
+    public static final int PID_NORMAL = 0x2372;
     public static final int PID_CDC = 0xFFFE;
 
     private static final Charset LATIN1 = Charset.forName("ISO-8859-1");

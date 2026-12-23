@@ -140,6 +140,77 @@ public final class SkinTone {
         }
     }
 
+    /**
+     * 多人版：同一趟条带里合并多个脸部 ROI 的皮肤蒙版（取最大权重），
+     * 避免整张全分辨率蒙版占几十 MB，也避免逐脸调用时重复改色。
+     */
+    public static void applyMaskedMulti(int[] src, int[] dst, int w, int h, int y0, int[] p,
+                                        byte[][] masks, int[] mx0s, int[] my0s, int[] mws, int[] mhs) {
+        if (src == null || dst == null) return;
+        int nr = masks == null || mx0s == null || my0s == null || mws == null || mhs == null ? 0 : masks.length;
+        if (p == null || nr == 0 || isOff(p)) {
+            System.arraycopy(src, 0, dst, 0, w * h);
+            return;
+        }
+        final float t = clamp(p[P_TEMP], -50, 50) / 50f;
+        final float ti = clamp(p[P_TINT], -50, 50) / 50f;
+        final float brightK = 1f + 0.20f * (clamp(p[P_BRIGHT], 0, 100) / 100f);
+        final float satK = 1f + 0.55f * (clamp(p[P_SAT], 0, 100) / 100f);
+        final float hiK = 0.18f * (clamp(p[P_HI], 0, 100) / 100f);
+        final float shK = 0.22f * (clamp(p[P_SHADOW], 0, 100) / 100f);
+        final float gr = 1f + 0.10f * t + 0.045f * ti;
+        final float gg = 1f - 0.05f * ti;
+        final float gb = 1f - 0.10f * t + 0.02f * ti;
+        final int[] act = new int[nr];
+        final int[] rowIdx = new int[nr];
+        for (int yy = 0; yy < h; yy++) {
+            final int yg = y0 + yy;
+            int na = 0;
+            for (int r = 0; r < nr; r++) {
+                if (masks[r] == null) continue;
+                int mrow = yg - my0s[r];
+                if (mrow >= 0 && mrow < mhs[r]) { act[na] = r; rowIdx[na] = mrow; na++; }
+            }
+            final int rowOff = yy * w;
+            if (na == 0) {
+                System.arraycopy(src, rowOff, dst, rowOff, w);
+                continue;
+            }
+            for (int x = 0; x < w; x++) {
+                final int i = rowOff + x;
+                float wt = 0f;
+                for (int a = 0; a < na; a++) {
+                    int r = act[a];
+                    int mc = x - mx0s[r];
+                    if (mc >= 0 && mc < mws[r]) {
+                        float v = (masks[r][rowIdx[a] * mws[r] + mc] & 0xFF) / 255f;
+                        if (v > wt) wt = v;
+                    }
+                }
+                if (wt <= 0.002f) { dst[i] = src[i]; continue; }
+                final int c = src[i];
+                int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+                float fr = r * gr * brightK, fg = g * gg * brightK, fb = b * gb * brightK;
+                float luma = 0.299f * fr + 0.587f * fg + 0.114f * fb;
+                fr = luma + (fr - luma) * satK;
+                fg = luma + (fg - luma) * satK;
+                fb = luma + (fb - luma) * satK;
+                float ln = luma / 255f;
+                float hiW = smooth(ln, 0.55f, 1.0f);
+                float shW = 1f - smooth(ln, 0.0f, 0.45f);
+                float lift = (hiK * hiW + shK * shW) * 255f;
+                fr += lift; fg += lift; fb += lift;
+                int rr = clamp8(Math.round(fr)), gg2 = clamp8(Math.round(fg)), bb = clamp8(Math.round(fb));
+                if (wt < 0.998f) {
+                    rr = clamp8(Math.round(r + (rr - r) * wt));
+                    gg2 = clamp8(Math.round(g + (gg2 - g) * wt));
+                    bb = clamp8(Math.round(b + (bb - b) * wt));
+                }
+                dst[i] = 0xFF000000 | (rr << 16) | (gg2 << 8) | bb;
+            }
+        }
+    }
+
     private static float smooth(float v, float a, float b) {
         if (v <= a) return 0f;
         if (v >= b) return 1f;

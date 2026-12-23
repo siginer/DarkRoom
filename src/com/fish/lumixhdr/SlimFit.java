@@ -66,6 +66,8 @@ public final class SlimFit {
         public String source = "";
         /** 检测框（与 geom 同坐标系；几何合理性闸门用） */
         public float bx, by, bw, bh;
+        /** 关键点收拢（侧脸/大角度）时用检测框推回眼距与眼睛位置：可用于皮肤遮罩，但不做塑形 */
+        public boolean kpsSynthetic;
 
         public Geom scaled(float s) {
             Geom g = new Geom();
@@ -74,6 +76,7 @@ public final class SlimFit {
             g.fw = fw * s; g.fh = fh * s;
             g.ex1 = ex1 * s; g.ey1 = ey1 * s; g.ex2 = ex2 * s; g.ey2 = ey2 * s;
             g.source = source;
+            g.kpsSynthetic = kpsSynthetic;
             g.bx = bx * s; g.by = by * s; g.bw = bw * s; g.bh = bh * s;
             if (kps != null) {
                 g.kps = new float[kps.length];
@@ -179,20 +182,21 @@ public final class SlimFit {
      */
     public static String check(Geom g, int imgW, int imgH) {
         if (g == null) return "没有可用的人脸";
+        if (g.kpsSynthetic) return "侧脸关键点不稳定（仅做皮肤/肤色）";
         if (imgW <= 8 || imgH <= 8) return "图像尺寸异常";
         if (g.bw < 8f || g.bh < 8f) return "人脸框无效";
         float area = (g.bw * g.bh) / ((float) imgW * imgH);
         // v28：面积闸门从 0.4% 降到 0.08% —— 全身照的脸本来就只有 0.3~0.5%，
         // 那就是这张照片唯一的主角，不能因为小就整张跳过塑形（用户明确要求）。
         if (area < 0.0008f) return "脸太小（占比 " + pct(area) + "）";
-        if (area > 0.70f) return "脸太大/框异常（占比 " + pct(area) + "）";
+        if (area > 0.80f) return "脸太大/框异常（占比 " + pct(area) + "）";
         float ar = g.bw / Math.max(1f, g.bh);
-        if (ar < 0.45f || ar > 1.35f) return "脸框宽高比异常（" + round2(ar) + "）";
-        if (g.fw > 1f && g.ed / g.fw < 0.22f) return "眼距偏小（" + round2(g.ed / g.fw) + "×脸宽）";
+        if (ar < 0.42f || ar > 1.55f) return "脸框宽高比异常（" + round2(ar) + "）";
+        if (g.fw > 1f && g.ed / g.fw < 0.20f) return "眼距偏小（" + round2(g.ed / g.fw) + "×脸宽）";
         float eyeY = (g.ey1 + g.ey2) * 0.5f;
         float rel = (eyeY - g.by) / Math.max(1f, g.bh);
-        if (rel > 0.55f) return "眼睛不在脸框上半部（" + round2(rel) + "）";
-        if (rel < -0.15f) return "眼睛在脸框外（" + round2(rel) + "）";
+        if (rel > 0.60f) return "眼睛不在脸框上半部（" + round2(rel) + "）";
+        if (rel < -0.20f) return "眼睛在脸框外（" + round2(rel) + "）";
         return null;
     }
 
@@ -222,6 +226,112 @@ public final class SlimFit {
             if (f != null) return f;
         }
         return buildFromBox(g, w, h, cheek, jaw, chin, bigEye);
+    }
+
+    /**
+     * AI 面部流畅：用 478 点沿下颌线 → 下巴 → 另一侧下颌线做邻域平滑，
+     * 把轮廓上的局部凹凸推向更顺滑的弧线（不改动脸颊/五官锚点）。
+     * 纯几何位移场，与瘦脸共用同一套重采样。
+     */
+    public static Field buildFlow(Geom g, int w, int h, int strength) {
+        if (g == null || g.lm == null || g.lm.length < 956 || w <= 8 || h <= 8 || g.fw < 12f) return null;
+        strength = clamp(strength, 0, 100);
+        if (strength <= 0) return null;
+        final float[] lm = g.lm;
+        final int nL = LM_JAW_L.length, nR = LM_JAW_R.length;
+        final int n = nL + 1 + nR;
+        float[] ox = new float[n], oy = new float[n];
+        int k = 0;
+        for (int i = 0; i < nL; i++) {
+            int id = LM_JAW_L[i];
+            ox[k] = lm[id * 2]; oy[k] = lm[id * 2 + 1]; k++;
+        }
+        ox[k] = lm[LM_CHIN * 2]; oy[k] = lm[LM_CHIN * 2 + 1]; k++;
+        for (int i = nR - 1; i >= 0; i--) {
+            int id = LM_JAW_R[i];
+            ox[k] = lm[id * 2]; oy[k] = lm[id * 2 + 1]; k++;
+        }
+        float[] sx = java.util.Arrays.copyOf(ox, n), sy = java.util.Arrays.copyOf(oy, n);
+        for (int pass = 0; pass < 2; pass++) {
+            float[] tx = java.util.Arrays.copyOf(sx, n), ty = java.util.Arrays.copyOf(sy, n);
+            for (int i = 1; i < n - 1; i++) {
+                tx[i] = 0.25f * sx[i - 1] + 0.5f * sx[i] + 0.25f * sx[i + 1];
+                ty[i] = 0.25f * sy[i - 1] + 0.5f * sy[i] + 0.25f * sy[i + 1];
+            }
+            sx = tx; sy = ty;
+        }
+        final float maxMove = 0.022f * g.fw * (strength / 100f);
+        final float rad = 0.12f * g.fw;
+        float[] px = new float[n], py = new float[n], ddx = new float[n], ddy = new float[n];
+        float minX = Float.MAX_VALUE, maxX = -Float.MAX_VALUE;
+        float minY = Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        float maxDisp = 0f;
+        for (int i = 0; i < n; i++) {
+            px[i] = ox[i]; py[i] = oy[i];
+            float dx = i == 0 || i == n - 1 ? 0f : (sx[i] - ox[i]) * 1.8f;
+            float dy = i == 0 || i == n - 1 ? 0f : (sy[i] - oy[i]) * 1.8f;
+            float len = (float) Math.sqrt(dx * dx + dy * dy);
+            if (len > maxMove) { dx = dx / len * maxMove; dy = dy / len * maxMove; }
+            ddx[i] = dx; ddy[i] = dy;
+            if (len > maxDisp) maxDisp = len;
+            minX = Math.min(minX, px[i] - rad); maxX = Math.max(maxX, px[i] + rad);
+            minY = Math.min(minY, py[i] - rad); maxY = Math.max(maxY, py[i] + rad);
+        }
+        if (maxDisp < 0.02f) return null;
+        int bx0 = Math.max(0, (int) Math.floor(minX));
+        int by0 = Math.max(0, (int) Math.floor(minY));
+        int bx1 = Math.min(w - 1, (int) Math.ceil(maxX));
+        int by1 = Math.min(h - 1, (int) Math.ceil(maxY));
+        if (bx1 <= bx0 || by1 <= by0) return null;
+        final int bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+        float[] ax = new float[bw * bh], ay = new float[bw * bh], ws = new float[bw * bh];
+        final float invRad = 1f / Math.max(1f, rad);
+        for (int i = 0; i < n; i++) {
+            if (ddx[i] == 0f && ddy[i] == 0f) continue;
+            int x0 = Math.max(bx0, (int) Math.floor(px[i] - rad));
+            int x1 = Math.min(bx1, (int) Math.ceil(px[i] + rad));
+            int y0 = Math.max(by0, (int) Math.floor(py[i] - rad));
+            int y1 = Math.min(by1, (int) Math.ceil(py[i] + rad));
+            if (x1 < x0 || y1 < y0) continue;
+            for (int y = y0; y <= y1; y++) {
+                float dy2 = y - py[i];
+                int row = (y - by0) * bw;
+                for (int x = x0; x <= x1; x++) {
+                    float dx2 = x - px[i];
+                    float dist = (float) Math.sqrt(dx2 * dx2 + dy2 * dy2);
+                    float q = 1f - dist * invRad;
+                    if (q <= 0f) continue;
+                    float wgt = q * q * (3f - 2f * q);
+                    int idx = row + (x - bx0);
+                    ws[idx] += wgt;
+                    ax[idx] += wgt * ddx[i];
+                    ay[idx] += wgt * ddy[i];
+                }
+            }
+        }
+        final float lim = 0.05f * g.fw;
+        short[] fdx = new short[bw * bh], fdy = new short[bw * bh];
+        int maxAbs = 0;
+        for (int idx = 0; idx < fdx.length; idx++) {
+            float s = ws[idx];
+            if (s < 0.0001f) continue;
+            float dvx = ax[idx] / Math.max(1f, s);
+            float dvy = ay[idx] / Math.max(1f, s);
+            if (dvx > lim) dvx = lim; else if (dvx < -lim) dvx = -lim;
+            if (dvy > lim) dvy = lim; else if (dvy < -lim) dvy = -lim;
+            fdx[idx] = (short) Math.round(dvx * 16f);
+            fdy[idx] = (short) Math.round(dvy * 16f);
+            int m = Math.max(Math.abs(fdx[idx]), Math.abs(fdy[idx]));
+            if (m > maxAbs) maxAbs = m;
+        }
+        if (maxAbs == 0) return null;
+        Field f = new Field();
+        f.workW = w; f.workH = h;
+        f.bw = bw; f.bh = bh; f.bx0 = bx0; f.by0 = by0; f.bx1 = bx1; f.by1 = by1;
+        f.dx = fdx; f.dy = fdy;
+        f.maxAbs = (maxAbs + 15) / 16 + 1;
+        f.info = "面部流畅 " + strength + "（轮廓平滑）· 支撑 " + bw + "x" + bh + " 最大位移 " + f.maxAbs + "px";
+        return f;
     }
 
     /**

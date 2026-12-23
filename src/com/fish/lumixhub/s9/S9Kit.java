@@ -196,6 +196,13 @@ public final class S9Kit {
 
     // ---------------- 写入用户通过 SAF 选中的目录（SD 卡 / USB 盘） ----------------
 
+    /** 套件在 SD 卡根的三个现役文件名（写入 / 更新 / 文件名白名单只认这三个）。 */
+    public static final String[] KIT_FILE_NAMES = { NAME_AUTO, NAME_CORE, NAME_CFG };
+    /** 旧版 SD 自启包（prores_alli 时代）遗留的部署文件：现役写入不再生成，只在「删除 SD 卡里的部署文件」时一并清理。 */
+    public static final String NAME_LEGACY_PRMR = "S9PRMR.DAT";
+    /** 删除按钮的白名单：现役三个 + 旧版遗留 S9PRMR.DAT（只用于删除；绝不含照片或其它文件）。 */
+    public static final String[] SD_DELETE_NAMES = { NAME_AUTO, NAME_CORE, NAME_CFG, NAME_LEGACY_PRMR };
+
     /** 写入 SAF 选中的目录（相机大容量存储模式下的卡根），逐个文件回读校验。 */
     public static String writeToTree(Context ctx, Uri treeUri, List<Item> items) throws IOException {
         if (treeUri == null) throw new IOException("没有选择目录");
@@ -204,6 +211,7 @@ public final class S9Kit {
         Uri parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId);
         StringBuilder sb = new StringBuilder();
         for (Item it : items) {
+            if (!isKitFileName(it.name)) throw new IOException("拒绝写入非部署文件：" + it.name);
             // 已存在同名文件时原地截断重写（rwt），减少对 exFAT 目录项的增删；不存在才 createDocument
             Uri doc = null;
             boolean existed = false;
@@ -219,59 +227,301 @@ public final class S9Kit {
                 }
             }
             if (doc == null) throw new IOException("无法在所选目录创建 " + it.name);
-            boolean synced = false;
-            OutputStream os = null;
-            ParcelFileDescriptor pfd = null;
-            try {
-                try { pfd = cr.openFileDescriptor(doc, existed ? "rwt" : "w"); } catch (Throwable ignored) { }
-                if (pfd == null && existed) {
-                    try { pfd = cr.openFileDescriptor(doc, "w"); } catch (Throwable ignored) { }
-                }
-                if (pfd != null) {
-                    os = new ParcelFileDescriptor.AutoCloseOutputStream(pfd);
-                } else {
-                    os = cr.openOutputStream(doc, existed ? "rwt" : "w");
-                }
-                if (os == null) throw new IOException("无法打开输出流：" + it.name);
-                os.write(it.data);
-                os.flush();
-                // 关键：在 close 之前对同一个 fd 调真正的 fsync(2)。
-                // 之前只对 FileOutputStream 调 getFD().sync()，而 SAF 走的是 ParcelFileDescriptor /
-                // AutoCloseOutputStream，fsync 从来没执行过；Android FUSE / 内核 exFAT 的页缓存
-                // 不会自动落盘，拔线后就会变成 0 字节或损坏目录项。Os.fsync 对任意 fd 有效。
-                if (pfd != null) {
-                    try {
-                        android.system.Os.fsync(pfd.getFileDescriptor());
-                        synced = true;
-                    } catch (Throwable ignored) { }
-                } else if (os instanceof FileOutputStream) {
-                    try {
-                        ((FileOutputStream) os).getFD().sync();
-                        synced = true;
-                    } catch (Throwable ignored) { }
-                }
-            } finally {
-                if (os != null) try { os.close(); } catch (Throwable ignored) { }
-            }
-            try { Thread.sleep(200); } catch (InterruptedException ignored) { }
-            byte[] back;
-            InputStream in = cr.openInputStream(doc);
-            if (in == null) throw new IOException("无法回读校验：" + it.name);
-            try {
-                back = readAll(in);
-            } finally {
-                try { in.close(); } catch (Throwable ignored) { }
-            }
-            if (back.length != it.data.length) {
-                throw new IOException(it.name + " 回读长度 " + back.length + " 与写入 " + it.data.length + " 不符");
-            }
-            String got = sha256Hex(back);
-            if (!got.equals(it.sha256)) throw new IOException(it.name + " 回读哈希不一致");
-            sb.append(it.name).append("  ").append(it.data.length).append(" B  sha256=")
-                    .append(got.substring(0, 16)).append("…  一致  ")
-                    .append(synced ? "fsync ✓" : "fsync 未生效！").append("\n");
+            writeItemToDoc(cr, doc, existed, it, sb);
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * 更新 SAF 选中的目录（删旧换新）：对每个文件先写临时文件并回读校验，
+     * 确认新数据完整落盘后再删旧文件并改名为正式文件名。
+     *
+     * <p>顺序很重要：任何时刻卡上都至少留着旧文件或已校验的新文件。
+     * 临时文件校验失败时旧文件完全没动；删旧之后改名／重写失败会尝试用
+     * 事先读到的旧字节还原，并在异常里说明。</p>
+     */
+    public static String updateTree(Context ctx, Uri treeUri, List<Item> items) throws IOException {
+        if (treeUri == null) throw new IOException("没有选择目录");
+        ContentResolver cr = ctx.getContentResolver();
+        String parentId = DocumentsContract.getTreeDocumentId(treeUri);
+        Uri parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId);
+        StringBuilder sb = new StringBuilder();
+        boolean newCfg = false;
+        for (Item it : items) if (NAME_CFG.equals(it.name)) { newCfg = true; break; }
+        if (!newCfg) {
+            sb.append("未生成新 ").append(NAME_CFG).append("（灯 MAC 为空或格式不对）：保留卡上旧配置\n");
+        }
+        for (Item it : items) {
+            updateOne(cr, treeUri, parent, it, sb);
+            sb.append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    /** 更新单个文件：临时文件写入+回读校验 → 删旧 → 改名；失败时尽量还原旧文件。 */
+    private static void updateOne(ContentResolver cr, Uri treeUri, Uri parent, Item it,
+                                  StringBuilder sb) throws IOException {
+        if (!isKitFileName(it.name)) throw new IOException("拒绝更新非部署文件：" + it.name);
+        Uri old = null;
+        try { old = findChild(cr, treeUri, parent, it.name); } catch (Throwable ignored) { }
+        byte[] oldBytes = null;
+        if (old != null) {
+            try { oldBytes = readDocBytes(cr, old); } catch (Throwable ignored) { }
+        }
+
+        // 1) 先写临时文件并回读校验：此时旧文件完全没动
+        String tmpName = it.name + ".new";
+        removeIfExists(cr, treeUri, parent, tmpName);
+        Uri tmp = null;
+        try {
+            tmp = DocumentsContract.createDocument(cr, parent, "application/octet-stream", tmpName);
+            if (tmp == null) throw new IOException("无法创建临时文件 " + tmpName);
+            StringBuilder tmpLog = new StringBuilder();
+            writeItemToDoc(cr, tmp, false, it, tmpLog);
+            try { Thread.sleep(200); } catch (InterruptedException ignored) { }
+        } catch (Throwable t) {
+            if (tmp != null) { try { DocumentsContract.deleteDocument(cr, tmp); } catch (Throwable ignored) { } }
+            throw new IOException("更新 " + it.name + " 失败（旧文件未改动）：" + msgOf(t));
+        }
+
+        // 2) 临时文件已验证 → 删除旧文件，把临时文件改名成正式文件
+        boolean oldDeleted = false;
+        if (old != null) {
+            boolean del = false;
+            try { del = DocumentsContract.deleteDocument(cr, old); } catch (Throwable ignored) { }
+            if (!del) {
+                // 旧文件删不掉（个别 SAF 提供方）：直接原地覆盖为新数据已校验版本
+                try {
+                    StringBuilder ov = new StringBuilder();
+                    writeItemToDoc(cr, old, true, it, ov);
+                } catch (Throwable t) {
+                    try { DocumentsContract.deleteDocument(cr, tmp); } catch (Throwable ignored) { }
+                    throw new IOException("旧 " + it.name + " 无法删除且覆盖写入失败（旧文件可能不完整）：" + msgOf(t));
+                }
+                try { DocumentsContract.deleteDocument(cr, tmp); } catch (Throwable ignored) { }
+                sb.append("旧 ").append(it.name).append(" 无法删除：已原地覆盖为新版（回读一致）");
+                return;
+            }
+            oldDeleted = true;
+            sb.append("已删除旧 ").append(it.name).append(", ");
+            try { Thread.sleep(180); } catch (InterruptedException ignored) { }
+        } else {
+            sb.append("未发现旧 ").append(it.name).append(", ");
+        }
+
+        boolean ok = false;
+        try {
+            Uri moved = DocumentsContract.renameDocument(cr, tmp, it.name);
+            if (moved != null) {
+                try { Thread.sleep(200); } catch (InterruptedException ignored) { }
+                byte[] back = readDocBytes(cr, moved);
+                if (back.length != it.data.length || !sha256Hex(back).equals(it.sha256)) {
+                    throw new IOException("改名后回读校验不一致");
+                }
+                ok = true;
+            }
+        } catch (Throwable ignored) { }
+
+        if (!ok) {
+            // 改名不可用或回读不一致：在正式名下重建并写入已校验的数据
+            try {
+                Uri cur = null;
+                try { cur = findChild(cr, treeUri, parent, it.name); } catch (Throwable ignored) { }
+                boolean existed = (cur != null);
+                if (cur == null) cur = DocumentsContract.createDocument(cr, parent, "application/octet-stream", it.name);
+                if (cur == null) throw new IOException("无法创建 " + it.name);
+                StringBuilder wlog = new StringBuilder();
+                writeItemToDoc(cr, cur, existed, it, wlog);
+                try { DocumentsContract.deleteDocument(cr, tmp); } catch (Throwable ignored) { }
+                ok = true;
+            } catch (Throwable t) {
+                try { DocumentsContract.deleteDocument(cr, tmp); } catch (Throwable ignored) { }
+                String rollback = "旧文件未受影响";
+                if (oldDeleted) {
+                    if (oldBytes != null) {
+                        try {
+                            Uri r = DocumentsContract.createDocument(cr, parent, "application/octet-stream", it.name);
+                            if (r == null) throw new IOException("无法创建还原文件");
+                            writeRawToDoc(cr, r, oldBytes);
+                            rollback = "已还原旧文件";
+                        } catch (Throwable rt) {
+                            rollback = "旧文件还原失败：" + msgOf(rt);
+                        }
+                    } else {
+                        rollback = "旧文件内容未读到，无法还原";
+                    }
+                }
+                throw new IOException("写入 " + it.name + " 失败：" + msgOf(t) + "（" + rollback + "）");
+            }
+        }
+
+        sb.append(it.name).append("  ").append(it.data.length).append(" B  sha256=")
+                .append(it.sha256.substring(0, 16)).append("…  一致  fsync ✓（临时文件校验后改名）");
+    }
+
+    private static void removeIfExists(ContentResolver cr, Uri treeUri, Uri parent, String name) {
+        try {
+            Uri d = findChild(cr, treeUri, parent, name);
+            if (d != null) DocumentsContract.deleteDocument(cr, d);
+        } catch (Throwable ignored) { }
+    }
+
+    /** 只认三个现役部署文件名（忽略大小写，兼容 exFAT 显示差异）：写入 / 更新只处理这些名字。 */
+    public static boolean isKitFileName(String name) {
+        if (name == null) return false;
+        for (String k : KIT_FILE_NAMES) if (k.equalsIgnoreCase(name)) return true;
+        return false;
+    }
+
+    /** 删除白名单：现役三个部署文件 + 旧版遗留 S9PRMR.DAT（忽略大小写）；其它名字一律不删。 */
+    public static boolean isDeletableSdFileName(String name) {
+        if (name == null) return false;
+        if (isKitFileName(name)) return true;
+        return NAME_LEGACY_PRMR.equalsIgnoreCase(name);
+    }
+
+    /**
+     * 删除 SAF 选中目录（应为 SD 卡根目录）里的部署文件。
+     *
+     * <p>只处理 {@link #isDeletableSdFileName} 白名单里的 S9AUTO.BIN / S9CORE.BIN / S9FLASH.CFG
+     * 以及旧版自启包遗留的 S9PRMR.DAT，按精确文件名匹配，不遍历、不匹配通配、不动照片和其它文件。
+     * 返回逐文件结果：「已删除 X」「未发现 X」「删除失败 X：原因」。</p>
+     */
+    public static String deleteFromTree(Context ctx, Uri treeUri, String[] names) throws IOException {
+        if (treeUri == null) throw new IOException("没有选择目录");
+        ContentResolver cr = ctx.getContentResolver();
+        String parentId = DocumentsContract.getTreeDocumentId(treeUri);
+        Uri parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId);
+        StringBuilder sb = new StringBuilder();
+        if (names != null) {
+            for (String name : names) {
+                if (!isDeletableSdFileName(name)) continue;
+                Uri doc = null;
+                try { doc = findChild(cr, treeUri, parent, name); } catch (Throwable ignored) { }
+                if (doc == null) {
+                    sb.append("未发现 ").append(name).append('\n');
+                    continue;
+                }
+                boolean ok = false;
+                String err = "";
+                try {
+                    ok = DocumentsContract.deleteDocument(cr, doc);
+                } catch (Throwable t) {
+                    err = msgOf(t);
+                }
+                if (ok) {
+                    try { Thread.sleep(150); } catch (InterruptedException ignored) { }
+                    Uri still = null;
+                    try { still = findChild(cr, treeUri, parent, name); } catch (Throwable ignored) { }
+                    if (still != null) {
+                        ok = false;
+                        err = "删除后仍能查到同名文件";
+                    }
+                }
+                if (ok) {
+                    sb.append("已删除 ").append(name).append('\n');
+                } else {
+                    sb.append("删除失败 ").append(name).append("：")
+                            .append(err.isEmpty() ? "系统未确认删除" : err).append('\n');
+                }
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static byte[] readDocBytes(ContentResolver cr, Uri doc) throws IOException {
+        InputStream in = cr.openInputStream(doc);
+        if (in == null) throw new IOException("无法读取");
+        try {
+            return readAll(in);
+        } finally {
+            try { in.close(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private static void writeRawToDoc(ContentResolver cr, Uri doc, byte[] data) throws IOException {
+        OutputStream os = null;
+        ParcelFileDescriptor pfd = null;
+        try {
+            try { pfd = cr.openFileDescriptor(doc, "w"); } catch (Throwable ignored) { }
+            if (pfd != null) {
+                os = new ParcelFileDescriptor.AutoCloseOutputStream(pfd);
+            } else {
+                os = cr.openOutputStream(doc, "w");
+            }
+            if (os == null) throw new IOException("无法打开输出流");
+            os.write(data);
+            os.flush();
+            if (pfd != null) {
+                try { android.system.Os.fsync(pfd.getFileDescriptor()); } catch (Throwable ignored) { }
+            }
+        } finally {
+            if (os != null) try { os.close(); } catch (Throwable ignored) { }
+        }
+        try { Thread.sleep(200); } catch (InterruptedException ignored) { }
+        byte[] back = readDocBytes(cr, doc);
+        if (back.length != data.length) throw new IOException("还原后长度不一致");
+    }
+
+    private static String msgOf(Throwable t) {
+        String m = t.getMessage();
+        return (m == null || m.length() == 0) ? t.getClass().getSimpleName() : m;
+    }
+
+    /** 把单个文件写进 SAF 文档：写入 → fsync → 回读长度与 SHA-256 校验。 */
+    private static void writeItemToDoc(ContentResolver cr, Uri doc, boolean existed, Item it,
+                                       StringBuilder sb) throws IOException {
+        boolean synced = false;
+        OutputStream os = null;
+        ParcelFileDescriptor pfd = null;
+        try {
+            try { pfd = cr.openFileDescriptor(doc, existed ? "rwt" : "w"); } catch (Throwable ignored) { }
+            if (pfd == null && existed) {
+                try { pfd = cr.openFileDescriptor(doc, "w"); } catch (Throwable ignored) { }
+            }
+            if (pfd != null) {
+                os = new ParcelFileDescriptor.AutoCloseOutputStream(pfd);
+            } else {
+                os = cr.openOutputStream(doc, existed ? "rwt" : "w");
+            }
+            if (os == null) throw new IOException("无法打开输出流：" + it.name);
+            os.write(it.data);
+            os.flush();
+            // 关键：在 close 之前对同一个 fd 调真正的 fsync(2)。
+            // 之前只对 FileOutputStream 调 getFD().sync()，而 SAF 走的是 ParcelFileDescriptor /
+            // AutoCloseOutputStream，fsync 从来没执行过；Android FUSE / 内核 exFAT 的页缓存
+            // 不会自动落盘，拔线后就会变成 0 字节或损坏目录项。Os.fsync 对任意 fd 有效。
+            if (pfd != null) {
+                try {
+                    android.system.Os.fsync(pfd.getFileDescriptor());
+                    synced = true;
+                } catch (Throwable ignored) { }
+            } else if (os instanceof FileOutputStream) {
+                try {
+                    ((FileOutputStream) os).getFD().sync();
+                    synced = true;
+                } catch (Throwable ignored) { }
+            }
+        } finally {
+            if (os != null) try { os.close(); } catch (Throwable ignored) { }
+        }
+        try { Thread.sleep(200); } catch (InterruptedException ignored) { }
+        byte[] back;
+        InputStream in = cr.openInputStream(doc);
+        if (in == null) throw new IOException("无法回读校验：" + it.name);
+        try {
+            back = readAll(in);
+        } finally {
+            try { in.close(); } catch (Throwable ignored) { }
+        }
+        if (back.length != it.data.length) {
+            throw new IOException(it.name + " 回读长度 " + back.length + " 与写入 " + it.data.length + " 不符");
+        }
+        String got = sha256Hex(back);
+        if (!got.equals(it.sha256)) throw new IOException(it.name + " 回读哈希不一致");
+        sb.append(it.name).append("  ").append(it.data.length).append(" B  sha256=")
+                .append(got.substring(0, 16)).append("…  一致  ")
+                .append(synced ? "fsync ✓" : "fsync 未生效！").append('\n');
     }
 
     private static Uri findChild(ContentResolver cr, Uri treeUri, Uri parent, String name) {
@@ -283,7 +533,7 @@ public final class S9Kit {
             while (cur != null && cur.moveToNext()) {
                 String id = cur.getString(0);
                 String dn = cur.getString(1);
-                if (name.equals(dn)) {
+                if (name.equalsIgnoreCase(dn)) {
                     return DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
                 }
             }

@@ -88,6 +88,7 @@ public final class HdrPage {
     private FrameLayout root;
     private View barView;
     private LinearLayout bodyBox;
+    private LinearLayout pageCol;
     private LinearLayout listBox;
     private ScrollView bodySc;
     /** 底部双进度 HUD 显示时给内容留出空间，避免挡住「手动合成/删除原片」开关 */
@@ -135,6 +136,14 @@ public final class HdrPage {
     private List<Rw2Exif> failGroup;
     /** 预览当前显示的是哪一张（换图才重新解码） */
     private String previewSig = "";
+    private int trialTicket;
+    private boolean trialBusy, trialAgain, motionView, comparing;
+    private Bitmap trialImage, trialSource;
+    private TextView trialLabel;
+    private final Runnable trialRequest = this::computeTrial;
+    private int workspaceSection;
+    private View[] workspacePanels;
+    private LinearLayout progressPanel;
 
     private ImageView previewIv;
     private TextView previewEmptyTv;
@@ -450,7 +459,7 @@ public final class HdrPage {
     }
 
     private void close() {
-        wanted = false;
+        clearTrial(); wanted = false;
         try {
             HdrBoot.removeListener(listener);
         } catch (Throwable ignored) { }
@@ -490,9 +499,14 @@ public final class HdrPage {
             int padBottom = Math.max(0, b - bottomGap);
             // 双进度 HUD 固定在内容底部：给页面预留 112dp，避免挡住最后一行内容
             int hudPad = HdrBoot.hudVisible() ? dp(112) : 0;
+            // 整页内容（含左预览列与底部主按钮）一起让开导航栏 / HUD；
+            // 只给 ScrollView 内 body 加会漏掉预览列和底部按钮，出现贴边截断。
+            if (pageCol != null) {
+                pageCol.setPadding(0, 0, 0, padBottom + hudPad);
+            }
             if (bodyBox != null) {
                 int pad = Ui.dp(a, Ui.wide(a) ? Ui.S6 : Ui.S4);
-                bodyBox.setPadding(pad, Ui.dp(a, Ui.S2), pad, Ui.dp(a, Ui.S7) + padBottom + hudPad);
+                bodyBox.setPadding(pad, Ui.dp(a, Ui.S2), pad, Ui.dp(a, Ui.S7));
             }
         } catch (Throwable ignored) { }
     }
@@ -523,6 +537,7 @@ public final class HdrPage {
     private void buildContent() {
         if (root == null) return;
         LinearLayout col = Ui.vbox(a);
+        pageCol = col;
         root.addView(col, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -530,52 +545,30 @@ public final class HdrPage {
         col.addView(barView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 内容（可滚）
+        clearTrial();
         ScrollView sc = new ScrollView(a);
-        sc.setFillViewport(true);
-        sc.setVerticalScrollBarEnabled(false);
-        sc.setHorizontalScrollBarEnabled(false);
-        sc.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        bodySc = sc;
-        col.addView(sc, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        LinearLayout body = Ui.vbox(a);
-        body.setGravity(Gravity.TOP);
-        bodyBox = body;
-        sc.addView(body, new ScrollView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout filterCard = buildFilterCard();
-        LinearLayout previewCol = buildPreviewCol();
-        LinearLayout listSection = buildListSection();
-        LinearLayout paramCol = buildParamCol();
-
-        if (Ui.sideMode(a)) {
-            // 横屏且够宽：左「预览 + 状态」，右「识别范围 + 组列表」
-            // ★ 不能拿 Ui.wide() 当朝向：主力平板竖屏就有 800dp，wide 在竖屏同样为真，
-            //   竖屏走双栏会把预览和组列表都挤成半屏
-            LinearLayout left = Ui.vbox(a);
-            left.addView(previewCol, new LinearLayout.LayoutParams(-1, -2));
-            left.addView(paramCol, Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
-            LinearLayout right = Ui.vbox(a);
-            right.addView(filterCard, new LinearLayout.LayoutParams(-1, -2));
-            right.addView(listSection, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
-            // 右栏宽度与人像 / 专业调色 / 取景 / 灯光统一（30%，夹 320–420dp），不再各写一套比例
-            LinearLayout row = new LinearLayout(a);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.TOP);
-            row.addView(left, new LinearLayout.LayoutParams(0, -2, 1f));
-            row.addView(right, Ui.lpMargin(a, Ui.rightColumnWidth(a), -2, Ui.S4, 0, 0, 0));
-            body.addView(row, new LinearLayout.LayoutParams(-1, -2));
-        } else {
-            // 窄屏：上下布局，顺序 = 识别范围 → 预览 → 组列表 → 参数与设置
-            body.addView(filterCard, new LinearLayout.LayoutParams(-1, -2));
-            body.addView(previewCol, Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
-            body.addView(listSection, Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
-            body.addView(paramCol, Ui.lpMargin(a, -1, -2, 0, Ui.S4, 0, 0));
+        sc.setFillViewport(true); sc.setVerticalScrollBarEnabled(false);
+        sc.setOverScrollMode(View.OVER_SCROLL_NEVER); bodySc = sc;
+        LinearLayout body = Ui.vbox(a); bodyBox = body;
+        sc.addView(body, new ScrollView.LayoutParams(-1,-2));
+        LinearLayout filters=buildFilterCard(), image=buildPreviewCol(), list=buildListSection();
+        LinearLayout browser=Ui.vbox(a);
+        browser.addView(filters); browser.addView(list,Ui.lpMargin(a,-1,-2,0,Ui.S2,0,0));
+        workspacePanels=new View[]{browser,buildParamCard(),buildSettingsCard()};
+        for (View panel:workspacePanels) body.addView(panel,Ui.lp(-1,-2));
+        LinearLayout controls=Ui.vbox(a); controls.setBackgroundColor(M3.SURFACE);
+        controls.addView(new Ui.Segmented(a,new String[]{"包围组","合成参数","设置"},workspaceSection,
+                this::switchPanel).view,Ui.lpMargin(a,-1,-2,Ui.S3,Ui.S1,Ui.S3,Ui.S1));
+        controls.addView(sc,Ui.lpWeight(-1,0,1f));
+        progressPanel=buildMergeCard();progressPanel.setVisibility(View.GONE);
+        controls.addView(progressPanel,Ui.lpMargin(a,-1,-2,Ui.S2,0,Ui.S2,Ui.S1));
+        controls.addView(mergeSelBtn,Ui.lpMargin(a,-1,Ui.dp(a,Ui.TOUCH),Ui.S3,Ui.S1,Ui.S3,Ui.S3));
+        if (Ui.sideMode(a)) col.addView(Ui.workbench(a,image,controls),Ui.lpWeight(-1,0,1f));
+        else {
+            col.addView(image,Ui.lpWeight(-1,0,1f));
+            col.addView(controls,Ui.lpWeight(-1,0,1.26f));
         }
-
+        switchPanel(workspaceSection);
         noBars(root);
         // 打开就按「文件夹 + 今天」识别一次（实际触发在 raise() 里，统一一处）
     }
@@ -689,7 +682,7 @@ public final class HdrPage {
         dirTxt = dirChip;
         dateTxt = dateChip;
         card.addView(Ui.chipScroll(a, dirChip, dateChip),
-                Ui.lpMargin(a, -1, Ui.dp(a, 40), 0, Ui.S3, 0, 0));
+                Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S3, 0, 0));
 
         // 日期口径：分段互斥（拍摄 / 下载）
         LinearLayout modeRow = Ui.hbox(a);
@@ -727,25 +720,117 @@ public final class HdrPage {
     }
 
     /** 左栏：纯黑预览画布 + 选中组信息 + 合成状态（阶段 / 进度 / 重试） */
+    private void switchPanel(int index) {
+        workspaceSection=index;
+        for(int i=0;i<workspacePanels.length;i++) workspacePanels[i].setVisibility(i==index?View.VISIBLE:View.GONE);
+        bodySc.scrollTo(0,0);
+    }
+    private void clearTrial() {
+        trialTicket++; trialAgain=false; comparing=false;
+        ui.removeCallbacks(trialRequest);
+        if ((trialImage!=null || trialSource!=null) && previewIv!=null) previewIv.setImageDrawable(null);
+        if(trialImage!=null && !trialImage.isRecycled())trialImage.recycle();
+        if(trialSource!=null && !trialSource.isRecycled())trialSource.recycle();
+        trialImage=null;trialSource=null;
+        if(trialLabel!=null) trialLabel.setVisibility(View.GONE);
+    }
+    private void displayTrial(Bitmap bitmap) {
+        if(bitmap!=null && previewIv instanceof com.fish.lumixhub.ZoomImageView)
+            ((com.fish.lumixhub.ZoomImageView)previewIv).setImageBitmapKeepZoom(bitmap);
+    }
+    private void editBracket() {
+        List<Rw2Exif> g=selectedGroup();
+        if(g==null || g.size()<2){UiDialog.snack(a,"先选择曝光组");return;}
+        try {
+            com.fish.lumixhdr.HdrRecipe source=new com.fish.lumixhdr.HdrRecipe(g,new HdrState(a));
+            close(); com.fish.lumixhub.EditorPage.openBracket(a,source);
+        } catch(Exception e){UiDialog.snack(a,e.getMessage());}
+    }
+    private void selectReference() {
+        final List<Rw2Exif> g=selectedGroup();
+        if(g==null || g.isEmpty()){UiDialog.snack(a,"先选择包围组");return;}
+        HdrState state=new HdrState(a);
+        String[] items=new String[g.size()+1]; items[0]="自动 · 最接近 0 EV";
+        for(int i=0;i<g.size();i++) items[i+1]=(i==state.reference(g)?"✓  ":"")+g.get(i).name+String.format(java.util.Locale.US,"  %+.1f EV",(double)g.get(i).ev);
+        UiDialog.scrollSheet(a,"基准帧",items,null,i -> {state.setReference(g,i-1);scheduleTrial();});
+    }
+    private void scheduleTrial() {
+        trialTicket++; ui.removeCallbacks(trialRequest);
+        if(root!=null)ui.postDelayed(trialRequest,250);
+    }
+    private void computeTrial() {
+        if(root==null || HdrBoot.uiIsMerging() || HdrBoot.batchActive())return;
+        if(trialBusy){trialAgain=true;return;}
+        List<Rw2Exif> group=selectedGroup();
+        if(group==null || group.size()<2){if(trialLabel!=null)trialLabel.setVisibility(View.GONE);return;}
+        final List<Rw2Exif> g=new java.util.ArrayList<>(group);
+        final int request=trialTicket;
+        final HdrState state=new HdrState(a);
+        final FullResMerger.Options opts=state.options(true,motionView);
+        final int ref=state.reference(g);
+        final double sc=state.getSCurve(),usm=state.getUnsharp(),anchor=state.getAnchorLow(),detail=state.getDetailStrength();
+        trialBusy=true; trialLabel.setText("试算中…");trialLabel.setVisibility(View.VISIBLE);
+        new Thread(() -> {
+            Bitmap result=null,original=null;String error=null;
+            try {
+                String[] files=new String[g.size()];for(int i=0;i<files.length;i++) files[i]=g.get(i).path;
+                original=EmbeddedJpeg.extractBitmap(new File(files[ref]),g.get(ref).orientation,1024);
+                result=FullResMerger.merge(files,g.get(0).orientation,1024,sc,usm,anchor,detail,ref,true,null,null,null,null,opts);
+            } catch(Throwable t){error=t.getMessage();}
+            final Bitmap image=result,source=original;final String reason=error;
+            ui.post(() -> {
+                trialBusy=false;
+                if(root!=null && request==trialTicket && image!=null) {
+                    Bitmap previousImage=trialImage,previousSource=trialSource;
+                    trialSource=source;trialImage=image;displayTrial(comparing?source:image);
+                    if(previousImage!=null && previousImage!=image && !previousImage.isRecycled())previousImage.recycle();
+                    if(previousSource!=null && previousSource!=source && !previousSource.isRecycled())previousSource.recycle();
+                    trialLabel.setText((opts.showMotion?"运动标记 · ":"试算 · ")+g.get(ref).name);
+                } else {
+                    if(image!=null)image.recycle();if(source!=null)source.recycle();
+                    if(root!=null && request==trialTicket) {trialLabel.setText("试算失败"); UiDialog.snack(a,"试算失败："+reason);}
+                }
+                if(trialAgain && root!=null){trialAgain=false;scheduleTrial();}
+            });
+        },"hdr-trial").start();
+    }
+
     private LinearLayout buildPreviewCol() {
         LinearLayout col = Ui.vbox(a);
+        int edge = Ui.dp(a, Ui.wide(a) ? Ui.S6 : Ui.S4);
+        col.setPadding(edge, Ui.dp(a, Ui.S2), edge, 0);
 
         // 画布：纯黑（M3.SURFACE_CONTAINER_LOWEST）+ 1dp 细描边
         LinearLayout canvas = Ui.card(a, M3.SURFACE_CONTAINER_LOWEST, Ui.R_L, Ui.S2, M3.OUTLINE_VARIANT);
         FrameLayout frame = new FrameLayout(a);
-        previewIv = new ImageView(a);
-        previewIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        previewIv = new com.fish.lumixhub.ZoomImageView(a);
         frame.addView(previewIv, new FrameLayout.LayoutParams(-1, -1));
-        previewEmptyTv = Ui.body(a, "还没有识别到包围曝光组");
+        previewEmptyTv = Ui.body(a, "还没有识别到包围曝光组\n可换文件夹 / 日期，或点下方「手动选片」");
         previewEmptyTv.setGravity(Gravity.CENTER);
         previewEmptyTv.setPadding(Ui.dp(a, Ui.S4), 0, Ui.dp(a, Ui.S4), 0);
         frame.addView(previewEmptyTv, new FrameLayout.LayoutParams(-1, -1));
         // 横屏双栏里预览只占左半边，给高一些；竖屏平板整宽堆叠给中等高度；手机竖屏最矮
-        canvas.addView(frame, new LinearLayout.LayoutParams(-1,
-                Ui.dp(a, Ui.sideMode(a) ? 240 : (Ui.wide(a) ? 220 : 150))));
-        col.addView(canvas, new LinearLayout.LayoutParams(-1, -2));
-
-        // 选中组信息
+        canvas.addView(frame,Ui.lpWeight(-1,0,1f));
+        col.addView(canvas,Ui.lpWeight(-1,0,1f));
+        trialLabel=Ui.num(a,"",12,M3.ON_SURFACE); trialLabel.setBackgroundColor(Ui.alpha(M3.BG,.7f));
+        trialLabel.setPadding(dp(8),dp(4),dp(8),dp(4)); trialLabel.setVisibility(View.GONE);
+        frame.addView(trialLabel,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.START));
+        TextView compare=actionBtn("按住对比",Ui.BTN_GHOST,null);
+        compare.setOnTouchListener((v,e) -> {
+            int action=e.getActionMasked();
+            if(action==android.view.MotionEvent.ACTION_DOWN && trialSource!=null) {
+                comparing=true; displayTrial(trialSource);
+            } else if(action==android.view.MotionEvent.ACTION_UP || action==android.view.MotionEvent.ACTION_CANCEL) {
+                comparing=false; if(trialImage!=null)displayTrial(trialImage);
+            }
+            return true;
+        });
+        col.addView(Ui.chipScroll(a,actionBtn("试算",Ui.BTN_SECONDARY,v -> scheduleTrial()),compare,
+                actionBtn("手动选片",Ui.BTN_GHOST,v -> { try { openManualPicker(); } catch (Throwable t) { UiDialog.snack(a,"选图失败："+t); } }),
+                actionBtn("继续调色",Ui.BTN_GHOST,v -> editBracket()),
+                actionBtn("选基准帧",Ui.BTN_GHOST,v -> selectReference()),
+                actionBtn("查看成片",Ui.BTN_GHOST,v -> { clearTrial(); previewSig=""; updatePreview(); }),
+                Ui.helpBtn(a,"合成预览","拖动参数后自动试算，不写文件。长按对比查看基准帧。红色标记运动风险，不进入成片。\n\n快速：基准帧回贴。高质量：两端曝光补纹理。极致：从全部曝光按置信度选取细节。RW2 使用内嵌 JPEG，不是传感器 RAW。")));
         LinearLayout info = Ui.hbox(a);
         LinearLayout infoCol = Ui.vbox(a);
         previewTitle = Ui.h3(a, "未选中组");
@@ -761,10 +846,7 @@ public final class HdrPage {
         mergeSelBtn = actionBtn("合成选中组", Ui.BTN_PRIMARY, new View.OnClickListener() {
             @Override public void onClick(View v) { mergeGroup(selectedGroup()); }
         });
-        col.addView(mergeSelBtn, new LinearLayout.LayoutParams(-1, Ui.dp(a, Ui.TOUCH)));
 
-        // 合成状态：阶段 + 进度 + 重试
-        col.addView(buildMergeCard(), Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
         return col;
     }
 
@@ -836,12 +918,18 @@ public final class HdrPage {
         final HdrState st = new HdrState(a);
         LinearLayout card = Ui.card(a);
 
+        card.addView(Ui.label(a,"融合质量"));
+        card.addView(new Ui.Segmented(a,new String[]{"快速","高质量","极致"},st.getQuality(),i -> {st.setQuality(i);scheduleTrial();}).view,Ui.lpMargin(a,-1,-2,0,Ui.S1,0,Ui.S2));
+        card.addView(Ui.label(a,"运动去重影"));
+        card.addView(new Ui.Segmented(a,new String[]{"关","弱","标准","强"},st.getGhost(),i -> {st.setGhost(i);scheduleTrial();}).view,Ui.lpMargin(a,-1,-2,0,Ui.S1,0,Ui.S1));
+        card.addView(new Ui.SwitchRow(a,"显示运动区域",null,motionView,(b,v) -> {motionView=v;scheduleTrial();}).view);
+        card.addView(new Ui.SwitchRow(a,"手持旋转校正","双重匹配检查 · 计算较慢",st.getRotation(),(b,v) -> {st.setRotation(v);scheduleTrial();}).view);
         sCurveSlider = new Ui.Slider(a, "S 曲线", "%", 0, 90, 1, pct(st.getSCurve()),
                 new Ui.OnSlider() {
                     @Override public void onChanged(int value, boolean fromUser) {
                         if (!fromUser) return;
                         st.setSCurve(value / 100f);
-                        UiDialog.snack(a, "S 曲线 " + value + "%（下次合成生效）");
+                        scheduleTrial();
                     }
                 });
         usmSlider = new Ui.Slider(a, "锐化 USM", "%", 0, 300, 1, pct(st.getUnsharp()),
@@ -849,7 +937,7 @@ public final class HdrPage {
                     @Override public void onChanged(int value, boolean fromUser) {
                         if (!fromUser) return;
                         st.setUnsharp(value / 100f);
-                        UiDialog.snack(a, "锐化 " + value + "%（下次合成生效）");
+                        scheduleTrial();
                     }
                 });
         anchorSlider = new Ui.Slider(a, "暗部锚定", "%", 0, 100, 1, pct(st.getAnchorLow()),
@@ -857,7 +945,7 @@ public final class HdrPage {
                     @Override public void onChanged(int value, boolean fromUser) {
                         if (!fromUser) return;
                         st.setAnchorLow(value / 100f);
-                        UiDialog.snack(a, "暗部锚定 " + value + "%（下次合成生效）");
+                        scheduleTrial();
                     }
                 });
         detailSlider = new Ui.Slider(a, "细节回贴", "%", 0, 200, 1, pct(st.getDetailStrength()),
@@ -865,19 +953,17 @@ public final class HdrPage {
                     @Override public void onChanged(int value, boolean fromUser) {
                         if (!fromUser) return;
                         st.setDetailStrength(value / 100f);
-                        UiDialog.snack(a, "细节回贴 " + value + "%（下次合成生效）");
+                        scheduleTrial();
                     }
                 });
         // 参数区随宽度变形：横屏这一栏在左栏（预览下面），可用宽度远大于 480dp，
         // 四根滑杆排两列；竖屏保持单列（本次只改横屏）。
-        int availPx = Ui.sideMode(a)
-                ? Ui.screenWidthPx(a) - Ui.rightColumnWidth(a) - Ui.dp(a, Ui.S4 * 3)
-                : 0;
+        int availPx = Ui.sideMode(a) ? Ui.rightColumnWidth(a) : 0;
         card.addView(Ui.paramGrid(a, availPx,
                         sCurveSlider.view, usmSlider.view, anchorSlider.view, detailSlider.view),
                 Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
 
-        card.addView(Ui.caption(a, "默认是产品定稿配方，改动在下次合成时生效。"),
+        card.addView(Ui.caption(a, "试算不写入相册 · RW2 使用内嵌 JPEG"),
                 Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
 
         TextView reset = actionBtn("恢复默认配方", Ui.BTN_GHOST, new View.OnClickListener() {
@@ -890,7 +976,7 @@ public final class HdrPage {
                 usmSlider.setValue(pct(HdrMertens.DEFAULT_SHARPEN));
                 anchorSlider.setValue(pct(PyramidFusion.DEFAULT_ANCHOR_LOW));
                 detailSlider.setValue(pct(FullResMerger.DEFAULT_DETAIL_STRENGTH));
-                UiDialog.snack(a, "已恢复默认配方");
+                scheduleTrial(); UiDialog.snack(a,"已恢复影调与锐化");
             }
         });
         card.addView(reset, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S3, 0, 0));
@@ -1026,37 +1112,18 @@ public final class HdrPage {
         }
     }
 
-    /** 这一组成片文件（引擎固定写成 <原名>-HDR.jpg，放在同一目录） */
-    private File groupOutFile(List<Rw2Exif> g) {
-        try {
-            if (g == null || g.isEmpty()) return null;
-            File dir = new File(g.get(0).path).getParentFile();
-            if (dir == null) return null;
-            String out = g.get(0).name.replaceAll("(?i)\\.(RW2|JPG|JPEG)$", "") + "-HDR.jpg";
-            File f = new File(dir, out);
-            if (f.isFile() && f.length() > 1024) return f;
-        } catch (Throwable ignored) { }
-        return null;
-    }
-
-    /** 这一组能不能进「人像美化」页：有自己的成片，或者刚好是最近一次合成的那张 */
+    /** 预览和跨页精修必须使用同一份经回读的文件；历史版本回退到首版。 */
     private String beautyTarget(List<Rw2Exif> g) {
-        try {
-            if (g == null || g.isEmpty()) return null;
-            File f = groupOutFile(g);
-            if (f != null) return f.getAbsolutePath();
-            String gbase = g.get(0).name.replaceAll("(?i)\\.(RW2|JPG|JPEG)$", "");
-            String outPath = HdrBoot.uiLastOutPath();
-            String outName = HdrBoot.uiLastOutName();
-            if (outPath.isEmpty()) {
-                HdrState stt = new HdrState(a);
-                outPath = stt.getLastOutPath();
-                outName = stt.getLastOutName();
-            }
-            if (!outPath.isEmpty() && outName != null && outName.startsWith(gbase + "-HDR")
-                    && new File(outPath).isFile()) return outPath;
-        } catch (Throwable ignored) { }
-        return null;
+        if (g == null || g.isEmpty()) return null;
+        HdrState state = new HdrState(a);
+        File output = state.outputFor(g);
+        if (output != null) return output.getAbsolutePath();
+        File dir = new File(g.get(0).path).getParentFile();
+        if (dir == null) return null;
+        String stem = g.get(0).name.replaceAll("(?i)\\.(RW2|JPG|JPEG)$", "");
+        File original = new File(dir, stem + "-HDR.jpg");
+        return original.isFile() && original.length() > 1024 && !state.isOutputIgnored(original)
+                ? original.getAbsolutePath() : null;
     }
 
     /** 「合成全部」：只把当前识别结果里还没合成过的组交给批量合成。 */
@@ -1394,6 +1461,7 @@ public final class HdrPage {
     // ================= 刷新 =================
 
     private void refreshUi() {
+        if(progressPanel!=null)progressPanel.setVisibility(HdrBoot.uiIsMerging() || HdrBoot.batchActive() || (failMsg!=null && !failMsg.isEmpty()) ? View.VISIBLE : View.GONE);
         if (root == null) return;
         try {
             boolean merging = HdrBoot.uiIsMerging();
@@ -1481,7 +1549,7 @@ public final class HdrPage {
                 for (List<Rw2Exif> g : viewGroups) files += g == null ? 0 : g.size();
                 sb.append("共 ").append(groupCount).append(" 组 · ").append(files).append(" 张素材");
             } else {
-                sb.append("换个文件夹或日期试试，或点「手动选择照片合成」");
+                sb.append("换个文件夹或日期试试，或点「手动选片」");
             }
             if (!last.isEmpty()) {
                 sb.append((char) 10).append(last);
@@ -1565,10 +1633,14 @@ public final class HdrPage {
                 previewEmptyTv.setVisibility(View.VISIBLE);
                 previewIv.setVisibility(View.GONE);
                 previewTitle.setText("未选中组");
-                previewSub.setText("识别到组之后点这里查看预览");
+                previewSub.setText("点组卡片查看预览，或点「手动选片」");
                 previewBadge.setVisibility(View.GONE);
-                if (mergeSelBtn != null) mergeSelBtn.setEnabled(false);
-                previewSig = "";
+                if (mergeSelBtn != null) {
+                    mergeSelBtn.setEnabled(false);
+                    mergeSelBtn.setAlpha(0.45f);
+                    mergeSelBtn.setText("合成选中组");
+                }
+                clearTrial(); previewSig = "";
                 return;
             }
             previewEmptyTv.setVisibility(View.GONE);
@@ -1592,7 +1664,7 @@ public final class HdrPage {
             String outPath = beautyTarget(g);
             String sig = key + "|" + (outPath == null ? "-" : outPath);
             if (!sig.equals(previewSig)) {
-                previewSig = sig;
+                clearTrial(); previewSig = sig;
                 previewIv.setImageDrawable(null);
                 loadPreview(previewIv, g, key, outPath);
             }
@@ -1607,7 +1679,7 @@ public final class HdrPage {
         tv.setTextColor(col);
         GradientDrawable g = new GradientDrawable();
         g.setColor(Ui.alpha(col, 0.16f));
-        g.setCornerRadius(Ui.dp(a, 10));
+        g.setCornerRadius(Ui.dp(a, Ui.R_BTN));
         tv.setBackground(g);
     }
 
@@ -1685,6 +1757,8 @@ public final class HdrPage {
                         "把新拍的包围曝光传进来就会出现在这里", "换个识别范围", new View.OnClickListener() {
                     @Override public void onClick(View v) { pickDir(); }
                 });
+                // 右栏下部还要给固定主操作留位置：空态收紧上下留白，保证入口完整可见
+                empty.setPadding(Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S4), Ui.dp(a, Ui.S4));
                 listBox.addView(empty, new LinearLayout.LayoutParams(-1, -2));
                 return;
             }
@@ -1820,6 +1894,7 @@ public final class HdrPage {
                     }
                 });
                 btnRow.addView(beautyBtn, new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));
+                btnRow.addView(actionBtn("调色",Ui.BTN_GHOST,v -> {close();com.fish.lumixhub.EditorPage.open(a,beauty);}),Ui.lp(-2,Ui.dp(a,Ui.TOUCH)));
             }
 
             TextView go = Ui.button(a, failed ? "重试" : (done ? "重算" : "合成"),
@@ -2232,7 +2307,7 @@ public final class HdrPage {
             @Override public void run() {
                 Bitmap t = null;
                 try {
-                    Rw2Exif ref = refFrame(g);
+                    Rw2Exif ref = refFrame(g,new HdrState(a));
                     if (ref == null) return;
                     t = EmbeddedJpeg.extractBitmap(new File(ref.path), ref.orientation, 384);
                     if (t != null) {
@@ -2270,6 +2345,7 @@ public final class HdrPage {
     private void loadPreview(final ImageView iv, final List<Rw2Exif> g, final String key,
                              final String outPath) {
         final String ck = key + "@" + (outPath == null ? "-" : outPath);
+        final String expected = previewSig;
         try {
             Bitmap cached;
             synchronized (previewCache) {
@@ -2299,7 +2375,7 @@ public final class HdrPage {
                         }
                     }
                     if (bmp == null) {
-                        Rw2Exif ref = refFrame(g);
+                        Rw2Exif ref = refFrame(g,new HdrState(a));
                         if (ref != null) {
                             bmp = EmbeddedJpeg.extractBitmap(new File(ref.path), ref.orientation, 1024);
                         }
@@ -2312,7 +2388,7 @@ public final class HdrPage {
                 } catch (Throwable ignored) { }
                 ui.post(new Runnable() {
                     @Override public void run() {
-                        if (root == null) return;
+                        if (root == null || trialImage != null || iv != previewIv || !android.text.TextUtils.equals(expected, previewSig)) return;
                         try { iv.setImageBitmap(fb); } catch (Throwable ignored) { }
                     }
                 });
@@ -2321,17 +2397,10 @@ public final class HdrPage {
     }
 
     /** 这一组的参考帧（EV 最接近 0 的那张） */
-    private static Rw2Exif refFrame(List<Rw2Exif> g) {
+    private static Rw2Exif refFrame(List<Rw2Exif> g, HdrState state) {
         if (g == null || g.isEmpty()) return null;
-        Rw2Exif ref = null;
-        double bd = Double.MAX_VALUE;
-        for (Rw2Exif e : g) {
-            if (e == null) continue;
-            double d = Math.abs((double) e.ev);
-            if (d < bd - 1e-6) { bd = d; ref = e; }
-        }
-        if (ref == null) ref = g.get(0);
-        return ref;
+        int index=state.reference(g);
+        return index>=0 && index<g.size()?g.get(index):g.get(0);
     }
 
     // ================= 小工具 =================

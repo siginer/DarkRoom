@@ -364,6 +364,7 @@ public final class Portrait {
          * 这样不同分辨率下的磨皮物理尺度一致。默认 100 = 1600 基准。
          */
         public int radMul = 100;
+        public int textureKeep;
 
         /** 逐帧闪光分类：0 = 不参与，1 = 亮帧（脸内加权），2 = 暗帧（脸外加权） */
         public byte[] kinds;
@@ -504,7 +505,13 @@ public final class Portrait {
                 int a8 = (e2 * 256) / (e2 + edgeConst);           // 边缘处 →256（保原图），平坦处 →0
                 int sm = bs + ((d2 * a8) >> 8);                   // 导向滤波近似
                 int hi = y - sm;
-                int ys = sm + ((hi * highKeep) >> 8);
+                int keep = highKeep;
+                if (textureKeep > 0 && smoothG > 0 && Math.abs(d) < 24) {
+                    // 只补回低振幅细纹，强色斑不随毛孔一起还原。
+                    int weight = clamp(textureKeep, 0, 100) * (24-Math.abs(d));
+                    keep += (256-keep)*weight/2400;
+                }
+                int ys = sm + ((hi * keep) >> 8);
                 int prA = protect == null ? 0 : (protect[i] & 0xFF);
                 int m = (mask[i] & 0xFF) * (256 - prA) >> 8;   // 皮肤 ∩ 非保护
                 int yv = y + (((ys - y) * m) >> 8);
@@ -791,15 +798,25 @@ public final class Portrait {
         // 新版：整脸多边形（含额头一线）→ 单独小羽化(3~5px) → 减去眼睛(外扩3px)/眉毛/嘴唇 → 与肤色区间取交。
         final byte[] skinPoly = new byte[n];
         boolean skinPolyOk = false;
+        boolean anyEllipseFace = false;
         for (Face f : pl.faces) {
             if (f == null) continue;
             if (f.lm != null && f.lm.length >= 478 * 2 && lmFaceWidth(f.lm) >= 16f) {
                 polyMaskMax(skinPoly, w, h, f.lm, LM_SKIN_FACE, 3);
                 skinPolyOk = true;
+            } else if (f.w > 4 && f.h > 4) {
+                anyEllipseFace = true;
             }
         }
-        if (!skinPolyOk) {
-            // 无 478 点回落：用脸多边形（core）当皮肤区
+        // 多人合照里部分脸只有 5 点 / 椭圆：不能因为另一张有 478 点就把这张漏掉；
+        // core 是所有脸核心椭圆的并集，对有 478 点的脸它是皮肤多边形的子集，OR 进来不会扩大范围。
+        if (anyEllipseFace) {
+            for (int i = 0; i < n; i++) {
+                int cv = core[i] & 0xFF;
+                if (cv > (skinPoly[i] & 0xFF)) skinPoly[i] = (byte) cv;
+            }
+        }
+        if (!skinPolyOk && !anyEllipseFace) {
             for (int i = 0; i < n; i++) skinPoly[i] = core[i];
         }
         // v26：并入人物分割区域（脖子/手臂/露出的皮肤）—— 这是 HTML 那边的做法

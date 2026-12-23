@@ -56,6 +56,8 @@ public final class CamGallery {
         void onDownloadSelected(List<CamFile> files);
         /** 「合成所选」：把这批照片交给 HDR 合成（未下载的会先下载）。 */
         void onComposeSelected(List<CamFile> files);
+        /** 进入/退出多选：宿主页据此隐藏预览条 / 下载控制卡，把屏幕让给网格。 */
+        default void onSelectionModeChanged(boolean selecting) { }
     }
 
     private final Activity a;
@@ -95,6 +97,8 @@ public final class CamGallery {
     private FrameLayout detail;
     /** close() 之后线程池已终止，任何再提交缩略图任务都会抛 RejectedExecutionException。 */
     private volatile boolean closed;
+    /** 缩略图队列暂停：看大图或下载时先让出相机，避免排在几十张缩略图后面。 */
+    private volatile boolean thumbPaused;
 
     /**
      * 缩略图缓存做成静态：相机相册是个反复开关的页面，实例级缓存一关就全丢，
@@ -140,30 +144,32 @@ public final class CamGallery {
         chipScroll.addView(chipRow, new HorizontalScrollView.LayoutParams(-2, -2));
         root.addView(chipScroll, Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
 
-        // 多选操作条：与本机相册 / 选片页同一套圆角卡片 + 主按钮（主按钮带已选数量）
-        selectionBar = Ui.card(a, M3.SURFACE_CONTAINER_HIGH, Ui.R_M, Ui.S3);
+        // 多选操作条：压成两行紧凑卡片（一行完成 已选/全选/今天/取消，一行 合成/下载），
+        // 竖屏选照片时不再占据超过半屏；预览条与下载控制卡由宿主在选照片时隐藏。
+        selectionBar = Ui.card(a, M3.SURFACE_CONTAINER_HIGH, Ui.R_M, Ui.S2);
         selectionBar.setOrientation(LinearLayout.VERTICAL);
         selectionBar.setVisibility(View.GONE);
 
         LinearLayout selHead = Ui.hbox(a);
         selectionTv = Ui.text(a, "已选 0 张", PhotoPicker.PickerKit.SP_BODY, M3.ON_SURFACE, true);
         selHead.addView(selectionTv, new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView cancel = Ui.textAction(a, "取消选择", new View.OnClickListener() {
+        TextView selectAll = Ui.textAction(a, "全选", new View.OnClickListener() {
+            @Override public void onClick(View v) { selectAllVisible(); }
+        });
+        selectAll.setMinHeight(Ui.dp(a, Ui.TOUCH));
+        selHead.addView(selectAll, new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));
+        TextView selectToday = Ui.textAction(a, "今天", new View.OnClickListener() {
+            @Override public void onClick(View v) { selectTodayOnly(); }
+        });
+        selectToday.setMinHeight(Ui.dp(a, Ui.TOUCH));
+        selHead.addView(selectToday, new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));
+        TextView cancel = Ui.textAction(a, "取消", new View.OnClickListener() {
             @Override public void onClick(View v) { exitSelection(); }
         });
         cancel.setMinHeight(Ui.dp(a, Ui.TOUCH));
         cancel.setTextColor(M3.ON_SURFACE_VARIANT);
         selHead.addView(cancel, new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH)));
         selectionBar.addView(selHead, new LinearLayout.LayoutParams(-1, -2));
-
-        TextView selectAll = Ui.button(a, "全选当前", Ui.BTN_GHOST, new View.OnClickListener() {
-            @Override public void onClick(View v) { selectAllVisible(); }
-        });
-        TextView selectToday = Ui.button(a, "今天拍的", Ui.BTN_GHOST, new View.OnClickListener() {
-            @Override public void onClick(View v) { selectTodayOnly(); }
-        });
-        selectionBar.addView(Ui.buttonRow(a, selectAll, selectToday),
-                Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S2, 0, 0));
 
         // 「合成所选」放在「下载所选」左边：勾几张直接合成，不用再进 HDR 页重选
         composeSelBtn = Ui.button(a, "合成所选", Ui.BTN_SECONDARY, new View.OnClickListener() {
@@ -222,6 +228,33 @@ public final class CamGallery {
         rebuild();
     }
 
+    /**
+     * 后台补全图库：保留当前选中项与滚动位置，不打断用户正在做的多选 / 浏览。
+     * 与 {@link #setFiles} 的区别是「同一批照片追加更多」，不是换了一批。
+     */
+    public void updateFiles(List<CamFile> files) {
+        if (closed) return;
+        int scrollY = gridScroll != null ? gridScroll.getScrollY() : 0;
+        all.clear();
+        if (files != null) all.addAll(files);
+        java.util.Set<String> ids = new HashSet<String>();
+        for (CamFile f : all) if (f != null) ids.add(f.id);
+        selected.retainAll(ids);
+        displayLimit = Math.max(displayLimit, 80);
+        checks.clear();
+        pendingScrollY = scrollY;
+        rebuild();
+        updateSelectionUi();
+        if (selecting && selected.isEmpty()) exitSelection();
+    }
+
+    public boolean isSelecting() { return selecting; }
+
+    private void notifySelectionMode(boolean on) {
+        if (listener == null) return;
+        try { listener.onSelectionModeChanged(on); } catch (Throwable ignored) { }
+    }
+
     public void close() {
         closed = true;
         closeDetail();
@@ -243,6 +276,20 @@ public final class CamGallery {
         }
         detailBottom = null;
         detailRow = null;
+        if (thumbPaused) setThumbPaused(false);
+    }
+
+    /** 暂停/恢复网格缩略图加载；恢复时重排一次接上还没加载的格子。 */
+    public void setThumbPaused(final boolean paused) {
+        if (thumbPaused == paused) return;
+        thumbPaused = paused;
+        if (!paused && !closed) {
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    if (!closed && !thumbPaused) rebuild();
+                }
+            });
+        }
     }
 
     /**
@@ -312,6 +359,7 @@ public final class CamGallery {
             selected.addAll(keepSel);
             selecting = keepMode;
             selectionBar.setVisibility(keepMode ? View.VISIBLE : View.GONE);
+            notifySelectionMode(keepMode);
             updateSelectionUi();
         } catch (Throwable t) {
             Diag.log("ui", "相机相册重排失败：" + t);
@@ -572,6 +620,7 @@ public final class CamGallery {
                 if (!selecting) {
                     selecting = true;
                     selectionBar.setVisibility(View.VISIBLE);
+                    notifySelectionMode(true);
                     refreshChecks();
                 }
                 toggle(f, check);
@@ -616,6 +665,7 @@ public final class CamGallery {
     private void enterSelection() {
         selecting = true;
         selectionBar.setVisibility(View.VISIBLE);
+        notifySelectionMode(true);
         updateSelectionUi();
         refreshChecks();
     }
@@ -668,6 +718,7 @@ public final class CamGallery {
         selecting = false;
         selected.clear();
         selectionBar.setVisibility(View.GONE);
+        notifySelectionMode(false);
         updateSelectionUi();
         refreshChecks();
     }
@@ -704,6 +755,8 @@ public final class CamGallery {
             if (detailFiles.get(i).id.equals(f.id)) { detailIndex = i; break; }
         }
         if (detailFiles.isEmpty()) return;
+        // 看大图前暂停网格缩略图：预览请求不用排在几十张缩略图后面等相机
+        thumbPaused = true;
 
         final FrameLayout d = new FrameLayout(a);
         d.setBackgroundColor(M3.SURFACE_CONTAINER_LOWEST);
@@ -1082,7 +1135,7 @@ public final class CamGallery {
             @Override public void run() {
                 try {
                     final byte[] data = cam.fetchBytes(url, 20000);
-                    final Bitmap bm = decode(data, 1800);
+                    final Bitmap bm = decode(data, 1800, f.orientation);
                     if (bm == null) throw new Exception("decode null");
                     previewCache.put(url, bm);
                     ui.post(new Runnable() {
@@ -1103,7 +1156,7 @@ public final class CamGallery {
                         // 网格缩略图可能还没解出来；这里补拉一次，避免 RAW 详情一片空白。
                         if (thumb == null && f.thumbUrl != null) {
                             try {
-                                thumb = decode(cam.fetchBytes(f.thumbUrl, 12000), 1000);
+                                thumb = decode(cam.fetchBytes(f.thumbUrl, 12000), 1000, f.orientation);
                             } catch (Throwable ignored) { }
                         }
                         final Bitmap thumbBm = thumb;
@@ -1202,7 +1255,7 @@ public final class CamGallery {
         }
         File jpg = LumixCam.localFileFor(f, false);
         if (jpg != null) {
-            Bitmap bm = decodeFile(jpg, max);
+            Bitmap bm = decodeFile(jpg, max, f == null ? 0 : f.orientation);
             if (bm != null) return bm;
         }
         File raw = LumixCam.localFileFor(f, true);
@@ -1246,7 +1299,7 @@ public final class CamGallery {
         }
     }
 
-    private static Bitmap decodeFile(File file, int max) {
+    private static Bitmap decodeFile(File file, int max, int fallbackOri) {
         try {
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inJustDecodeBounds = true;
@@ -1256,7 +1309,10 @@ public final class CamGallery {
             while (o.outWidth / sample > max || o.outHeight / sample > max) sample *= 2;
             BitmapFactory.Options o2 = new BitmapFactory.Options();
             o2.inSampleSize = sample;
-            return BitmapFactory.decodeFile(file.getAbsolutePath(), o2);
+            Bitmap bm = BitmapFactory.decodeFile(file.getAbsolutePath(), o2);
+            int ori = exifOrientation(file);
+            if (ori <= 0) ori = fallbackOri;
+            return applyOrientation(bm, ori);
         } catch (Throwable t) {
             return null;
         }
@@ -1331,6 +1387,7 @@ public final class CamGallery {
 
     /** 已下载的照片优先读本地缩略图，相机没连也能看见。 */
     private boolean loadLocalThumb(final CamFile f, final ImageView iv, final View phBox) {
+        if (thumbPaused) return true;
         File local = LumixCam.localFileFor(f, false);
         if (local == null) local = LumixCam.localFileFor(f, true);
         if (local == null) return false;
@@ -1347,6 +1404,7 @@ public final class CamGallery {
             localPool.execute(new Runnable() {
                 @Override public void run() {
                     try {
+                        if (thumbPaused || closed) return;
                         final Bitmap bm = decodeLocal(f, 420);
                         if (bm != null) {
                             cache.put(key, bm);
@@ -1372,7 +1430,7 @@ public final class CamGallery {
     }
 
     private void loadThumb(final CamFile f, final ImageView iv, final View phBox, final TextView phText) {
-        if (closed) return;
+        if (closed || thumbPaused) return;
         if (loadLocalThumb(f, iv, phBox)) return;
         String url = f.thumbUrl != null ? f.thumbUrl : f.previewUrl;
         if (url == null || cam == null) { phText.setText(f.video ? "视频" : "无缩略图"); return; }
@@ -1390,8 +1448,9 @@ public final class CamGallery {
             pool.execute(new Runnable() {
                 @Override public void run() {
                     try {
+                        if (thumbPaused || closed) return;
                         byte[] data = cam.fetchBytes(u, 12000);
-                        final Bitmap bm = decode(data, 420);
+                        final Bitmap bm = decode(data, 420, f.orientation);
                         if (bm == null) {
                             Diag.log("thumb", "decode null " + f.name + " url=" + u
                                     + " bytes=" + (data == null ? 0 : data.length));
@@ -1436,7 +1495,7 @@ public final class CamGallery {
         }
     }
 
-    private static Bitmap decode(byte[] data, int max) {
+    private static Bitmap decode(byte[] data, int max, int fallbackOri) {
         BitmapFactory.Options o = new BitmapFactory.Options();
         o.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(data, 0, data.length, o);
@@ -1444,7 +1503,57 @@ public final class CamGallery {
         while (o.outWidth / sample > max || o.outHeight / sample > max) sample *= 2;
         BitmapFactory.Options o2 = new BitmapFactory.Options();
         o2.inSampleSize = sample;
-        return BitmapFactory.decodeByteArray(data, 0, data.length, o2);
+        Bitmap bm = BitmapFactory.decodeByteArray(data, 0, data.length, o2);
+        int ori = exifOrientation(data);
+        if (ori <= 0) ori = fallbackOri;
+        return applyOrientation(bm, ori);
+    }
+
+    /** 读 JPEG 字节 / 文件里的 EXIF 方向；没有或读不到返回 0。 */
+    private static int exifOrientation(byte[] data) {
+        if (data == null || data.length < 4) return 0;
+        try {
+            android.media.ExifInterface ex = new android.media.ExifInterface(
+                    new java.io.ByteArrayInputStream(data));
+            int o = ex.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 0);
+            return o > 0 ? o : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private static int exifOrientation(File file) {
+        if (file == null) return 0;
+        try {
+            android.media.ExifInterface ex = new android.media.ExifInterface(file.getAbsolutePath());
+            int o = ex.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 0);
+            return o > 0 ? o : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** 按 EXIF 方向（1..8）转正位图；相机缩图不带 EXIF 时由调用方传图库方向兜底。 */
+    private static Bitmap applyOrientation(Bitmap bm, int ori) {
+        if (bm == null || ori <= 1 || ori > 8) return bm;
+        try {
+            android.graphics.Matrix m = new android.graphics.Matrix();
+            switch (ori) {
+                case 2: m.setScale(-1, 1); break;
+                case 3: m.setRotate(180); break;
+                case 4: m.setRotate(180); m.postScale(-1, 1); break;
+                case 5: m.setRotate(90); m.postScale(-1, 1); break;
+                case 6: m.setRotate(90); break;
+                case 7: m.setRotate(-90); m.postScale(-1, 1); break;
+                case 8: m.setRotate(-90); break;
+                default: return bm;
+            }
+            Bitmap out = Bitmap.createBitmap(bm, 0, 0, bm.getWidth(), bm.getHeight(), m, true);
+            if (out != bm) bm.recycle();
+            return out;
+        } catch (Throwable t) {
+            return bm;
+        }
     }
 
     // ---------------- 工具 ----------------

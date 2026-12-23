@@ -20,6 +20,8 @@ public final class CamFile {
     /** Lab gallery/info 给这张图单独签的 AuthToken / BurstId，缩略图接口要用。 */
     public String labToken = "";
     public String labBurst = "";
+    /** 相机图库给的方向（EXIF Orientation 语义，1=正常）；缩图不带 EXIF 时靠它旋转。 */
+    public int orientation;
 
     public boolean video;
 

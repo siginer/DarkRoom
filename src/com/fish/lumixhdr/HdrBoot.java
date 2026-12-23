@@ -956,7 +956,10 @@ public final class HdrBoot {
         RunLog.p(params, "look", "T2-local-tmo");
         // 运动鬼影抑制的参数（跟内核默认值同源，日志里要能看出当次用了什么阈值）
         HdrGhost.Options ghost = new HdrGhost.Options();
-        RunLog.p(params, "ghost_enabled", ghost.enabled);
+        RunLog.p(params, "ghost_enabled", st.getGhost()>0);
+        RunLog.p(params, "ghost_level", st.getGhost());
+        RunLog.p(params, "quality", st.getQuality());
+        RunLog.p(params, "rotation", st.getRotation());
         RunLog.p(params, "ghost_t0", ghost.t0);
         RunLog.p(params, "ghost_t1", ghost.t1);
         RunLog.p(params, "ghost_floor", ghost.floor);
@@ -1057,7 +1060,8 @@ public final class HdrBoot {
         String[] paths = new String[g.size()];
         for (int i = 0; i < g.size(); i++) paths[i] = g.get(i).path;
 
-        int refIndex = pickReference(g);
+        int refIndex = st.reference(g);
+        FullResMerger.Options options=st.options(false,false);
         FullResMerger.Stats stats = new FullResMerger.Stats();
         Bitmap res = null;
         final int n = g.size();
@@ -1072,7 +1076,7 @@ public final class HdrBoot {
                         @Override public void onStep(String msg) {
                             try { stageFromMessage(msg, n); } catch (Throwable ignored) { }
                         }
-                    }, stats);
+                    }, stats, options);
             rg.mark("merge_call_ms");
             if (res == null) {
                 log("合成返回 null");
@@ -1140,7 +1144,7 @@ public final class HdrBoot {
         RunLog.p(align, "ref_name", g.get(Math.min(stats.refIndex, g.size() - 1)).name);
         RunLog.p(align, "work_w", stats.workW);
         RunLog.p(align, "work_h", stats.workH);
-        RunLog.p(align, "work_side", FullResMerger.WORK_SIDE);
+        RunLog.p(align, "work_side", Math.max(stats.workW,stats.workH));
         RunLog.p(align, "align_ms", stats.alignMs);
         RunLog.p(align, "detail_base", "files[ref_index] (aligned reference frame)");
         rg.put("align", align);
@@ -1179,6 +1183,7 @@ public final class HdrBoot {
         OutputStore.Written w;
         try {
             w = OutputStore.writeJpeg(ctx, res, dir.getAbsolutePath(), outName, key, JPEG_QUALITY);
+            if (!w.verified || w.bytes <= 0) throw new java.io.IOException("合成结果未通过校验，已保留原片");
             res.recycle();
             res = null;
             rg.mark("encode_ms");
@@ -1206,11 +1211,13 @@ public final class HdrBoot {
 
         // ④ fix2：合成成功后，开关打开才真正删除「这一组传到手机里的源片」。
         //    相机机身里的原片不受影响；只按组内精确路径删，绝不扫目录。
-        JSONObject del = deleteSourceAfterSuccess(ctx, g, st.getDeleteOriginals());
+        File committed = new File(w.absPath);
+        JSONObject del = deleteSourceAfterSuccess(ctx, g, st.getDeleteOriginals() && committed.isFile() && committed.length()==w.bytes);
         rg.put("source_delete", del);
 
+        st.rememberOutput(key, new File(w.absPath));
         st.markDone(key);
-        // v0.5.32：合成成片接着走「自动美颜」（默认开；无人脸时 BeautyAuto 自己跳过）
+        // HDR 与人像联动仅在用户主动启用后运行。
         try { BeautyAuto.enqueueHdrOutput(ctx, w.absPath); } catch (Throwable t) { log("HDR 成片入队美颜失败: " + t); }
         // 「已合成」标记单独记一条事件，方便在 run-log 里核对哪些组已经处理过
         try {
@@ -1670,7 +1677,7 @@ public final class HdrBoot {
     public static void uiClearLastResult() { uiLastResult = ""; uiLastResultAt = 0; notifyUi(); }
 
     public static boolean isAutoMerge(Context ctx) {
-        try { return new HdrState(ctx).getAutoMerge(); } catch (Throwable t) { return true; }
+        try { return new HdrState(ctx).getAutoMerge(); } catch (Throwable t) { return false; }
     }
 
     // =================================================================

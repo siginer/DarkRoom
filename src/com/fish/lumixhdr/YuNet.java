@@ -51,7 +51,7 @@ public final class YuNet {
             "bbox_8", "bbox_16", "bbox_32",
             "kps_8", "kps_16", "kps_32"};
     /** 分数阈值 / NMS IoU */
-    private static final float SCORE_TH = 0.55f;
+    private static final float SCORE_TH = 0.45f;
     private static final float NMS_IOU = 0.30f;
 
     /** 检测结果（坐标已换回调用方位图坐标） */

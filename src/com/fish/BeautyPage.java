@@ -43,6 +43,7 @@ import com.fish.lumixhdr.Relight;
 import com.fish.lumixhdr.RunLog;
 import com.fish.lumixhdr.SlimFit;
 import com.fish.lumixhdr.SpotInpaint;
+import com.fish.lumixhdr.SkinTone;
 import com.fish.lumixhub.ModelStore;
 
 /**
@@ -154,7 +155,7 @@ public final class BeautyPage {
     static final int LIGHT_AUTO_KEY = 50;
 
     /** 预览长边（任务书：缩略到长边 720） */
-    private static final int PREVIEW_SIDE = 720;
+    private static final int PREVIEW_SIDE = 1440;
     /** 全分辨率应用时的工作长边（定位脸 / 建皮肤遮罩） */
     private static final int WORK_SIDE = 1600;
     /** 预览磨皮半径倍率（1600 基准 → 720 预览） */
@@ -185,6 +186,8 @@ public final class BeautyPage {
     private float zoomScale = 1f;
     /** 适应 / 填充：false = 适应（整张看得全），true = 填充（撑满画布，竖构图不再只占一半宽） */
     private boolean fillMode;
+    private FaceOverlay faceOverlay;
+    private TextView pickFaceBtn;
     private TextView fitPill;
     /** 可拖动前后分屏：分隔线左侧是原图，右侧是效果 */
     private boolean splitOn;
@@ -202,7 +205,9 @@ public final class BeautyPage {
     /** v13.3 化妆参数（Makeup.P_*，第 5 组） */
     private final int[] makeupParams = Makeup.defaults();
     private Ui.Slider[] makeupBars = new Ui.Slider[Makeup.COUNT];
-    private Makeup.Plan prevMakeupPlan;
+    private final java.util.ArrayList<Makeup.Plan> prevMakeupPlans = new java.util.ArrayList<>();
+    /** prevMakeupPlans 每项对应的脸序号（geomsOf(facePrev) 下标；无关键点被跳过的脸不占一项） */
+    private final java.util.ArrayList<Integer> prevMakeupOwners = new java.util.ArrayList<>();
     /** 预设条：动态重建（内置 4 → 自定义（按 order）→ + ） */
     private LinearLayout presetRow;
     private int selectedUser = -1;
@@ -229,6 +234,8 @@ public final class BeautyPage {
     private TextView batchDetail;
     /** 批量美颜设置卡（默认收起） */
     private LinearLayout batchSettings;
+    private FrameLayout batchOverlay;
+    private ScrollView batchScroll;
     private Ui.SwitchRow swAuto, swDel, swSave, swHdr;
     private boolean delOriginalOn;
     private boolean hdrBeautyOn;
@@ -330,6 +337,79 @@ public final class BeautyPage {
     /** 上一次加载是否失败（旋转重排后要把「打不开」的状态层接回来） */
     private volatile boolean loadFailed = false;
     private volatile boolean saving = false;
+    private int photoGeneration;
+    private PortraitStudio studio=new PortraitStudio();
+    private int brushMode, brushSize=12;
+    private boolean pickingPerson, strokeCancelled, studioTools;
+    private volatile java.util.List<SlimFit.Geom> pickCandidates = java.util.Collections.emptyList();
+    private volatile java.util.List<SlimFit.Field> overlayFields = java.util.Collections.emptyList();
+    private volatile boolean pickLoading = false;
+    private int pickGen = 0;
+    private FrameLayout studioWin;
+    private ImageView studioIv;
+    private StudioCursor stCursor;
+    private PortraitStudio studioBackup;
+    private final java.util.ArrayList<int[]> stUndo = new java.util.ArrayList<>();
+    private int stBrushMode = 0; // 0=液化 1=修复 2=保护 3=提亮 4=压暗
+    private int stStrength = 35;
+    private float stScale = 1f, stPanX = 0f, stPanY = 0f, stLastX = -1f, stLastY = -1f;
+    private boolean stMulti = false;
+    private float stPrevDist = 0f, stPrevMidX = 0f, stPrevMidY = 0f;
+    private int stStrokePoints = 0, stStrokeWarp = 0;
+    private TextView stTip;
+    private float lastBrushX=-1,lastBrushY=-1;
+    private int strokeStart;
+    private Ui.Slider textureSlider, flowSlider;
+    private Ui.Chip restoreAllChip;
+    // ===== 选脸 = 选择编辑对象（多人分别用不同美颜设置）=====
+    /** -1 = 全部（编辑全局设置）；>=0 = 正在编辑第几张脸（geomsOf(facePrev) 序号） */
+    private int selFace = -1;
+    /** true = values[0..12] / makeup / tone / studio 的纹理·流畅 当前是 selFace 这张脸的编辑副本 */
+    private boolean faceEditActive = false;
+    /** 全局设置备份：进入单脸编辑时保存，回到「全部」/ 写批量偏好 / 导出时使用 */
+    private final int[] gVals = new int[P_COUNT];
+    private final int[] gMakeup = new int[Makeup.COUNT];
+    private final int[] gTone = new int[SkinTone.COUNT];
+    private int gTexture, gFlow;
+    /** 自动识别的每张脸性别（Gender.MALE/FEMALE/UNKNOWN），顺序同 geomsOf(facePrev) */
+    private int[] faceGenders = new int[0];
+    /** 批量偏好脏标记：只有全局参数改了才写 KEY_*，单脸编辑不污染自动美颜参数 */
+    private boolean globalDirty = false;
+    private Ui.Chip allFacesChip, genderChip;
+    /** 需要人脸遮罩才能生效的新控件：置灰时整组不可拖不可点。 */
+    private final java.util.ArrayList<Ui.Slider> faceSliders = new java.util.ArrayList<>();
+    private final java.util.ArrayList<View> faceViews = new java.util.ArrayList<>();
+    private boolean controlsOn = false;
+    public interface ProjectResult { void apply(String recipe); }
+    private ProjectResult projectResult;
+    private Bitmap projectSource;
+    private String projectRecipe;
+    private boolean restoringProject;
+
+    /** 进入专业编辑器的已调色画布；应用后只回传参数，不落地 JPEG。 */
+    public static void openProject(Activity act,File source,Bitmap canvas,String recipe,ProjectResult callback) {
+        if(I!=null || canvas==null || callback==null)throw new IllegalStateException("请先关闭其他精修页");
+        BeautyPage p=new BeautyPage(act);p.srcFile=source;p.pinnedPhoto=true;
+        p.projectSource=canvas;p.projectResult=callback;p.projectRecipe=recipe;
+        p.autoEnabled=false;p.autoSaveOn=false;p.delOriginalOn=false;
+        p.build();I=p;wanted=true;M3.setRotatable(p.root,p::rebuild);p.raise();
+        if(recipe!=null && !recipe.isEmpty())try {
+            p.restoringProject=true;org.json.JSONObject saved=new org.json.JSONObject(recipe);
+            p.applyUserPreset(saved);org.json.JSONObject values=saved.getJSONObject("params");
+            p.studio=PortraitStudio.read(values.optJSONObject("studio"));
+            p.spotStrength=values.optInt("spot",0);p.spotAiOn=p.spotStrength>0;p.showGroup(p.curGroup);
+        }catch(Exception e){p.snack("人像记录无法载入");}finally{p.restoringProject=false;}
+        p.loadPhoto(source);
+    }
+
+    private void commitProject() {
+        try {
+            syncSelectedFace();
+            org.json.JSONObject o=currentParamsObject("人像");org.json.JSONObject params=o.getJSONObject("params");
+            params.put("studio",exportStudioSnapshot().json(true)); params.put("spot",spotAiOn?spotStrength:0);
+            projectResult.apply(o.toString()); close();
+        } catch(Exception e) {snack("无法应用人像参数："+e.getMessage());}
+    }
     private boolean previewBusy = false;
     private boolean previewPending = false;
     /** 用户是否真正动过参数：没动过就不写 KEY_*，免得打开页面把「自动美化」存好的参数冲成全 0。 */
@@ -467,6 +547,7 @@ public final class BeautyPage {
     private void close() {
         Diag.log("beauty", "close() 被调用，调用栈=" + android.util.Log.getStackTraceString(new Throwable()));
         wanted = false;
+        studioWin = null; studioIv = null; stCursor = null; stTip = null;
         try {
             final FrameLayout r = root;
             if (r == null) { I = null; return; }
@@ -478,6 +559,8 @@ public final class BeautyPage {
                         ViewGroup p = (ViewGroup) r.getParent();
                         if (p != null) p.removeView(r);
                     } catch (Throwable ignored) { }
+                    if (projectSource != null && !projectSource.isRecycled()) projectSource.recycle();
+                    projectSource=null;
                     if (I != null && I.root == r) { I.root = null; I = null; }
                 }
             }, 190);
@@ -568,8 +651,8 @@ public final class BeautyPage {
         root.setClickable(true);
         root.setFocusable(true);
         buildContent();
-        ui.postDelayed(autoTick, 1000);
-        ui.postDelayed(new Runnable() { @Override public void run() { flushPendingDeletes(); } }, 2500);
+        if(projectResult==null)ui.postDelayed(autoTick,1000);
+        if(projectResult==null)ui.postDelayed(() -> {if(root!=null)flushPendingDeletes();},2500);
     }
 
     /**
@@ -585,7 +668,7 @@ public final class BeautyPage {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // 1) 顶栏：返回 + 标题 + 右上说明（保存入口统一放操作条，全页只有一个主操作）
-        Ui.AppBar bar = Ui.appBar(a, "人像美化", new Runnable() {
+        Ui.AppBar bar = Ui.appBar(a, "人像精修", new Runnable() {
             @Override public void run() { close(); }
         });
         bar.addIcon(M3Icon.INFO, new View.OnClickListener() {
@@ -598,17 +681,16 @@ public final class BeautyPage {
 
         // 横屏：自动化状态条 + 批量设置挪到顶栏下面，右栏顶部只留分组标签
         // （原来这张卡展开后约 150px，横屏也照占右栏）。
-        if (side) {
+        if (side && projectResult==null) {
             col.addView(buildBatchBar(), Ui.lp(-1, Ui.dp(a, Ui.TOUCH)));
-            col.addView(buildBatchSettings(), Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         }
 
         // 2) 参数列：功能模块切换 → 参数区 → 预设条
         LinearLayout paramCol = Ui.vbox(a);
-        if (!side) {
+        if (!side && projectResult==null) {
             paramCol.addView(buildBatchBar(), Ui.lp(-1, Ui.dp(a, Ui.TOUCH)));
-            paramCol.addView(buildBatchSettings(), Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         }
+        paramCol.setBackgroundColor(M3.SURFACE);
         paramCol.addView(buildTabs(), Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
 
         ScrollView sc = new ScrollView(a);
@@ -636,13 +718,14 @@ public final class BeautyPage {
             col.addView(Ui.workbench(a, pv, paramCol), Ui.lpWeight(-1, 0, 1f));
         } else {
             final int screenH = Ui.screenHeightPx(a);
-            final int previewH = Math.max(Ui.dp(a, 200), (int) (screenH * 0.30f));
+            final int previewH = Math.max(Ui.dp(a, 200), (int) (screenH * 0.39f));
             col.addView(pv, Ui.lp(-1, previewH));
             col.addView(Ui.hairline(a));   // 画布与参数区之间的分隔线
             col.addView(paramCol, Ui.lpWeight(-1, 0, 1f));
             col.addView(action, Ui.lp(-1, -2));
         }
 
+        if (projectResult == null) buildBatchOverlay(side);
         paintAutoPill();
         // 保持用户当前所在的分组（旋转重排时不能跳回第一组）
         showGroup(curGroup);
@@ -673,9 +756,14 @@ public final class BeautyPage {
                 final int scY = paramSc != null ? paramSc.getScrollY() : 0;
                 final String name = nameTxt != null ? nameTxt.getText().toString() : "";
                 final String status = statusTxt != null ? statusTxt.getText().toString() : "";
-                final boolean batchOpen = batchSettings != null
-                        && batchSettings.getVisibility() == View.VISIBLE;
+                final boolean batchOpen = batchOverlay != null
+                        ? batchOverlay.getVisibility() == View.VISIBLE
+                        : (batchSettings != null && batchSettings.getVisibility() == View.VISIBLE);
                 final boolean hasImage = shownBmp != null && !shownBmp.isRecycled();
+                // 旋转重排：保留精修二级窗口的原始快照、撤销栈、当前工具与缩放位置
+                final boolean reopenStudio = studioWin != null;
+                studioWin = null; studioIv = null; stCursor = null; stTip = null;
+                stLastX = stLastY = -1f; stMulti = false;
 
                 root.removeAllViews();
                 buildContent();
@@ -687,12 +775,14 @@ public final class BeautyPage {
                 if (statusTxt != null) statusTxt.setText(status);
                 if (compareBtn != null) compareBtn.setText(comparing ? "返回效果" : "前后对比");
                 if (doneBtn != null && saving) doneBtn.setText("处理中…");
-                if (batchSettings != null) {
+                if (batchOverlay != null) {
+                    batchOverlay.setVisibility(batchOpen ? View.VISIBLE : View.GONE);
+                } else if (batchSettings != null) {
                     batchSettings.setVisibility(batchOpen ? View.VISIBLE : View.GONE);
                 }
                 // 控件可用性按当前加载 / 保存状态恢复
                 boolean bodyOk = (prevBodyPose != null || prevBodyGeo != null);
-                setControlsEnabled(!loading && !saving && hasImage && (faceTrusted || bodyOk));
+                setControlsEnabled(!loading && !saving && hasImage && ((prevPlan != null) || bodyOk));
                 applyInsets();
                 // 根视图高度要等下一帧布局才对，inset 补一次
                 root.post(new Runnable() {
@@ -700,7 +790,7 @@ public final class BeautyPage {
                 });
                 // 重排后新的状态条还没 attach 到窗口，autoTick 的续跑条件会断链，这里接上
                 ui.removeCallbacks(autoTick);
-                ui.postDelayed(autoTick, 1000);
+                if(projectResult==null)ui.postDelayed(autoTick, 1000);
 
                 if (paramSc != null && scY > 0) {
                     paramSc.post(new Runnable() {
@@ -711,6 +801,9 @@ public final class BeautyPage {
                         }
                     });
                 }
+                if (reopenStudio) root.post(new Runnable() { @Override public void run() {
+                    if (root != null && studioWin == null) openStudioWindow();
+                }});
                 Diag.log("beauty", "旋转重排完成 wide=" + Ui.wide(a));
             } finally {
                 rotating = false;
@@ -763,6 +856,537 @@ public final class BeautyPage {
         } catch (Throwable ignored) { }
     }
 
+    // ================= 手动精修 / 液化二级窗口 =================
+
+    private void openStudioWindow() {
+        if (root == null || loading || saving) return;
+        if (studioWin != null) return;
+        if (prevW <= 0 || prevH <= 0 || ((shownBmp == null || shownBmp.isRecycled())
+                && (prevOrigBmp == null || prevOrigBmp.isRecycled()))) {
+            snack("还没有可精修的图片");
+            return;
+        }
+        final boolean reopenSession = studioBackup != null;
+        if (!reopenSession) {
+            studioBackup = studio.copy();
+            stUndo.clear();
+            stBrushMode = 0;
+            stScale = 1f; stPanX = 0f; stPanY = 0f;
+        }
+        stLastX = stLastY = -1f; stMulti = false;
+        studioWin = new FrameLayout(a);
+        studioWin.setBackgroundColor(M3.BG);
+        studioWin.setClickable(true);
+        studioWin.setFocusable(true);
+        LinearLayout col = Ui.vbox(a);
+        Ui.AppBar bar = Ui.appBar(a, "手动精修 · 液化", new Runnable() {
+            @Override public void run() { closeStudioWindow(false); }
+        });
+        bar.addText("取消", v -> closeStudioWindow(false));
+        bar.addText("应用", v -> closeStudioWindow(true));
+        col.addView(bar.view, new LinearLayout.LayoutParams(-1, -2));
+
+        FrameLayout canvas = new FrameLayout(a);
+        canvas.setBackgroundColor(M3.SURFACE_CONTAINER_LOWEST);
+        studioIv = new ImageView(a);
+        studioIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        canvas.addView(studioIv, new FrameLayout.LayoutParams(-1, -1));
+        stCursor = new StudioCursor(a);
+        canvas.addView(stCursor, new FrameLayout.LayoutParams(-1, -1));
+        View touch = new View(a);
+        touch.setClickable(true);
+        canvas.addView(touch, new FrameLayout.LayoutParams(-1, -1));
+        touch.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, final android.view.MotionEvent e) {
+                return studioTouch(v, e);
+            }
+        });
+        col.addView(canvas, Ui.lpWeight(-1, 0, 1f));
+
+        LinearLayout panel = Ui.vbox(a);
+        panel.setBackgroundColor(M3.SURFACE);
+        panel.addView(Ui.hairline(a), new LinearLayout.LayoutParams(-1, Math.max(1, Ui.dp(a, 1))));
+        int pad = Ui.dp(a, Ui.S4);
+        Ui.Segmented seg = new Ui.Segmented(a, new String[]{"液化", "修复", "保护", "提亮", "压暗"}, stBrushMode,
+                new Ui.OnSeg() {
+                    @Override public void onSelected(int i) {
+                        stBrushMode = i;
+                        updateStudioTip();
+                    }
+                });
+        panel.addView(seg.view, new LinearLayout.LayoutParams(-1, -2));
+        Ui.Slider sizeSlider = new Ui.Slider(a, "笔径", "", 2, 60, 1, brushSize, new Ui.OnSlider() {
+            @Override public void onChanged(int v, boolean user) {
+                if (user) { brushSize = v; if (stCursor != null) stCursor.invalidate(); }
+            }
+        });
+        panel.addView(sizeSlider.view, Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
+        Ui.Slider strengthSlider = new Ui.Slider(a, "力度", "%", 5, 100, 5, stStrength, new Ui.OnSlider() {
+            @Override public void onChanged(int v, boolean user) {
+                if (user) stStrength = v;
+            }
+        });
+        panel.addView(strengthSlider.view, Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
+        stTip = Ui.caption(a, "");
+        panel.addView(stTip, Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
+        LinearLayout acts = Ui.hbox(a);
+        TextView undoBtn = Ui.button(a, "撤回一笔", Ui.BTN_GHOST, v -> undoStudioStroke());
+        undoBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        undoBtn.setPadding(Ui.dp(a, 4), 0, Ui.dp(a, 4), 0);
+        TextView clearBtn = Ui.button(a, "清空全部", Ui.BTN_GHOST, v -> {
+            studio.points.clear(); studio.warp.clear(); stUndo.clear(); schedulePreview(20);
+        });
+        clearBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        clearBtn.setPadding(Ui.dp(a, 4), 0, Ui.dp(a, 4), 0);
+        acts.addView(undoBtn, Ui.lpWeight(0, Ui.dp(a, Ui.TOUCH), 1f));
+        acts.addView(clearBtn, Ui.lpWeight(a, 0, Ui.dp(a, Ui.TOUCH), 1f, Ui.S2, 0, 0, 0));
+        panel.addView(acts, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        int nav = 0;
+        try {
+            int id = a.getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+            if (id != 0) nav = a.getResources().getDimensionPixelSize(id);
+        } catch (Throwable ignored) { }
+        panel.setPadding(pad, Ui.dp(a, Ui.S2), pad, Ui.dp(a, Ui.S4) + nav);
+        col.addView(panel, new LinearLayout.LayoutParams(-1, -2));
+        studioWin.addView(col, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(studioWin, new FrameLayout.LayoutParams(-1, -1));
+        updateStudioImage();
+        updateStudioTip();
+        snack("单指使用工具 · 双指缩放和平移");
+    }
+
+    private void updateStudioImage() {
+        if (studioIv == null) return;
+        Bitmap b = shownBmp != null && !shownBmp.isRecycled() ? shownBmp : prevOrigBmp;
+        if (b != null && !b.isRecycled()) studioIv.setImageBitmap(b);
+        applyStudioTransform();
+    }
+
+    private void applyStudioTransform() {
+        if (studioIv == null) return;
+        studioIv.setScaleX(stScale);
+        studioIv.setScaleY(stScale);
+        studioIv.setTranslationX(stPanX);
+        studioIv.setTranslationY(stPanY);
+        if (stCursor != null) stCursor.invalidate();
+    }
+
+    private void updateStudioTip() {
+        if (stTip == null) return;
+        String s;
+        switch (stBrushMode) {
+            case 0: s = "单指向任意方向推拉局部形状 · 双指缩放 / 平移"; break;
+            case 1: s = "单指涂抹修复小瑕疵 · 双指缩放 / 平移"; break;
+            case 2: s = "单指涂抹保护区域（最后用原图恢复）· 双指缩放 / 平移"; break;
+            case 3: s = "单指涂抹提亮 · 双指缩放 / 平移"; break;
+            default: s = "单指涂抹压暗 · 双指缩放 / 平移"; break;
+        }
+        stTip.setText(s);
+    }
+
+    private void closeStudioWindow(boolean apply) {
+        if (studioWin == null) return;
+        if (!apply && studioBackup != null) {
+            studio = studioBackup;
+        }
+        studioBackup = null;
+        try { root.removeView(studioWin); } catch (Throwable ignored) { }
+        studioWin = null; studioIv = null; stCursor = null; stTip = null;
+        stUndo.clear();
+        stLastX = stLastY = -1f; stMulti = false;
+        schedulePreview(20);
+        snack(apply ? "已应用到当前照片" : "已取消本次手动精修");
+    }
+
+    private void undoStudioStroke() {
+        if (stUndo.isEmpty()) { snack("没有可撤回的笔迹"); return; }
+        int[] last = stUndo.remove(stUndo.size() - 1);
+        if (last[0] == 0) {
+            for (int i = 0; i < last[1] && !studio.points.isEmpty(); i++) {
+                studio.points.remove(studio.points.size() - 1);
+            }
+        } else {
+            for (int i = 0; i < last[1] && !studio.warp.isEmpty(); i++) {
+                studio.warp.remove(studio.warp.size() - 1);
+            }
+        }
+        schedulePreview(20);
+    }
+
+    private boolean studioTouch(View v, android.view.MotionEvent e) {
+        final int action = e.getActionMasked();
+        final int n = e.getPointerCount();
+        final int W = v.getWidth(), H = v.getHeight();
+        if (W <= 0 || H <= 0 || prevW <= 0 || prevH <= 0) return true;
+        final float base = Math.min(W / (float) prevW, H / (float) prevH) * stScale;
+        if (action == android.view.MotionEvent.ACTION_DOWN) {
+            stMulti = false;
+            stStrokePoints = studio.points.size();
+            stStrokeWarp = studio.warp.size();
+            stLastX = stLastY = -1f;
+            if (stCursor != null) stCursor.set(e.getX(), e.getY());
+        }
+        if (n >= 2) {
+            if (!stMulti) {
+                stMulti = true;
+                while (studio.points.size() > stStrokePoints) studio.points.remove(studio.points.size() - 1);
+                while (studio.warp.size() > stStrokeWarp) studio.warp.remove(studio.warp.size() - 1);
+                stPrevDist = studioDist(e);
+                stPrevMidX = studioMid(e, true);
+                stPrevMidY = studioMid(e, false);
+                stLastX = stLastY = -1f;
+                schedulePreview(20);
+            } else if (action == android.view.MotionEvent.ACTION_MOVE) {
+                float d = studioDist(e);
+                float mx = studioMid(e, true), my = studioMid(e, false);
+                if (stPrevDist > 1f && d > 1f) {
+                    stScale = Math.max(1f, Math.min(6f, stScale * (d / stPrevDist)));
+                }
+                stPanX += mx - stPrevMidX;
+                stPanY += my - stPrevMidY;
+                float maxX = Math.max(0f, (stScale - 1f) * W * 0.5f);
+                float maxY = Math.max(0f, (stScale - 1f) * H * 0.5f);
+                stPanX = Math.max(-maxX, Math.min(maxX, stPanX));
+                stPanY = Math.max(-maxY, Math.min(maxY, stPanY));
+                stPrevDist = d;
+                stPrevMidX = mx;
+                stPrevMidY = my;
+                applyStudioTransform();
+            }
+            if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+                stMulti = false;
+                if (stCursor != null) stCursor.clear();
+            }
+            return true;
+        }
+        if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) {
+            if (!stMulti) {
+                if (studio.points.size() > stStrokePoints) {
+                    stUndo.add(new int[]{0, studio.points.size() - stStrokePoints});
+                    schedulePreview(20);
+                } else if (studio.warp.size() > stStrokeWarp) {
+                    stUndo.add(new int[]{1, studio.warp.size() - stStrokeWarp});
+                    schedulePreview(20);
+                }
+            }
+            stMulti = false;
+            stLastX = stLastY = -1f;
+            if (stCursor != null) stCursor.clear();
+            return true;
+        }
+        if (stMulti) return true;
+        if (action == android.view.MotionEvent.ACTION_DOWN || action == android.view.MotionEvent.ACTION_MOVE) {
+            if (stCursor != null) stCursor.set(e.getX(), e.getY());
+            float nx = 0.5f + (e.getX() - W * 0.5f - stPanX) / (base * prevW);
+            float ny = 0.5f + (e.getY() - H * 0.5f - stPanY) / (base * prevH);
+            if (nx < 0f || nx > 1f || ny < 0f || ny > 1f) return true;
+            studioBrushAt(nx, ny);
+        }
+        return true;
+    }
+
+    private static float studioDist(android.view.MotionEvent e) {
+        float dx = e.getX(0) - e.getX(1), dy = e.getY(0) - e.getY(1);
+        return (float) Math.sqrt(dx * dx + dy * dy);
+    }
+
+    private static float studioMid(android.view.MotionEvent e, boolean xAxis) {
+        return xAxis ? (e.getX(0) + e.getX(1)) * 0.5f : (e.getY(0) + e.getY(1)) * 0.5f;
+    }
+
+    private void studioBrushAt(float nx, float ny) {
+        final float radius = brushSize * 0.00055f;
+        if (stBrushMode == 0) {
+            if (studio.warp.size() >= 1200) return;
+            final float flowRadius = brushSize * 0.0014f;
+            if (stLastX < 0f) { stLastX = nx; stLastY = ny; return; }
+            float dnX = nx - stLastX, dnY = ny - stLastY;
+            float pix = (float) Math.hypot(dnX * prevW, dnY * prevH);
+            if (pix < 1.0f) return;
+            // 力度衰减 + 单步上限：细拖只做很小的局部推拉，避免轻轻一划就变形过度
+            float k = 0.45f * (stStrength / 100f);
+            float pushX = dnX * k, pushY = dnY * k;
+            float plen = (float) Math.hypot(pushX, pushY);
+            float cap = 0.012f * (stStrength / 100f) * 2f;
+            if (plen > cap && plen > 1e-6f) { pushX = pushX / plen * cap; pushY = pushY / plen * cap; }
+            studio.warp.add(new float[]{stLastX, stLastY, pushX, pushY, flowRadius});
+            stLastX = nx; stLastY = ny;
+            schedulePreview(65);
+        } else {
+            if (studio.points.size() >= 512) return;
+            boolean first = stLastX < 0f;
+            if (!first) {
+                float dx = (nx - stLastX) * prevW, dy = (ny - stLastY) * prevH;
+                if (Math.hypot(dx, dy) <= radius * Math.min(prevW, prevH) * 0.6f) return;
+            }
+            studio.points.add(new float[]{nx, ny, radius, stBrushMode, first ? 1 : 0});
+            stLastX = nx; stLastY = ny;
+            schedulePreview(80);
+        }
+    }
+
+    private final class StudioCursor extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float x = -1f, y = -1f;
+        StudioCursor(android.content.Context c) {
+            super(c);
+            p.setStyle(Paint.Style.STROKE);
+            p.setColor(Ui.alpha(M3.PRIMARY, 0.92f));
+            p.setStrokeWidth(Math.max(1f, 1.5f * den));
+            setWillNotDraw(false);
+        }
+        void set(float x, float y) { this.x = x; this.y = y; invalidate(); }
+        void clear() { x = -1f; y = -1f; invalidate(); }
+        @Override protected void onDraw(Canvas cv) {
+            if (x < 0f || prevW <= 0 || prevH <= 0 || getWidth() <= 0 || getHeight() <= 0) return;
+            float viewScale = Math.min(getWidth() / (float) prevW, getHeight() / (float) prevH) * stScale;
+            float r = Math.max(4f, (stBrushMode == 0 ? brushSize * 0.0014f : brushSize * 0.00055f) * Math.min(prevW, prevH) * viewScale);
+            cv.drawCircle(x, y, r, p);
+            cv.drawCircle(x, y, Math.max(1f, 1.5f * den), p);
+        }
+    }
+
+    private void paintPickFaceBtn() {
+        if (pickFaceBtn == null) return;
+        String label;
+        if (pickingPerson) label = "选脸中";
+        else if (faceEditActive && selFace >= 0) label = "脸" + (selFace + 1) + "·" + shortGender(effectiveGender(selFace));
+        else label = "选脸";
+        pickFaceBtn.setText(label);
+        boolean on = pickingPerson || faceEditActive;
+        if (pickFaceBtn instanceof Ui.Chip) ((Ui.Chip) pickFaceBtn).setOn(on);
+        else pickFaceBtn.setTypeface(android.graphics.Typeface.create("sans-serif",
+                on ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL));
+    }
+
+    private static String shortGender(int g) {
+        return g == com.fish.lumixhdr.Gender.MALE ? "男"
+                : (g == com.fish.lumixhdr.Gender.FEMALE ? "女" : "未识别");
+    }
+
+    /** 这张脸当前认定的性别：选脸里人工改过优先，否则用自动识别结果。 */
+    private int effectiveGender(int idx) {
+        java.util.List<SlimFit.Geom> gs = geomsOf(facePrev);
+        if (idx < 0 || idx >= gs.size() || prevW <= 0 || prevH <= 0) return com.fish.lumixhdr.Gender.UNKNOWN;
+        try {
+            PortraitStudio.FaceSet fs = studio.findFace(gs.get(idx), prevW, prevH);
+            if (fs != null && fs.gender >= 0) return fs.gender;
+        } catch (Throwable ignored) { }
+        return idx < faceGenders.length ? faceGenders[idx] : com.fish.lumixhdr.Gender.UNKNOWN;
+    }
+
+    private void cancelPick() {
+        pickGen++;
+        pickLoading = false;
+        pickCandidates = java.util.Collections.emptyList();
+        if (faceOverlay != null) faceOverlay.invalidate();
+    }
+
+    private void togglePickFace() {
+        if (loading || saving) return;
+        pickingPerson = !pickingPerson;
+        brushMode = 0;
+        paintPickFaceBtn();
+        if (pickingPerson) {
+            if (splitOn) toggleSplit();
+            requestPickCandidates();
+            snack("点按要单独设置的那张脸");
+        } else {
+            cancelPick();
+            snack("已取消选脸");
+        }
+        if (faceOverlay != null) faceOverlay.invalidate();
+    }
+
+    /** 进入选脸模式后先检测并显示全部候选脸，而不是等点下去才出现框。 */
+    private void requestPickCandidates() {
+        final Bitmap bmp = prevOrigBmp;
+        final int ticket = ++pickGen;
+        pickCandidates = java.util.Collections.emptyList();
+        pickLoading = false;
+        if (bmp == null || bmp.isRecycled() || prevW <= 0) {
+            if (faceOverlay != null) faceOverlay.invalidate();
+            return;
+        }
+        pickLoading = true;
+        if (faceOverlay != null) faceOverlay.invalidate();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final java.util.ArrayList<SlimFit.Geom> found = new java.util.ArrayList<>();
+                try {
+                    FaceFind.Found f = FaceFind.find(bmp, a, -1, -1);
+                    if (f != null) {
+                        if (f.geoms != null) for (SlimFit.Geom g : f.geoms) if (g != null) found.add(g);
+                        if (found.isEmpty() && f.geom != null) found.add(f.geom);
+                    }
+                } catch (Throwable ignored) { }
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (ticket != pickGen || !pickingPerson || root == null) return;
+                        pickLoading = false;
+                        pickCandidates = found;
+                        if (faceOverlay != null) faceOverlay.invalidate();
+                        if (found.isEmpty()) snack("没有检测到可选的人脸");
+                    }
+                });
+            }
+        }, "BeautyPickFaces").start();
+    }
+
+    /** 预览上的人脸框：标出正在处理的人脸；选脸模式提示可点选。 */
+    private final class FaceOverlay extends View {
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint badge = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint hintBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint arrow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
+        FaceOverlay(android.content.Context c) {
+            super(c);
+            stroke.setStyle(Paint.Style.STROKE);
+            fill.setStyle(Paint.Style.FILL);
+            badge.setStyle(Paint.Style.FILL);
+            hintBg.setStyle(Paint.Style.FILL);
+            arrow.setStyle(Paint.Style.STROKE);
+            dot.setStyle(Paint.Style.FILL);
+            outline.setStyle(Paint.Style.STROKE);
+            label.setTypeface(android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.BOLD));
+        }
+        @Override protected void onDraw(Canvas cv) {
+            try {
+                float den = getResources().getDisplayMetrics().density;
+                float sden = getResources().getDisplayMetrics().scaledDensity;
+                float strokeW = Math.max(1f, 2f * den);
+                stroke.setStrokeWidth(strokeW);
+                stroke.setColor(Ui.alpha(M3.PRIMARY, 0.92f));
+                fill.setColor(Ui.alpha(M3.PRIMARY, 0.07f));
+                badge.setColor(Ui.alpha(M3.PRIMARY, 0.95f));
+                label.setColor(M3.ON_PRIMARY);
+                label.setTextSize(11.5f * sden);
+                Paint.FontMetrics fm = label.getFontMetrics();
+                float badgeH = fm.descent - fm.ascent + 7f * den;
+                float padH = 6f * den;
+
+                if (pickingPerson) {
+                    String tip = pickLoading ? "正在识别人脸…"
+                            : (pickCandidates.isEmpty() ? "未检测到可选人脸" : "正在选脸 · 点按要单独设置的那张脸");
+                    label.setTextSize(12f * sden);
+                    float tw = label.measureText(tip);
+                    float bw = tw + 20f * den, bh = label.getFontMetrics().descent - label.getFontMetrics().ascent + 10f * den;
+                    float bx = Math.max(8f * den, (getWidth() - bw) * 0.5f);
+                    float by = 10f * den;
+                    hintBg.setColor(Ui.alpha(M3.SURFACE_CONTAINER_HIGHEST, 0.92f));
+                    cv.drawRoundRect(new android.graphics.RectF(bx, by, bx + bw, by + bh), Ui.dp(a, Ui.R_BTN), Ui.dp(a, Ui.R_BTN), hintBg);
+                    label.setColor(M3.ON_SURFACE);
+                    cv.drawText(tip, bx + 10f * den, by + 5f * den - label.getFontMetrics().ascent, label);
+                    label.setColor(M3.ON_PRIMARY);
+                    label.setTextSize(11.5f * sden);
+                    fm = label.getFontMetrics();
+                    badgeH = fm.descent - fm.ascent + 7f * den;
+                }
+
+                if (prevW <= 0 || prevH <= 0) return;
+                float sx = previewBoxW / prevW, sy = previewBoxH / prevH;
+                float scale = (fillMode ? Math.max(sx, sy) : Math.min(sx, sy)) * zoomScale;
+                if (scale <= 0f) return;
+                float ox = previewBoxW * 0.5f + panX;
+                float oy = previewBoxH * 0.5f + panY;
+
+                // 塑形可视化：切到「塑形」分组时在预览上叠加真实位移箭头（含 AI 面部流畅）
+                if (curGroup == 1 && overlayFields != null && !overlayFields.isEmpty()) {
+                    arrow.setColor(Ui.alpha(M3.SAFELIGHT, 0.95f));
+                    arrow.setStrokeWidth(Math.max(1f, 1.3f * den));
+                    dot.setColor(Ui.alpha(M3.SAFELIGHT, 0.95f));
+                    outline.setColor(Ui.alpha(M3.SAFELIGHT, 0.30f));
+                    outline.setStrokeWidth(Math.max(1f, den));
+                    float stepView = 18f * den;
+                    float stepWork = Math.max(5f, stepView / scale);
+                    for (SlimFit.Field fld : overlayFields) {
+                        if (fld == null) continue;
+                        float fx0 = ox + (fld.bx0 - prevW * 0.5f) * scale;
+                        float fy0 = oy + (fld.by0 - prevH * 0.5f) * scale;
+                        float fx1 = ox + (fld.bx1 - prevW * 0.5f) * scale;
+                        float fy1 = oy + (fld.by1 - prevH * 0.5f) * scale;
+                        cv.drawRoundRect(new android.graphics.RectF(fx0, fy0, fx1, fy1),
+                                6f * den, 6f * den, outline);
+                        for (float wy = fld.by0 + stepWork * 0.5f; wy <= fld.by1; wy += stepWork) {
+                            int y = Math.round(wy);
+                            for (float wx = fld.bx0 + stepWork * 0.5f; wx <= fld.bx1; wx += stepWork) {
+                                int x = Math.round(wx);
+                                int dqx = fld.rawDx(x, y), dqy = fld.rawDy(x, y);
+                                if (dqx == 0 && dqy == 0) continue;
+                                float px0 = ox + (x - prevW * 0.5f) * scale;
+                                float py0 = oy + (y - prevH * 0.5f) * scale;
+                                float px1 = px0 + dqx * 0.0625f * scale;
+                                float py1 = py0 + dqy * 0.0625f * scale;
+                                float vlen = (float) Math.hypot(px1 - px0, py1 - py0);
+                                if (vlen < 0.45f * den) continue;
+                                cv.drawCircle(px0, py0, 1.2f * den, dot);
+                                cv.drawLine(px0, py0, px1, py1, arrow);
+                                float ang = (float) Math.atan2(py1 - py0, px1 - px0);
+                                float ah = Math.min(6f * den, Math.max(2f * den, vlen * 0.55f));
+                                cv.drawLine(px1, py1, px1 - (float) Math.cos(ang - 0.55f) * ah,
+                                        py1 - (float) Math.sin(ang - 0.55f) * ah, arrow);
+                                cv.drawLine(px1, py1, px1 - (float) Math.cos(ang + 0.55f) * ah,
+                                        py1 - (float) Math.sin(ang + 0.55f) * ah, arrow);
+                            }
+                        }
+                    }
+                }
+
+                boolean pickMode = pickingPerson;
+                java.util.List<SlimFit.Geom> gs;
+                if (pickMode) {
+                    gs = pickCandidates != null ? pickCandidates : java.util.Collections.<SlimFit.Geom>emptyList();
+                    if (gs.isEmpty()) return;
+                } else {
+                    if (facePrev == null || prevPlan == null) return;
+                    gs = geomsOf(facePrev);
+                    if (gs.isEmpty()) return;
+                    boolean shapeShow = curGroup == 1 && overlayFields != null && !overlayFields.isEmpty();
+                    if (gs.size() == 1 && !faceEditActive && !shapeShow) return;
+                }
+                float rad = 10f * den;
+                for (int i = 0; i < gs.size(); i++) {
+                    SlimFit.Geom g = gs.get(i);
+                    if (g == null) continue;
+                    float x0 = ox + (g.bx - prevW * 0.5f) * scale;
+                    float y0 = oy + (g.by - prevH * 0.5f) * scale;
+                    float x1 = ox + (g.bx + g.bw - prevW * 0.5f) * scale;
+                    float y1 = oy + (g.by + g.bh - prevH * 0.5f) * scale;
+                    if (x1 < x0) { float t = x0; x0 = x1; x1 = t; }
+                    if (y1 < y0) { float t = y0; y0 = y1; y1 = t; }
+                    android.graphics.RectF r = new android.graphics.RectF(x0, y0, x1, y1);
+                    final boolean sel = !pickMode && faceEditActive && i == selFace;
+                    if (sel) {
+                        outline.setStrokeWidth(strokeW * 2f);
+                        outline.setColor(M3.PRIMARY);
+                        cv.drawRoundRect(r, rad, rad, outline);
+                    }
+                    cv.drawRoundRect(r, rad, rad, fill);
+                    cv.drawRoundRect(r, rad, rad, stroke);
+                    String text;
+                    if (pickMode) text = "点这张";
+                    else {
+                        int gd = effectiveGender(i);
+                        text = "脸" + (i + 1) + "·" + shortGender(gd) + (sel ? "·已选" : "");
+                    }
+                    float tw = label.measureText(text);
+                    float bw = tw + padH * 2f;
+                    float bx = Math.max(2f * den, Math.min(getWidth() - bw - 2f * den, x0));
+                    float by = y0 - badgeH - 2f * den;
+                    if (by < 2f * den) by = y0 + 2f * den;
+                    if (by + badgeH > getHeight() - 2f * den) by = Math.max(2f * den, y1 - badgeH - 2f * den);
+                    cv.drawRoundRect(new android.graphics.RectF(bx, by, bx + bw, by + badgeH),
+                            6f * den, 6f * den, badge);
+                    cv.drawText(text, bx + padH, by + 3.5f * den - fm.ascent, label);
+                }
+            } catch (Throwable ignored) { }
+        }
+    }
+
     /** 预览区：纯黑画布 + 适应预览 + 单指拖动 + 双击回中 + 状态层（空/加载/失败） */
     private FrameLayout buildPreview() {
         final FrameLayout pv = new FrameLayout(a);
@@ -788,6 +1412,11 @@ public final class BeautyPage {
         splitLine.setVisibility(View.GONE);
         pv.addView(splitLine, new FrameLayout.LayoutParams(
                 Math.max(1, Ui.dp(a, 2)), -1, Gravity.START));
+
+        // 人脸框叠加层：多人 / 选脸时直接标出正在处理的是哪张脸
+        faceOverlay = new FaceOverlay(a);
+        pv.addView(faceOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         pv.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override public void onLayoutChange(View v, int l, int t, int r, int b,
@@ -870,6 +1499,11 @@ public final class BeautyPage {
                 // v33：两个 detector 都必须接收【全部】事件。
                 // 上一版按指针数分流，导致 ScaleGestureDetector 收不到 ACTION_DOWN，
                 // 手势永远不初始化 → 捏合和双击全废。
+                boolean canBrush = brushMode != 0 && controlsOn && prevPlan != null;
+                if ((pickingPerson || canBrush) && !splitOn && !loading && !saving) {
+                    sgd.onTouchEvent(e);
+                    return handlePortraitTouch(e);
+                }
                 sgd.onTouchEvent(e);
                 gd.onTouchEvent(e);
                 return true;
@@ -938,7 +1572,8 @@ public final class BeautyPage {
                 Ui.dp(a, 124), Ui.dp(a, 58), Gravity.TOP | Gravity.END);
         hlp.rightMargin = Ui.dp(a, Ui.S3);
         hlp.topMargin = Ui.dp(a, Ui.S3) + Ui.dp(a, 40);
-        pv.addView(previewHistogram, hlp);
+        previewHistogram.setTranslucent(true);
+        if(twoPane())pv.addView(previewHistogram, hlp);
 
         // 底部左边：文件名 + 状态（一行一条小字）
         LinearLayout info = Ui.vbox(a);
@@ -969,7 +1604,7 @@ public final class BeautyPage {
                 Gravity.BOTTOM | Gravity.END);
         pklp.rightMargin = Ui.dp(a, Ui.S3);
         pklp.bottomMargin = Ui.dp(a, Ui.S3);
-        pv.addView(pick, pklp);
+        if(projectResult==null)pv.addView(pick, pklp);
         return pv;
     }
 
@@ -1016,7 +1651,7 @@ public final class BeautyPage {
         TextView t = Ui.text(a, s, 11, M3.ON_SURFACE, false);
         t.setGravity(Gravity.CENTER);
         t.setPadding(Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2), Ui.dp(a, Ui.S3), Ui.dp(a, Ui.S2));
-        t.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGH, 18));
+        t.setBackground(Ui.bg(a, M3.SURFACE_CONTAINER_HIGH, Ui.R_BTN));
         t.setClickable(true);
         return t;
     }
@@ -1043,6 +1678,7 @@ public final class BeautyPage {
 
     private void applyPreviewPan() {
         if (preview == null) return;
+        if (faceOverlay != null) faceOverlay.invalidate();
         preview.setTranslationX(panX);
         preview.setTranslationY(panY);
         preview.setScaleX(zoomScale);
@@ -1159,11 +1795,52 @@ public final class BeautyPage {
         return holder;
     }
 
-    /** 批量美颜设置卡（默认收起）。原来是一个系统 AlertDialog，改成页面内的卡片。 */
+    /** 批量设置做成遮罩上的二级面板：不挤压预览与参数区，内容超长可滚动。 */
+    private void buildBatchOverlay(boolean side) {
+        batchOverlay = null; batchScroll = null; batchSettings = null;
+        FrameLayout ov = new FrameLayout(a);
+        ov.setBackgroundColor(0xB3000000);
+        ov.setClickable(true);
+        ov.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleBatchSettings(); }
+        });
+        LinearLayout card = (LinearLayout) buildBatchSettings();
+        card.setVisibility(View.VISIBLE);
+        card.setClickable(true);
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { }
+        });
+        ScrollView sv = new ScrollView(a);
+        sv.setFillViewport(false);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        sv.setClipToPadding(false);
+        sv.addView(card, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                side ? Ui.dp(a, 560) : ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
+        int m = Ui.dp(a, side ? Ui.S4 : Ui.S3);
+        lp.topMargin = m; lp.bottomMargin = m;
+        if (!side) { lp.leftMargin = Ui.dp(a, Ui.S2); lp.rightMargin = Ui.dp(a, Ui.S2); }
+        ov.addView(sv, lp);
+        ov.setVisibility(View.GONE);
+        root.addView(ov, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        batchOverlay = ov;
+        batchScroll = sv;
+    }
+
+    /** 批量美颜设置卡（放在遮罩二级面板里）。 */
     private View buildBatchSettings() {
         LinearLayout card = Ui.card(a, M3.SURFACE_CONTAINER, Ui.R_L, Ui.S4);
-        card.setVisibility(View.GONE);
         batchSettings = card;
+        LinearLayout head = Ui.hbox(a);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(Ui.h3(a, "自动化设置"), Ui.lpWeight(a, 0, -2, 1f, 0, 0, 0, 0));
+        head.addView(Ui.textAction(a, "关闭", new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleBatchSettings(); }
+        }), Ui.lp(-2, Ui.dp(a, Ui.TOUCH)));
+        card.addView(head, Ui.lpMargin(a, -1, -2, 0, 0, 0, Ui.S2));
         // 大卡删掉后，那句长状态说明挪到这里（状态条上只留一句极短状态）
         batchDetail = Ui.oneLine(Ui.caption(a, "批量美颜已关闭 · 新照片不自动处理"));
         card.addView(batchDetail, Ui.lpMargin(a, -1, -2, 0, 0, 0, Ui.S2));
@@ -1230,6 +1907,12 @@ public final class BeautyPage {
         card.addView(swDel.view, Ui.lp(-1, -2));
         card.addView(swSave.view, Ui.lp(-1, -2));
         card.addView(swHdr.view, Ui.lp(-1, -2));
+        card.addView(Ui.sectionTitle(a, "自动美颜 · 男女分别预设程度"));
+        card.addView(Ui.caption(a, "仅用于自动 / 批量美颜；默认跟随当前（与旧行为一致）；不确定时按当前程度"),
+                Ui.lpMargin(a, -1, -2, 0, 0, 0, Ui.S1));
+        card.addView(buildGenderRow("男士美颜程度", true), Ui.lp(-1, -2));
+        card.addView(Ui.hairline(a), Ui.lpMargin(a, -1, 1, 0, Ui.S1, 0, Ui.S1));
+        card.addView(buildGenderRow("女士美颜程度", false), Ui.lp(-1, -2));
 
         TextView runNow = Ui.button(a, "立即批量美颜（今天已有的照片）", Ui.BTN_SECONDARY,
                 new View.OnClickListener() {
@@ -1246,11 +1929,79 @@ public final class BeautyPage {
         return card;
     }
 
+    /** 自动美颜男女程度档位：-1 跟随当前 / 0 关 / 1..100 按比例 */
+    private static final int[] GENDER_PCT_OPT = {-1, 0, 50, 75, 100};
+    private static final String[] GENDER_PCT_NAMES = {"跟随当前", "关", "轻 50%", "中 75%", "满 100%"};
+    private Ui.Chip[] genderMaleChips = new Ui.Chip[GENDER_PCT_OPT.length];
+    private Ui.Chip[] genderFemaleChips = new Ui.Chip[GENDER_PCT_OPT.length];
+
+    private View buildGenderRow(String title, boolean male) {
+        LinearLayout box = Ui.vbox(a);
+        box.addView(Ui.label(a, title), Ui.lpMargin(a, -1, -2, 0, 0, 0, Ui.S1));
+        LinearLayout row = Ui.hbox(a);
+        Ui.Chip[] chips = new Ui.Chip[GENDER_PCT_OPT.length];
+        int[] cur = BeautyAuto.getGenderPct(a);
+        int now = male ? cur[0] : cur[1];
+        for (int i = 0; i < GENDER_PCT_OPT.length; i++) {
+            final int val = GENDER_PCT_OPT[i];
+            final boolean isMale = male;
+            Ui.Chip c = Ui.chip(a, GENDER_PCT_NAMES[i], now == val);
+            c.setTextSize(12f);
+            c.setPadding(Ui.dp(a, 7), 0, Ui.dp(a, 7), 0);
+            c.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    int[] p = BeautyAuto.getGenderPct(a);
+                    if (isMale) p[0] = val; else p[1] = val;
+                    BeautyAuto.setGenderPct(a, p[0], p[1]);
+                    paintGenderPctChips();
+                    snack((isMale ? "男士" : "女士") + "自动美颜程度：" + GENDER_PCT_NAMES[indexOfGenderOpt(val)]);
+                }
+            });
+            chips[i] = c;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, Ui.dp(a, Ui.TOUCH));
+            if (i > 0) lp.leftMargin = Ui.dp(a, 4);
+            row.addView(c, lp);
+        }
+        if (male) genderMaleChips = chips; else genderFemaleChips = chips;
+        android.widget.HorizontalScrollView hs = new android.widget.HorizontalScrollView(a);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.setClipToPadding(false);
+        hs.addView(row);
+        box.addView(hs);
+        return box;
+    }
+
+    private static int indexOfGenderOpt(int val) {
+        for (int i = 0; i < GENDER_PCT_OPT.length; i++) if (GENDER_PCT_OPT[i] == val) return i;
+        return 0;
+    }
+
+    private void paintGenderPctChips() {
+        int[] cur = BeautyAuto.getGenderPct(a);
+        for (int i = 0; i < GENDER_PCT_OPT.length; i++) {
+            if (genderMaleChips != null && i < genderMaleChips.length && genderMaleChips[i] != null)
+                genderMaleChips[i].setOn(cur[0] == GENDER_PCT_OPT[i]);
+            if (genderFemaleChips != null && i < genderFemaleChips.length && genderFemaleChips[i] != null)
+                genderFemaleChips[i].setOn(cur[1] == GENDER_PCT_OPT[i]);
+        }
+    }
+
     /** 展开 / 收起批量设置卡。 */
     private void toggleBatchSettings() {
-        if (batchSettings == null) return;
-        boolean open = batchSettings.getVisibility() != View.VISIBLE;
-        batchSettings.setVisibility(open ? View.VISIBLE : View.GONE);
+        if (batchSettings == null && batchOverlay == null) return;
+        boolean open;
+        if (batchOverlay != null) {
+            open = batchOverlay.getVisibility() != View.VISIBLE;
+            batchOverlay.setVisibility(open ? View.VISIBLE : View.GONE);
+        } else {
+            open = batchSettings.getVisibility() != View.VISIBLE;
+            batchSettings.setVisibility(open ? View.VISIBLE : View.GONE);
+        }
+        if (open) {
+            paintGenderPctChips();
+            paintBatchSwitches();
+            if (batchScroll != null) batchScroll.scrollTo(0, 0);
+        }
         // 展开时整条重画：状态条 + 开关一起对齐，避免两边显示不一致
         paintAutoPill();
     }
@@ -1262,7 +2013,12 @@ public final class BeautyPage {
                     .edit().putBoolean(BeautyAuto.KEY_AUTO, autoEnabled).apply();
         } catch (Throwable ignored) { }
         try { BeautyAuto.setDeleteOriginal(a, delOriginalOn); } catch (Throwable ignored) { }
-        try { BeautyAuto.setAutoSave(a, autoSaveOn); } catch (Throwable ignored) { }
+        try {
+            // 「自动保存」默认关闭只是页面打开时的行为；从未设置过就不要写成明确的 false，
+            // 否则后台批量美颜会把「未设置」当成用户已关闭而静默跳过。
+            android.content.SharedPreferences sp0 = a.getSharedPreferences(BeautyAuto.PREF, Activity.MODE_PRIVATE);
+            if (sp0.contains(BeautyAuto.KEY_AUTOSAVE) || autoSaveOn) BeautyAuto.setAutoSave(a, autoSaveOn);
+        } catch (Throwable ignored) { }
         try { BeautyAuto.setHdrBeauty(a, hdrBeautyOn); } catch (Throwable ignored) { }
         persistCurrent();
         paintAutoPill();
@@ -1296,6 +2052,9 @@ public final class BeautyPage {
         for (int i = 0; i < TAB_NAMES.length; i++) {
             final int idx = i;
             Ui.Chip c = Ui.chip(a, TAB_NAMES[i], i == curGroup);
+            // 右栏 320–420dp 要整行放下 6 个分组标签，收窄字号与内边距，不截断
+            c.setTextSize(12f);
+            c.setPadding(Ui.dp(a, 6), 0, Ui.dp(a, 6), 0);
             c.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { showGroup(idx); }
             });
@@ -1320,7 +2079,13 @@ public final class BeautyPage {
     private void showGroup(int g) {
         if (groupBox == null) return;
         curGroup = g;
+        if(g!=0){ brushMode=0; if(pickingPerson){pickingPerson=false; cancelPick(); paintPickFaceBtn();} }
         groupBox.removeAllViews();
+        textureSlider = null;
+        flowSlider = null;
+        restoreAllChip = null;
+        faceSliders.clear();
+        faceViews.clear();
         for (int i = 0; i < P_COUNT; i++) bars[i] = null;
         for (int i = 0; i < toneBars.length; i++) toneBars[i] = null;
         for (int i = 0; i < flashBars.length; i++) flashBars[i] = null;
@@ -1332,8 +2097,44 @@ public final class BeautyPage {
         spotSwitch = null; spotBar = null; spotStatus = null; spotDlBtn = null; spotProgress = null;
 
         if (g == 0) {
-            LinearLayout card = addParamCard(groupBox, "皮肤", "磨皮 · 美白 · 祛斑 · 亮眼");
-            for (int i = 0; i < SKIN_COUNT; i++) addSliderRow(card, i);
+            LinearLayout card = addParamCard(groupBox, "皮肤",
+                    "多人照片可点「选脸」单独调某张脸；未单独设置的人脸共用当前参数");
+            Ui.Chip pickChip = faceAction("选脸", this::togglePickFace);
+            pickFaceBtn = pickChip;
+            paintPickFaceBtn();
+            java.util.ArrayList<View> rowChips = new java.util.ArrayList<>();
+            rowChips.add(pickChip);
+            if (faceEditActive && selFace >= 0) {
+                allFacesChip = faceAction("全部", () -> selectFace(-1));
+                rowChips.add(allFacesChip);
+                genderChip = faceAction("性别·" + shortGender(effectiveGender(selFace)), this::toggleFaceGender);
+                rowChips.add(genderChip);
+            } else {
+                allFacesChip = null; genderChip = null;
+            }
+            java.util.ArrayList<View> toolChips = new java.util.ArrayList<>();
+            Ui.Chip brushToggle = faceAction("手动精修 / 液化", this::openStudioWindow);
+            toolChips.add(brushToggle);
+            restoreAllChip = localAction("恢复全部", () -> {
+                if (srcFile == null || loading || saving) return;
+                final boolean needReload = studio.legacyOnly();   // 旧锚点配方：清掉后要重新检测全部人脸
+                exitFaceEdit(false);
+                studio.faceSets.clear();
+                studio.faceX = studio.faceY = -1;
+                snack("已恢复全部人脸为统一设置");
+                if (needReload) { loadPhoto(srcFile); return; }
+                if (root != null) showGroup(curGroup);
+                if (statusTxt != null) statusTxt.setText("已清除每张脸的单独设置，全部人脸跟随统一参数");
+                ui.removeCallbacks(debounce);
+                ui.post(debounce);
+            });
+            toolChips.add(restoreAllChip);
+            card.addView(Ui.chipScroll(a, rowChips.toArray(new View[0])));
+            card.addView(Ui.chipScroll(a, toolChips.toArray(new View[0])), Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
+            for (int i = 0; i < SKIN_COUNT; i++) {
+                addSliderRow(card, i);
+                if(i==0){textureSlider=studioSlider("纹理保留",PortraitStudio.TEXTURE,0);card.addView(textureSlider.view);}
+            }
             // v84：「AI 祛痘」卡 —— 默认只留一个入口按钮，展开后才出现开关/强度/下载入口
             LinearLayout spotCard = addParamCard(groupBox, "AI 祛痘",
                     "MI-GAN 修复痘印斑点 · 默认关 · 模型按需下载（约 27 MB，不进安装包）");
@@ -1341,6 +2142,10 @@ public final class BeautyPage {
         } else if (g == 1) {
             LinearLayout card = addParamCard(groupBox, "塑形", "脸部轮廓与身体比例");
             for (int i = SKIN_COUNT; i < P_COUNT; i++) addSliderRow(card, i);
+            card.addView(Ui.sectionTitle(a, "AI 轮廓"));
+            flowSlider = studioSlider("AI 面部流畅", PortraitStudio.FLOW, 0);
+            card.addView(flowSlider.view);
+            card.addView(Ui.caption(a, "需要 478 关键点；切到此页时橙色箭头显示塑形位移"), Ui.lpMargin(a, -1, -2, 0, Ui.S1, 0, 0));
         } else if (g == 2) {
             // v30：肤色倾向改成可见色块（与化妆同一套色板组件）+ HTML 的 5 项滑杆
             LinearLayout card = addParamCard(groupBox, "肤色", "冷暖、亮度与饱和度");
@@ -1360,6 +2165,7 @@ public final class BeautyPage {
                                 int[] pv = com.fish.lumixhdr.SkinTone.preset(i);
                                 System.arraycopy(pv, 0, toneParams, 0, toneParams.length);
                                 paintToneBits();
+                                if (!faceEditActive) globalDirty = true;
                                 schedulePreview(120);
                             }
                         });
@@ -1370,7 +2176,15 @@ public final class BeautyPage {
             //      4 项强度滑杆收进二级；原来的「闪光模拟」7 项整体收成「基础补光」子组（默认收起）
             LinearLayout card = addParamCard(groupBox, "光位 · 3D 重打光",
                     "在方框里拖光点：光从哪边来，脸就往哪边亮 · 全部为 0 时不生效");
+            card.addView(Ui.chipScroll(a,faceAction("窗边柔光",() -> lightPreset(-45,-25,40,8,4,12,25,0)),
+                    faceAction("蝴蝶光",() -> lightPreset(0,-55,52,16,14,9,10,0)),
+                    faceAction("侧逆光",() -> lightPreset(92,-25,22,18,8,8,0,65)),
+                    faceAction("日落暖光",() -> lightPreset(-82,-15,36,13,8,8,15,32)),
+                    faceAction("棚拍高调",() -> lightPreset(5,-35,42,12,0,25,55,18))));
             addRelightGroup(card);
+            LinearLayout studioCard=addParamCard(groupBox,"人物与环境","人物曝光与背景独立调整");
+            String[] labels={"纹理保留","人物曝光","背景曝光","轮廓光","灯光冷暖","眼神光","柔光补光"};
+            for (int j=1;j<labels.length;j++)studioCard.addView(studioSlider(labels[j],j,j==1 || j==2 || j==4?-100:0).view);
             LinearLayout flashCard = addParamCard(groupBox, "基础补光",
                     "原「闪光模拟」· 场景预设 + 补光强度与氛围（默认收起）");
             addFlashGroup(flashCard);
@@ -1384,7 +2198,7 @@ public final class BeautyPage {
                         @Override public void onPick(int i) {
                             leaveNoEffect();
                             makeupParams[Makeup.P_LIP_H] = i;   // v61：存色板下标
-                            paintMakeupBits(); schedulePreview(200);
+                            paintMakeupBits(); if (!faceEditActive) globalDirty = true; schedulePreview(200);
                             if (statusTxt != null) statusTxt.setText(
                                     "口红已选「" + LIP_NAMES[i] + "」· 用下面的「口红浓度」控制浓淡");
                         }
@@ -1398,7 +2212,7 @@ public final class BeautyPage {
                         @Override public void onPick(int i) {
                             leaveNoEffect();
                             makeupParams[Makeup.P_EYE_H] = EYE_HUES[i];
-                            paintMakeupBits(); schedulePreview(200);
+                            paintMakeupBits(); if (!faceEditActive) globalDirty = true; schedulePreview(200);
                             if (statusTxt != null) statusTxt.setText(
                                     "眼影已选「" + EYE_NAMES[i] + "」· 用下面的「眼影浓度」控制浓淡");
                         }
@@ -1411,7 +2225,7 @@ public final class BeautyPage {
                         @Override public void onPick(int i) {
                             leaveNoEffect();
                             makeupParams[Makeup.P_BLUSH_H] = BLUSH_HUES[i];
-                            paintMakeupBits(); schedulePreview(200);
+                            paintMakeupBits(); if (!faceEditActive) globalDirty = true; schedulePreview(200);
                             if (statusTxt != null) statusTxt.setText(
                                     "腮红已选「" + BLUSH_NAMES[i] + "」· 用下面的「腮红浓度」控制浓淡");
                         }
@@ -1436,6 +2250,8 @@ public final class BeautyPage {
         if (statusTxt != null && statusTxt.getText().length() == 0) {
             statusTxt.setText(TAB_HINTS[g]);
         }
+        // 分组重建后新的控件要按当前可用状态置灰 / 恢复，不能因为换页就全部变亮
+        setControlsEnabled(controlsOn);
     }
 
     /** 参数分区：统一分区标题（Ui.sectionTitle，同 HDR 页）+ Ui.card（返回卡片内容容器）。 */
@@ -1452,13 +2268,307 @@ public final class BeautyPage {
     }
 
     /** 皮肤 / 塑形滑杆：Ui.Slider（0~100，步进 5，实时预览 300ms 防抖）。 */
+    private Ui.Chip localAction(String title,Runnable run) {
+        Ui.Chip chip=Ui.chip(a,title,false);chip.setOnClickListener(v -> run.run());return chip;
+    }
+    /** 依赖人脸遮罩的快捷芯片：无脸 / 加载中 / 保存中随控件一起置灰。 */
+    private Ui.Chip faceAction(String title,Runnable run) {
+        Ui.Chip chip=localAction(title,run);faceViews.add(chip);return chip;
+    }
+    private Ui.Slider studioSlider(String title,int key,int min) {
+        Ui.Slider slider=new Ui.Slider(a,title,"",min,100,1,studio.settings[key],(v,user) -> {
+            if(user && !syncing){
+                studio.settings[key]=v;
+                if(!faceEditActive || (key!=PortraitStudio.TEXTURE && key!=PortraitStudio.FLOW)) globalDirty=true;
+                clearPresetHighlight();schedulePreview(110);
+            }
+        });
+        if(min<0)slider.setSigned(true);
+        faceSliders.add(slider);
+        return slider;
+    }
+    private void resetStudio() {
+        if (faceEditActive) {
+            // 单脸编辑：只把这一个脸的纹理/流畅归零，其他脸的设置与精修笔迹不动
+            studio.settings[PortraitStudio.TEXTURE] = 0;
+            studio.settings[PortraitStudio.FLOW] = 0;
+            if (textureSlider != null) textureSlider.setValue(0);
+            if (flowSlider != null) flowSlider.setValue(0);
+            return;
+        }
+        float x=studio.faceX,y=studio.faceY;studio.reset();studio.faceX=x;studio.faceY=y;
+        brushMode=0;pickingPerson=false;if(textureSlider!=null)textureSlider.setValue(0);
+        if(curGroup==3 || curGroup==0)showGroup(curGroup);
+    }
+    private void lightPreset(int x,int y,int key,int spec,int ao,int ambient,int soft,int rim) {
+        int[] values={x,y,key,spec,ao,ambient};System.arraycopy(values,0,relightParams,0,values.length);
+        studio.settings[PortraitStudio.SOFT]=soft;studio.settings[PortraitStudio.RIM]=rim;
+        studio.settings[PortraitStudio.TEMP]=x==-82?58:0;
+        globalDirty = true;
+        showGroup(3);clearPresetHighlight();schedulePreview(40);
+    }
+    private void undoStroke() {
+        if(studio.points.isEmpty())return;
+        int pos=studio.points.size()-1;
+        while(pos>0 && studio.points.get(pos).length>4 && studio.points.get(pos)[4]==0)pos--;
+        studio.points.subList(pos,studio.points.size()).clear();schedulePreview(10);
+    }
+    /** 选脸点按：把候选框对应到 facePrev 的人脸序号（按中心距离）。 */
+    private int matchFaceIndex(SlimFit.Geom cand, int fallback) {
+        java.util.List<SlimFit.Geom> gs = geomsOf(facePrev);
+        if (gs.isEmpty()) return -1;
+        int best = -1; float bd = Float.MAX_VALUE;
+        for (int i = 0; i < gs.size(); i++) {
+            SlimFit.Geom g = gs.get(i);
+            if (g == null) continue;
+            float d = (float) Math.hypot(cand.cx - g.cx, cand.cy - g.cy);
+            if (d < bd) { bd = d; best = i; }
+        }
+        if (best >= 0 && bd < Math.max(cand.bw, cand.bh) * 1.2f) return best;
+        return (fallback >= 0 && fallback < gs.size()) ? fallback : -1;
+    }
+
+    /** 选脸 = 切换当前编辑对象（idx=-1 回到「全部」）。检测与导出始终处理全部人脸。 */
+    private void selectFace(int idx) {
+        if (loading || saving) return;
+        java.util.List<SlimFit.Geom> gs = geomsOf(facePrev);
+        if (idx >= gs.size() || prevPlan == null) idx = -1;
+        if (idx == selFace && faceEditActive == (idx >= 0)) return;
+        if (faceEditActive) {
+            syncSelectedFace();
+        } else if (idx >= 0) {
+            System.arraycopy(values, 0, gVals, 0, PortraitStudio.FACE_VALS);
+            System.arraycopy(makeupParams, 0, gMakeup, 0, makeupParams.length);
+            System.arraycopy(toneParams, 0, gTone, 0, toneParams.length);
+            gTexture = studio.settings[PortraitStudio.TEXTURE];
+            gFlow = studio.settings[PortraitStudio.FLOW];
+        }
+        if (idx >= 0) {
+            PortraitStudio.FaceSet fs = studio.findFace(gs.get(idx), prevW, prevH);
+            if (fs != null && fs.overrides) {
+                System.arraycopy(fs.vals, 0, values, 0, PortraitStudio.FACE_VALS);
+                System.arraycopy(fs.makeup, 0, makeupParams, 0, makeupParams.length);
+                System.arraycopy(fs.tone, 0, toneParams, 0, toneParams.length);
+                studio.settings[PortraitStudio.TEXTURE] = fs.texture;
+                studio.settings[PortraitStudio.FLOW] = fs.flow;
+            } else {
+                System.arraycopy(gVals, 0, values, 0, PortraitStudio.FACE_VALS);
+                System.arraycopy(gMakeup, 0, makeupParams, 0, makeupParams.length);
+                System.arraycopy(gTone, 0, toneParams, 0, toneParams.length);
+                studio.settings[PortraitStudio.TEXTURE] = gTexture;
+                studio.settings[PortraitStudio.FLOW] = gFlow;
+            }
+        } else if (faceEditActive) {
+            System.arraycopy(gVals, 0, values, 0, PortraitStudio.FACE_VALS);
+            System.arraycopy(gMakeup, 0, makeupParams, 0, makeupParams.length);
+            System.arraycopy(gTone, 0, toneParams, 0, toneParams.length);
+            studio.settings[PortraitStudio.TEXTURE] = gTexture;
+            studio.settings[PortraitStudio.FLOW] = gFlow;
+        }
+        selFace = idx;
+        faceEditActive = idx >= 0;
+        if (root != null) showGroup(curGroup);
+        if (statusTxt != null) statusTxt.setText(idx < 0
+                ? "未单独设置的人脸共用当前参数"
+                : "单独编辑 脸 " + (idx + 1) + "（" + shortGender(effectiveGender(idx)) + "）· 点「全部」回统一编辑");
+        clearPresetHighlight();
+        if (faceOverlay != null) faceOverlay.invalidate();
+        ui.removeCallbacks(debounce);
+        ui.post(debounce);
+    }
+
+    /** 退出单脸编辑：把全局备份恢复到编辑区（sync=true 时先把单脸改动写回 FaceSet）。 */
+    private void exitFaceEdit(boolean sync) {
+        if (!faceEditActive) return;
+        if (sync) syncSelectedFace();
+        System.arraycopy(gVals, 0, values, 0, PortraitStudio.FACE_VALS);
+        System.arraycopy(gMakeup, 0, makeupParams, 0, makeupParams.length);
+        System.arraycopy(gTone, 0, toneParams, 0, toneParams.length);
+        studio.settings[PortraitStudio.TEXTURE] = gTexture;
+        studio.settings[PortraitStudio.FLOW] = gFlow;
+        faceEditActive = false;
+        selFace = -1;
+    }
+
+    private boolean faceDiffersFromGlobal() {
+        for (int i = 0; i < PortraitStudio.FACE_VALS; i++) if (values[i] != gVals[i]) return true;
+        for (int i = 0; i < makeupParams.length; i++) if (makeupParams[i] != gMakeup[i]) return true;
+        for (int i = 0; i < toneParams.length; i++) if (toneParams[i] != gTone[i]) return true;
+        return studio.settings[PortraitStudio.TEXTURE] != gTexture
+                || studio.settings[PortraitStudio.FLOW] != gFlow;
+    }
+
+    /** 找到或新建某张脸的 FaceSet；新建时按 fromEditing 从当前编辑区或全局备份填充（不能用全 0）。 */
+    private PortraitStudio.FaceSet ensureFaceSetFor(java.util.List<SlimFit.Geom> gs, int idx, boolean fromEditing) {
+        if (idx < 0 || idx >= gs.size() || prevW <= 0 || prevH <= 0) return null;
+        SlimFit.Geom g = gs.get(idx);
+        PortraitStudio.FaceSet fs = studio.findFace(g, prevW, prevH);
+        if (fs != null) return fs;
+        float[] b = PortraitStudio.normBox(g, prevW, prevH);
+        if (b == null) return null;
+        fs = new PortraitStudio.FaceSet();
+        fs.nx = b[0]; fs.ny = b[1]; fs.nw = b[2]; fs.nh = b[3];
+        if (fromEditing) {
+            for (int i = 0; i < fs.vals.length && i < values.length; i++) fs.vals[i] = values[i];
+            System.arraycopy(makeupParams, 0, fs.makeup, 0, fs.makeup.length);
+            System.arraycopy(toneParams, 0, fs.tone, 0, fs.tone.length);
+            fs.texture = studio.settings[PortraitStudio.TEXTURE];
+            fs.flow = studio.settings[PortraitStudio.FLOW];
+        } else {
+            for (int i = 0; i < fs.vals.length; i++) fs.vals[i] = gVals[i];
+            System.arraycopy(gMakeup, 0, fs.makeup, 0, fs.makeup.length);
+            System.arraycopy(gTone, 0, fs.tone, 0, fs.tone.length);
+            fs.texture = gTexture; fs.flow = gFlow;
+        }
+        // 与全局完全一致（比如只是为了纠正性别）→ 不冻结参数，之后改全局这张脸仍然跟着变
+        boolean differs = fs.texture != gTexture || fs.flow != gFlow;
+        for (int i = 0; i < fs.vals.length && !differs; i++) if (fs.vals[i] != gVals[i]) differs = true;
+        for (int i = 0; i < fs.makeup.length && !differs; i++) if (fs.makeup[i] != gMakeup[i]) differs = true;
+        for (int i = 0; i < fs.tone.length && !differs; i++) if (fs.tone[i] != gTone[i]) differs = true;
+        fs.overrides = differs;
+        studio.faceSets.add(fs);
+        return fs;
+    }
+
+    /** 把当前单脸编辑写回 FaceSet（或还原为跟随全局）；切脸 / 预览 / 保存前调用。 */
+    private void syncSelectedFace() {
+        if (!faceEditActive || selFace < 0) return;
+        java.util.List<SlimFit.Geom> gs = geomsOf(facePrev);
+        if (selFace >= gs.size() || prevW <= 0 || prevH <= 0 || prevPlan == null) return;
+        boolean changed = faceDiffersFromGlobal();
+        PortraitStudio.FaceSet fs = studio.findFace(gs.get(selFace), prevW, prevH);
+        if (!changed) {
+            if (fs != null) {
+                if (fs.gender >= 0) {
+                    // 保留人工性别，参数回到跟随全局（防止改回 0 后还残留旧覆盖）
+                    for (int i = 0; i < fs.vals.length; i++) fs.vals[i] = gVals[i];
+                    System.arraycopy(gMakeup, 0, fs.makeup, 0, gMakeup.length);
+                    System.arraycopy(gTone, 0, fs.tone, 0, gTone.length);
+                    fs.texture = gTexture; fs.flow = gFlow;
+                    fs.overrides = false;
+                } else {
+                    studio.faceSets.remove(fs);
+                }
+            }
+            return;
+        }
+        fs = ensureFaceSetFor(gs, selFace, true);
+        if (fs == null) return;
+        for (int i = 0; i < fs.vals.length && i < values.length; i++) fs.vals[i] = values[i];
+        System.arraycopy(makeupParams, 0, fs.makeup, 0, fs.makeup.length);
+        System.arraycopy(toneParams, 0, fs.tone, 0, fs.tone.length);
+        fs.texture = studio.settings[PortraitStudio.TEXTURE];
+        fs.flow = studio.settings[PortraitStudio.FLOW];
+        fs.overrides = true;
+    }
+
+    /** 选脸时手动纠正性别：写进该脸 FaceSet.gender，自动美颜分档也以它为准。 */
+    private void toggleFaceGender() {
+        if (!faceEditActive || selFace < 0 || loading || saving) return;
+        java.util.List<SlimFit.Geom> gs = geomsOf(facePrev);
+        if (selFace >= gs.size()) return;
+        int cur = effectiveGender(selFace);
+        int next = cur == com.fish.lumixhdr.Gender.MALE
+                ? com.fish.lumixhdr.Gender.FEMALE : com.fish.lumixhdr.Gender.MALE;
+        syncSelectedFace();
+        PortraitStudio.FaceSet fs = ensureFaceSetFor(gs, selFace, true);
+        if (fs == null) return;
+        fs.gender = next;
+        if (selFace < faceGenders.length) faceGenders[selFace] = next;
+        if (root != null) showGroup(curGroup);
+        if (faceOverlay != null) faceOverlay.invalidate();
+        snack("脸 " + (selFace + 1) + " 已设为" + shortGender(next));
+    }
+
+    private int[] globalVals() {
+        int[] v = values.clone();
+        if (faceEditActive) System.arraycopy(gVals, 0, v, 0, PortraitStudio.FACE_VALS);
+        return v;
+    }
+    private int[] globalMakeup() { return faceEditActive ? gMakeup.clone() : makeupParams.clone(); }
+    private int[] globalTone() { return faceEditActive ? gTone.clone() : toneParams.clone(); }
+    /** 导出用工作室快照：含每张脸的 FaceSet，但纹理/流畅用全局值（不是当前单脸的副本）。 */
+    private PortraitStudio exportStudioSnapshot() {
+        PortraitStudio s = studio.copy();
+        if (faceEditActive) {
+            s.settings[PortraitStudio.TEXTURE] = gTexture;
+            s.settings[PortraitStudio.FLOW] = gFlow;
+        }
+        return s;
+    }
+    private org.json.JSONObject globalStudioJson(boolean local) throws Exception {
+        return exportStudioSnapshot().json(local);
+    }
+
+    private boolean handlePortraitTouch(android.view.MotionEvent e) {
+        int action=e.getActionMasked();
+        if((!controlsOn || prevPlan == null) && !pickingPerson) {
+            if(action==android.view.MotionEvent.ACTION_UP || action==android.view.MotionEvent.ACTION_CANCEL) strokeCancelled=true;
+            return true;
+        }
+        if(action==android.view.MotionEvent.ACTION_DOWN){strokeCancelled=false;lastBrushX=-1;strokeStart=studio.points.size();}
+        if(e.getPointerCount()>1 || action==android.view.MotionEvent.ACTION_CANCEL){
+            if(strokeStart<=studio.points.size())studio.points.subList(strokeStart,studio.points.size()).clear();
+            strokeCancelled=true;return true;
+        }
+        if(strokeCancelled || prevW<=0 || prevH<=0)return true;
+        float sx=previewBoxW/prevW,sy=previewBoxH/prevH;
+        float scale=(fillMode?Math.max(sx,sy):Math.min(sx,sy))*zoomScale;
+        if (scale<=0)return true;
+        float nx=.5f+(e.getX()-previewBoxW*.5f-panX)/(scale*prevW);
+        float ny=.5f+(e.getY()-previewBoxH*.5f-panY)/(scale*prevH);
+        if(nx<0 || nx>1 || ny<0 || ny>1)return true;
+        if(pickingPerson) {
+            if(action==android.view.MotionEvent.ACTION_UP && srcFile!=null) {
+                float wx = nx * prevW, wy = ny * prevH;
+                int idx = -1;
+                java.util.List<SlimFit.Geom> cands = pickCandidates;
+                if (cands != null) {
+                    for (int i = 0; i < cands.size(); i++) {
+                        SlimFit.Geom g = cands.get(i);
+                        if (g == null) continue;
+                        if (wx >= g.bx && wx <= g.bx + g.bw && wy >= g.by && wy <= g.by + g.bh) { idx = i; break; }
+                    }
+                    if (idx < 0) {
+                        float best = Float.MAX_VALUE;
+                        for (int i = 0; i < cands.size(); i++) {
+                            SlimFit.Geom g = cands.get(i);
+                            if (g == null) continue;
+                            float d = (float) Math.hypot(wx - g.cx, wy - g.cy);
+                            if (d < best && d < Math.max(g.bw, g.bh) * 1.1f) { best = d; idx = i; }
+                        }
+                    }
+                }
+                pickingPerson=false;cancelPick();paintPickFaceBtn();
+                if (idx >= 0 && cands != null) {
+                    int fi = matchFaceIndex(cands.get(idx), idx);
+                    if (fi >= 0 && fi != selFace) selectFace(fi);
+                    else if (fi >= 0) { showGroup(curGroup); snack("正在编辑 脸 " + (fi + 1)); }
+                } else {
+                    snack("请点在人脸框内");
+                    if (faceOverlay != null) faceOverlay.invalidate();
+                }
+            }
+            return true;
+        }
+        float radius=brushSize*.00055f;
+        if(studio.points.size()<512 && (lastBrushX<0 || Math.hypot((nx-lastBrushX)*prevW,(ny-lastBrushY)*prevH)>radius*Math.min(prevW,prevH)*.6)) {
+            studio.points.add(new float[]{nx,ny,radius,brushMode,lastBrushX<0?1:0});lastBrushX=nx;lastBrushY=ny;
+            if(action==android.view.MotionEvent.ACTION_MOVE){ui.removeCallbacks(debounce);ui.postDelayed(debounce,140);}
+        }
+        if(action==android.view.MotionEvent.ACTION_UP) {clearPresetHighlight();schedulePreview(10);}
+        return true;
+    }
+
     private void addSliderRow(LinearLayout parent, final int idx) {
-        Ui.Slider s = new Ui.Slider(a, P_NAMES[idx], "", 0, 100, 5,
+        String title = idx == P_EVEN ? "均匀肤色" : P_NAMES[idx];
+        Ui.Slider s = new Ui.Slider(a, title, "", 0, 100, 5,
                 snapTo(values[idx], 0, 100, 5),
                 new Ui.OnSlider() {
                     @Override public void onChanged(int v, boolean fromUser) {
                         if (!fromUser || syncing) return;
                         values[idx] = v;
+                        if (!faceEditActive || idx >= PortraitStudio.FACE_VALS) globalDirty = true;
                         if (idx >= SKIN_COUNT || selectedPreset == NO_EFFECT_PRESET) clearPresetHighlight();
                         schedulePreview(300);
                     }
@@ -1488,6 +2598,7 @@ public final class BeautyPage {
                             if (!fromUser || syncing) return;
                             adjParams[idx] = v;
                             leaveNoEffect();
+                            globalDirty = true;
                             schedulePreview(120);
                         }
                     });
@@ -1498,6 +2609,7 @@ public final class BeautyPage {
         TextView zero = Ui.button(a, "全部归零", Ui.BTN_GHOST, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 for (int i = 0; i < adjParams.length; i++) adjParams[i] = 0;
+                globalDirty = true;
                 paintAdjust();
                 schedulePreview(80);
             }
@@ -1662,11 +2774,13 @@ public final class BeautyPage {
                         makeupParams[idx] = v;
                         selectedPreset = -1;
                         selectedUser = -1;
+                        if (!faceEditActive) globalDirty = true;
                         paintPresetPills();
                         schedulePreview(300);
                     }
                 });
         makeupBars[idx] = s;
+        faceSliders.add(s);
         parent.addView(s.view, Ui.lp(-1, -2));
     }
 
@@ -1714,7 +2828,7 @@ public final class BeautyPage {
 
         bar.addView(new View(a), Ui.lpWeight(0, 1, 1f));
 
-        doneBtn = actionBtn("保存", Ui.BTN_PRIMARY, new View.OnClickListener() {
+        doneBtn = actionBtn(projectResult==null?"保存":"应用到图层", Ui.BTN_PRIMARY, new View.OnClickListener() {
             @Override public void onClick(View v) { doSave(); }
         });
         doneBtn.setMinWidth(Ui.dp(a, 112));
@@ -1767,9 +2881,25 @@ public final class BeautyPage {
 
     /** 只填值不弹框（长按「恢复内置默认值」用） */
     private void applyPresetValues(int idx) {
+        int[] p = PRESETS[idx];
+        if (faceEditActive) {
+            // 选脸编辑：预设只套用到这张脸（皮肤 + 面部塑形 + 化妆），全局/其他脸/闪光不动
+            for (int i = 0; i < PortraitStudio.FACE_VALS && i < PRESET_P_SKIN_SHAPE; i++)
+                values[i] = clamp(p[i], 0, 100);
+            for (int i = 0; i < Makeup.COUNT; i++) makeupParams[i] = p[PRESET_P_MAKEUP + i];
+            selectedPreset = -1;   // 单脸设置不是全局预设
+            selectedUser = -1;
+            paintSliders();
+            paintMakeupBits();
+            paintPresetPills();
+            String msg = "已应用「" + PRESET_NAMES[idx] + "」到 脸 " + (selFace + 1) + " · 其他脸不变";
+            if (statusTxt != null) statusTxt.setText(msg);
+            snack(msg);
+            schedulePreview(60);
+            return;
+        }
         selectedPreset = idx;
         selectedUser = -1;
-        int[] p = PRESETS[idx];
         // v18：预设只覆盖前 11 项（皮肤/塑形）；收腰/窄肩/瘦手臂是独立功能，
         // 不写进预设，保持用户当前值 —— 否则 p[11..13] 的化妆参数会被当成身体塑形。
         for (int i = 0; i < PRESET_P_SKIN_SHAPE; i++) values[i] = clamp(p[i], 0, 100);
@@ -1786,6 +2916,7 @@ public final class BeautyPage {
         paintFlashBits();
         paintToneBits();
         paintPresetPills();
+        globalDirty = true;
         persistCurrent();
         // v35：明确告诉用户「5 组都换过了」，不再静默
         String msg = "已应用「" + PRESET_NAMES[idx] + "」：皮肤·塑形·化妆（闪光未启用）";
@@ -1838,6 +2969,13 @@ public final class BeautyPage {
      * 负数按自定义参数处理，照常应用零效果，不会破坏现有格式。</p>
      */
     private void applyNoEffect() {
+        if (faceEditActive) {
+            resetFaceOnly(false);
+            if (statusTxt != null) statusTxt.setText("已将 脸 " + (selFace + 1) + " 设为无效果 · 其他脸不受影响");
+            snack("已重置当前选中人脸 · 其他脸不受影响");
+            return;
+        }
+        resetStudio();
         for (int i = 0; i < P_COUNT; i++) values[i] = 0;
         for (int i = 0; i < adjParams.length; i++) adjParams[i] = 0;
         for (int i = 0; i < flashParams.length; i++) flashParams[i] = 0;
@@ -1852,6 +2990,7 @@ public final class BeautyPage {
         selectedPreset = NO_EFFECT_PRESET;
         selectedUser = -1;
         flashPresetSel = 0;   // 闪光同步落在「关闭」预设
+        globalDirty = true;
         paintSliders();
         paintAdjust();
         paintToneBits();
@@ -1860,6 +2999,7 @@ public final class BeautyPage {
         paintSpotBits();
         paintMakeupBits();
         paintPresetPills();
+        globalDirty = true;
         persistCurrent();
         if (statusTxt != null) {
             statusTxt.setText("已切换为「无效果」：全部参数归零，预览回到原图");
@@ -1867,9 +3007,43 @@ public final class BeautyPage {
         snack("已切换为「无效果」· 可点「前后对比」查看原图");
     }
 
+    /** 单脸编辑时「重置 / 无效果」：只改当前选中脸的皮肤/塑形/肤色/化妆/纹理/流畅 */
+    private void resetFaceOnly(boolean defaults) {
+        if (defaults) {
+            int[] def = BeautyEngine.defaultParams();
+            for (int i = 0; i < PortraitStudio.FACE_VALS && i < def.length; i++) values[i] = def[i];
+            int[] dt = SkinTone.preset(0);
+            System.arraycopy(dt, 0, toneParams, 0, Math.min(dt.length, toneParams.length));
+            int[] dmk = Makeup.defaults();
+            System.arraycopy(dmk, 0, makeupParams, 0, Math.min(dmk.length, makeupParams.length));
+        } else {
+            for (int i = 0; i < PortraitStudio.FACE_VALS; i++) values[i] = 0;
+            for (int i = 0; i < toneParams.length; i++) toneParams[i] = 0;
+            int[] dmk = Makeup.defaults();
+            for (int i = 0; i < makeupParams.length; i++) makeupParams[i] = i < dmk.length ? dmk[i] : 0;
+        }
+        studio.settings[PortraitStudio.TEXTURE] = 0;
+        studio.settings[PortraitStudio.FLOW] = 0;
+        tonePreset = 0;
+        if (textureSlider != null) textureSlider.setValue(0);
+        if (flowSlider != null) flowSlider.setValue(0);
+        paintSliders();
+        paintToneBits();
+        paintMakeupBits();
+        clearPresetHighlight();
+        schedulePreview(40);
+    }
+
     /** v13「恢复默认」：皮肤 6 + 塑形 5 + 肤色 6 + 闪光 5 全部复位到出厂默认值 */
     private void resetAll() {
+        if (faceEditActive) {
+            resetFaceOnly(true);
+            if (statusTxt != null) statusTxt.setText("已将 脸 " + (selFace + 1) + " 恢复默认 · 其他脸不受影响");
+            return;
+        }
+        resetStudio();
         userEdited = true;   // 用户点了「重置」：这是明确动作，照常写盘
+        globalDirty = true;
         int[] def = BeautyEngine.defaultParams();
         for (int i = 0; i < P_COUNT; i++) values[i] = def[i];
         int[] df = BeautyEngine.defaultFlash();
@@ -1905,7 +3079,14 @@ public final class BeautyPage {
 
     /** 「重置为原图」：所有滑杆归零（不动肤色/闪光） */
     private void zeroAll() {
+        if (faceEditActive) {
+            resetFaceOnly(false);
+            if (statusTxt != null) statusTxt.setText("已将 脸 " + (selFace + 1) + " 重置为原图 · 其他脸不受影响");
+            return;
+        }
+        resetStudio();
         userEdited = true;   // 用户点了「重置为原图」：照常写盘
+        globalDirty = true;
         for (int i = 0; i < P_COUNT; i++) values[i] = 0;
         for (int i = 0; i < adjParams.length; i++) adjParams[i] = 0;
         int[] dmk = Makeup.defaults();
@@ -1975,6 +3156,7 @@ public final class BeautyPage {
 
     /** 自动化状态条：状态点 + 一句短状态（长说明在二级菜单里）+ 队列进度。 */
     private void paintAutoPill() {
+        if(projectResult!=null)return;
         int qT = 0, qD = 0;
         boolean working = false;
         try { qT = BeautyAuto.qTotal(); qD = BeautyAuto.qDone(); } catch (Throwable ignored) { }
@@ -2034,19 +3216,13 @@ public final class BeautyPage {
         return c;
     }
 
+    /** 逐项校正到合法范围：旧版色相（0~360）自动映射成色板下标，其余项单独 clamp，不整体覆盖。 */
     private void sanitizeMakeup() {
         try {
-            boolean bad = makeupParams[Makeup.P_LIP_G] > 100
-                    || makeupParams[Makeup.P_BLUSH_R] > 100
-                    || makeupParams[Makeup.P_LIP_H] < 0
-                    || makeupParams[Makeup.P_LIP_H] >= com.fish.lumixhdr.Makeup.LIP_COUNT
-                    || makeupParams[Makeup.P_EYE_H] < 0 || makeupParams[Makeup.P_EYE_H] > 360
-                    || makeupParams[Makeup.P_BLUSH_H] < 0 || makeupParams[Makeup.P_BLUSH_H] > 360;
-            if (bad) {
-                System.arraycopy(Makeup.defaults(), 0, makeupParams, 0, Makeup.COUNT);
-                Log.d(TAG, "化妆参数为旧版脏数据，已重置为默认");
-                return;
-            }
+            // v61 起口红存色板下标；默认值/旧数据里仍是色相，lipIndex 会映射到最近色号（合法下标原样返回）
+            makeupParams[Makeup.P_LIP_H] = Makeup.lipIndex(makeupParams[Makeup.P_LIP_H]);
+            makeupParams[Makeup.P_EYE_H] = clamp(makeupParams[Makeup.P_EYE_H], 0, 360);
+            makeupParams[Makeup.P_BLUSH_H] = clamp(makeupParams[Makeup.P_BLUSH_H], 0, 360);
             makeupParams[Makeup.P_LIP_S] = clamp(makeupParams[Makeup.P_LIP_S], 0, 100);
             makeupParams[Makeup.P_LIP_G] = clamp(makeupParams[Makeup.P_LIP_G], 0, 100);
             makeupParams[Makeup.P_EYE_S] = clamp(makeupParams[Makeup.P_EYE_S], 0, 100);
@@ -2095,9 +3271,15 @@ public final class BeautyPage {
      * 没有可用人脸就不输出（和手动「完成」的判定保持一致，避免"能美化却不能保存"）。
      */
     private void maybeAutoSave() {
+        if(projectResult!=null || faceEditActive)return;
         try {
             if (!autoSaveOn || saving || loading) return;
             if (srcFile == null || !srcFile.isFile()) return;
+            // 无效果时不自动另存一份原样副本，也不写 done 标记（避免打开照片就多出文件）
+            if (!hasAnyEffect()) {
+                if (statusTxt != null) statusTxt.setText("当前无效果，未自动保存");
+                return;
+            }
             // v70：只自动保存「相机传来的原片」（松下命名 P1090532.jpg），
             //       并且同一个文件只处理一次（本地留记录，重启也不重复）。
             String base = srcFile.getName();
@@ -2138,6 +3320,28 @@ public final class BeautyPage {
         } catch (Throwable t) {
             Log.d(TAG, "maybeAutoSave failed: " + t);
         }
+    }
+
+    /** 当前是否至少有一项会改变画面的效果（全 0 / 全中性 = 无效果）。 */
+    private boolean hasAnyEffect() {
+        for (int v : values) if (v > 0) return true;
+        for (int v : adjParams) if (v != 0) return true;
+        if (!com.fish.lumixhdr.FlashLook.isOff(flashParams)) return true;
+        if (!com.fish.lumixhdr.SkinTone.isOff(toneParams)) return true;
+        if (com.fish.lumixhdr.Makeup.isOn(makeupParams)) return true;
+        if (!com.fish.lumixhdr.Relight.isOff(relightParams)) return true;
+        if (spotAiOn && spotStrength > 0) return true;
+        if (studio != null) {
+            if (studio.active()) return true;
+            for (PortraitStudio.FaceSet fs : studio.faceSets) {
+                if (fs == null || !fs.overrides) continue;
+                for (int v : fs.vals) if (v > 0) return true;
+                if (com.fish.lumixhdr.Makeup.isOn(fs.makeup)) return true;
+                if (!com.fish.lumixhdr.SkinTone.isOff(fs.tone)) return true;
+                if (fs.flow > 0) return true;
+            }
+        }
+        return false;
     }
 
     /** v64：扫最新一张"源照片"（跳过自己产出的 -美化） */
@@ -2235,11 +3439,13 @@ public final class BeautyPage {
                         if (!fromUser || syncing) return;
                         toneParams[pIdx] = v;
                         leaveNoEffect();
+                        if (!faceEditActive) globalDirty = true;
                         schedulePreview(300);
                     }
                 });
         s.setSigned(true);
         toneBars[idx] = s;
+        faceSliders.add(s);
         parent.addView(s.view, Ui.lp(-1, -2));
     }
 
@@ -2302,6 +3508,7 @@ public final class BeautyPage {
                         flashParams[idx] = v;
                         clearFlashPresetHighlight();
                         leaveNoEffect();
+                        globalDirty = true;
                         schedulePreview(300);
                     }
                 });
@@ -2324,6 +3531,7 @@ public final class BeautyPage {
                     flashParams[com.fish.lumixhdr.FlashLook.P_TEMP] = temp;
                     clearFlashPresetHighlight();
                     leaveNoEffect();
+                    globalDirty = true;
                     paintFlashBits();
                     schedulePreview(40);
                 }
@@ -2354,6 +3562,7 @@ public final class BeautyPage {
                     int[] p = com.fish.lumixhdr.FlashLook.preset(idx);
                     System.arraycopy(p, 0, flashParams, 0, flashParams.length);
                     flashPresetSel = idx;
+                    globalDirty = true;
                     leaveNoEffect();
                     paintFlashBits();
                     if (statusTxt != null) {
@@ -2440,11 +3649,12 @@ public final class BeautyPage {
         lightPad = new LightPad(a, relightParams[Relight.P_LX], relightParams[Relight.P_LY],
                 new OnLightPos() {
                     @Override public void onLight(int lx, int ly, boolean fromUser) {
-                        if (!fromUser || syncing) return;
+                        if (!fromUser || syncing || prevPlan == null) return;
                         relightParams[Relight.P_LX] = lx;
                         relightParams[Relight.P_LY] = ly;
                         boolean auto = autoEnableKey();
                         leaveNoEffect();
+                        globalDirty = true;
                         paintRelightBits();
                         schedulePreview(300);
                         if (auto && statusTxt != null) {
@@ -2456,6 +3666,7 @@ public final class BeautyPage {
         LinearLayout padHost = Ui.vbox(a);
         padHost.setGravity(Gravity.CENTER_HORIZONTAL);
         padHost.addView(lightPad, Ui.lp(-1, -2));
+        faceViews.add(padHost);
         parent.addView(padHost, Ui.lp(-1, -2));
 
         // ---- 读数：把 -100..100 翻译成「偏左 70 · 偏上 40」----
@@ -2476,6 +3687,7 @@ public final class BeautyPage {
                     relightParams[Relight.P_LY] = LIGHT_POS[idx][1];
                     boolean auto = autoEnableKey();
                     leaveNoEffect();
+                    globalDirty = true;
                     paintRelightBits();
                     schedulePreview(120);
                     if (statusTxt != null) {
@@ -2486,6 +3698,7 @@ public final class BeautyPage {
             });
             lightPosPills[i] = c;
             posChips[i] = c;
+            faceViews.add(c);
         }
         posRow.addView(Ui.chipScroll(a, posChips), Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         parent.addView(posRow, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
@@ -2518,16 +3731,19 @@ public final class BeautyPage {
                             if (!fromUser || syncing) return;
                             relightParams[idx] = v;
                             leaveNoEffect();
+                            globalDirty = true;
                             schedulePreview(300);
                         }
                     });
             if (signed) s.setSigned(true);
             relightBars[idx] = s;
+            faceSliders.add(s);
             box.addView(s.view, Ui.lp(-1, -2));
         }
         TextView zero = Ui.button(a, "重置光影", Ui.BTN_GHOST, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 for (int i = 0; i < relightParams.length; i++) relightParams[i] = 0;
+                globalDirty = true;
                 paintRelightBits();
         paintSpotBits();
                 schedulePreview(80);
@@ -2706,6 +3922,7 @@ public final class BeautyPage {
         }
 
         @Override public boolean onTouchEvent(MotionEvent e) {
+            if (!isEnabled()) return false;
             final int act = e.getActionMasked();
             if (act == MotionEvent.ACTION_DOWN) {
                 dragging = true;
@@ -2955,7 +4172,7 @@ public final class BeautyPage {
             selectedUser = arr.length() - 1;
             rebuildPresetBar();
             persistCurrent();
-            snack("已保存预设「" + name + "」（含 5 组参数）");
+            snack("已保存预设「" + name + "」（含光影和调整）");
         } catch (Throwable t) {
             snack("保存失败：" + t);
         }
@@ -2964,19 +4181,23 @@ public final class BeautyPage {
     /** 用当前参数构造预设对象（5 组全写 + 旧版兼容字段） */
     private org.json.JSONObject currentParamsObject(String name) throws Exception {
         org.json.JSONObject o = new org.json.JSONObject();
-        o.put("version", 2);
+        o.put("version", 3);
         o.put("name", name);
+        final int[] gv = globalVals(), gmk = globalMakeup(), gtn = globalTone();
         org.json.JSONObject pm = new org.json.JSONObject();
-        pm.put("skin_shape", toJson(values));       // 第 1~2 组：皮肤 6 + 塑形 5
-        pm.put("makeup", toJson(makeupParams));     // 第 5 组：化妆 9
+        pm.put("skin_shape", toJson(gv));           // 第 1~2 组：皮肤 6 + 塑形 5
+        pm.put("makeup", toJson(gmk));              // 第 5 组：化妆 9
         pm.put("flash", toJson(flashParams));       // 第 4 组：闪光 5
-        pm.put("tone", toJson(toneParams));         // 第 3 组：肤色 6
+        pm.put("tone", toJson(gtn));                // 第 3 组：肤色 6
+        pm.put("studio", globalStudioJson(false));
+        pm.put("adjust", toJson(adjParams));
+        pm.put("relight", toJson(relightParams));
         pm.put("tone_preset", tonePreset);
         pm.put("preset", selectedPreset);
         o.put("params", pm);
-        o.put("vals", toJson(values));
+        o.put("vals", toJson(gv));
         o.put("flash", toJson(flashParams));
-        o.put("tone", toJson(toneParams));
+        o.put("tone", toJson(gtn));
         return o;
     }
 
@@ -3067,6 +4288,9 @@ public final class BeautyPage {
 
     private Ui.Chip mkPresetPill(String text) {
         Ui.Chip pill = Ui.chip(a, text, false);
+        // 右栏 400dp 放得下 无效果 + 4 个内置 + “+”，不再只露出下一枚的一半边框
+        pill.setTextSize(12f);
+        pill.setPadding(Ui.dp(a, 9), 0, Ui.dp(a, 9), 0);
         pill.setLongClickable(true);
         return pill;
     }
@@ -3154,10 +4378,39 @@ public final class BeautyPage {
                 copyInto(o.optJSONArray("flash"), fl);
                 copyInto(o.optJSONArray("tone"), tn);
             }
+            if (faceEditActive) {
+                // 选脸编辑：只把这张脸能覆盖的参数（皮肤/塑形/肤色/化妆/纹理/流畅）套到当前脸
+                System.arraycopy(vals, 0, values, 0, Math.min(PortraitStudio.FACE_VALS, P_COUNT));
+                System.arraycopy(tn, 0, toneParams, 0, toneParams.length);
+                System.arraycopy(mk, 0, makeupParams, 0, makeupParams.length);
+                if (pm != null) {
+                    PortraitStudio preset = PortraitStudio.read(pm.optJSONObject("studio"));
+                    studio.settings[PortraitStudio.TEXTURE] = preset.settings[PortraitStudio.TEXTURE];
+                    studio.settings[PortraitStudio.FLOW] = preset.settings[PortraitStudio.FLOW];
+                }
+                selectedPreset = -1;
+                selectedUser = -1;
+                if (root != null) showGroup(curGroup);
+                else { paintSliders(); paintToneBits(); paintMakeupBits(); paintPresetPills(); }
+                String nm0 = o.optString("name", "");
+                if (statusTxt != null) statusTxt.setText("已应用预设「" + nm0 + "」到 脸 " + (selFace + 1) + " · 其他脸不变");
+                schedulePreview(60);
+                return;
+            }
             System.arraycopy(vals, 0, values, 0, P_COUNT);
             System.arraycopy(fl, 0, flashParams, 0, flashParams.length);
             System.arraycopy(tn, 0, toneParams, 0, toneParams.length);
             System.arraycopy(mk, 0, makeupParams, 0, makeupParams.length);
+            java.util.Arrays.fill(adjParams, 0);
+            java.util.Arrays.fill(relightParams, 0);
+            if (pm != null) {
+                PortraitStudio preset=PortraitStudio.read(pm.optJSONObject("studio"));
+                System.arraycopy(preset.settings,0,studio.settings,0,studio.settings.length);
+                copyInto(pm.optJSONArray("adjust"), adjParams);
+                copyInto(pm.optJSONArray("relight"), relightParams);
+            }
+            paintAdjust();
+            paintRelightBits();
             tonePreset = (tp >= 0 && tp < com.fish.lumixhdr.SkinTone.PRESET_NAMES.length) ? tp : 0;
             selectedPreset = (selPreset >= 0 && selPreset < PRESET_NAMES.length) ? selPreset : -1;
             selectedUser = -1;
@@ -3178,8 +4431,10 @@ public final class BeautyPage {
             paintMakeupBits();
             paintTabs();
             paintPresetPills();
+            globalDirty = true;
             persistCurrent();
-            statusTxt.setText("已应用预设「" + nm + "」：5 组参数全部同步");
+            if(!restoringProject)showGroup(curGroup);
+            statusTxt.setText("已应用预设「" + nm + "」 · 参数已同步");
             schedulePreview(60);
         } catch (Throwable ignored) { }
     }
@@ -3269,6 +4524,7 @@ public final class BeautyPage {
      * 按修改时间倒序最多 200 张。纯 Java + android.jar（ScrollView + GridLayout 手排）。
      */
     private void showPicker() {
+        if(projectResult!=null)return;
         try {
             PhotoPicker.open(a, srcFile, new PhotoPicker.OnPick() {
                 @Override public void onPick(File f) {
@@ -3318,8 +4574,26 @@ public final class BeautyPage {
     // ================= 照片加载 =================
 
     private void loadPhoto(File f) {
+        if(saving)return;
+        if(srcFile!=null && f!=null && !srcFile.equals(f)) {
+            // 换图：上一张的选脸与单独设置都作废，先恢复全局参数再清空
+            if (faceEditActive) exitFaceEdit(false);
+            selFace = -1;
+            faceGenders = new int[0];
+            studio.faceSets.clear();
+            studio.points.clear();studio.warp.clear();studio.faceX=studio.faceY=-1;
+        }
+        final boolean legacyOnly = studio.legacyOnly();
+        final PortraitStudio legacySnap = legacyOnly ? studio.copy() : null;
+        final int ticket = ++photoGeneration;
         loading = true;
         loadFailed = false;
+        pickingPerson = false;
+        pickGen++;
+        pickLoading = false;
+        pickCandidates = java.util.Collections.emptyList();
+        overlayFields = java.util.Collections.emptyList();
+        paintPickFaceBtn();
         setControlsEnabled(false);
         // 先把 ImageView 上的旧图摘掉：新图是后台线程解码的，中间有几百毫秒到几秒空窗，
         // 这期间 View 还挂着已回收的位图，下一帧绘制会抛 "trying to use a recycled bitmap"。
@@ -3334,6 +4608,9 @@ public final class BeautyPage {
         } catch (Throwable ignored) { }
         shownBmp = null;
         prevPlan = null;
+        if (faceOverlay != null) faceOverlay.invalidate();
+        prevMakeupPlans.clear();
+        prevMakeupOwners.clear();
         prevBg = null;
         prevR = prevG = prevB = null;
         facePrev = null;
@@ -3368,18 +4645,35 @@ public final class BeautyPage {
                 FaceFind.Found ff = null;
                 Portrait.Plan plan = null;
                 byte[][] planes = null;
-                Makeup.Plan makeupPlan = null;
+                java.util.ArrayList<Makeup.Plan> makeupPlans = null;
+                java.util.ArrayList<Integer> mkOwners = null;
+                int[] gendersArr = null;
+                com.fish.lumixhdr.BodyPose.Result pose = null;
+                com.fish.lumixhdr.BodySlim.Geo geo = null;
+                float[] person = null;
                 com.fish.lumixhdr.FlashLook.Bg bg = null;
                 String err = null;
                 try {
-                    bmp = decodeUpright(chosen, PREVIEW_SIDE);
+                    bmp = projectSource==null ? decodeUpright(chosen, PREVIEW_SIDE) : projectSource.copy(Bitmap.Config.ARGB_8888,true);
                     if (bmp == null) err = "无法解码这张照片";
                     else {
                         int w = bmp.getWidth(), h = bmp.getHeight();
                         if (w < 32 || h < 32) err = "照片太小";
                         else {
                             ff = FaceFind.find(bmp, a);
-                            if (ff.geom != null) {
+                            if (ff != null && legacyOnly && legacySnap != null) {
+                                // 旧版配方（只处理落点锚点最近的一张脸）：保持原语义
+                                java.util.List<SlimFit.Geom> allG = new java.util.ArrayList<>();
+                                if (ff.geoms != null) for (SlimFit.Geom g : ff.geoms) if (g != null) allG.add(g);
+                                if (allG.isEmpty() && ff.geom != null) allG.add(ff.geom);
+                                int pick = legacySnap.legacyAnchorPick(allG, w, h);
+                                ff.geoms.clear();
+                                if (pick >= 0) {
+                                    SlimFit.Geom keep = allG.get(pick);
+                                    ff.geoms.add(keep); ff.geom = keep; ff.faces = 1;   // detected 保留原值：多人图仍按多人处理
+                                } else { ff.geom = null; ff.faces = 0; }
+                            }
+                            if (ff != null && ff.geom != null) {
                                 int[] px = new int[w * h];
                                 bmp.getPixels(px, 0, w, 0, 0, w, h);
                                 byte[] r = new byte[w * h], g = new byte[w * h], b = new byte[w * h];
@@ -3394,15 +4688,38 @@ public final class BeautyPage {
                                 Portrait.Params pp = beautyParams(new int[P_COUNT]);
                                 pp.beautyOn = true;
                                 pp.total = 100;
-                                Portrait.Face pf = toFace(ff.geom);
+                                Portrait.Face[] pfs = toFaces(ff);
+                                byte[] body = null;
+                                try {
+                                    pose = com.fish.lumixhdr.BodyPose.compute(a, bmp, w, h);
+                                    person = pose != null ? pose.seg : com.fish.lumixhdr.BodySeg.mask(a, bmp, w, h);
+                                    if (person != null) {
+                                        geo = com.fish.lumixhdr.BodySlim.buildGeo(person, w, h);
+                                        body = new byte[w * h];
+                                        for (int k = 0; k < body.length; k++) body[k] = (byte) clamp(Math.round(person[k] * 255f), 0, 255);
+                                    }
+                                } catch (RuntimeException ignored) { }
                                 plan = Portrait.buildPlan(r, g, b, w, h,
-                                        new Portrait.Face[]{pf}, 100, pp, null);
+                                        pfs, 100, pp, null, (ff.faces > 1 || ff.detected > 1) ? null : body);
                                 plan.radMul = PREVIEW_RAD_MUL;
                                 plan.beautyActive = true;
                                 planes = new byte[][]{r, g, b};
-                                // v13.3 化妆：用 478 点在工作分辨率建一次遮罩（切滑杆不重建）
-                                if (ff.geom.lm != null && ff.geom.lm.length >= 478 * 2) {
-                                    makeupPlan = Makeup.build(ff.geom.lm, w, h, ff.geom.fw, ff.geom.fh);
+                                // v13.3 化妆：用每张脸的 478 点在工作分辨率建遮罩（切滑杆不重建）
+                                makeupPlans = new java.util.ArrayList<>();
+                                mkOwners = new java.util.ArrayList<>();
+                                java.util.List<SlimFit.Geom> gsAll = geomsOf(ff);
+                                gendersArr = new int[gsAll.size()];
+                                for (int gi = 0; gi < gsAll.size(); gi++) {
+                                    try { gendersArr[gi] = com.fish.lumixhdr.Gender.guess(bmp, gsAll.get(gi), w, h); }
+                                    catch (Throwable ignored) { gendersArr[gi] = com.fish.lumixhdr.Gender.UNKNOWN; }
+                                }
+                                for (int gi = 0; gi < gsAll.size(); gi++) {
+                                    SlimFit.Geom mg = gsAll.get(gi);
+                                    if (mg.lm == null || mg.lm.length < 478 * 2) continue;
+                                    try {
+                                        Makeup.Plan mp = Makeup.build(mg.lm, w, h, mg.fw, mg.fh);
+                                        if (mp != null) { makeupPlans.add(mp); mkOwners.add(gi); }
+                                    } catch (Throwable ignored) { }
                                 }
                             }
                         }
@@ -3413,13 +4730,19 @@ public final class BeautyPage {
                 final Bitmap fb = bmp;
                 final FaceFind.Found fff = ff;
                 final Portrait.Plan fp = plan;
-                final Makeup.Plan fmp = makeupPlan;
+                final java.util.ArrayList<Makeup.Plan> fmp = makeupPlans;
+                final java.util.ArrayList<Integer> fmkOwners = mkOwners;
+                final int[] fgGenders = gendersArr;
+                final com.fish.lumixhdr.BodyPose.Result readyPose = pose;
+                final com.fish.lumixhdr.BodySlim.Geo readyGeo = geo;
+                final float[] readyPerson = person;
                 final byte[][] fplanes = planes;
                 final com.fish.lumixhdr.FlashLook.Bg fbg = bg;
                 final File fc = chosen;
                 final String ferr = err;
                 ui.post(new Runnable() {
                     @Override public void run() {
+                        if (ticket != photoGeneration || root == null) { if (fb != null) fb.recycle(); return; }
                         loading = false;
                         if (fb == null) {
                             loadFailed = true;
@@ -3437,7 +4760,17 @@ public final class BeautyPage {
                         prevH = fb.getHeight();
                         facePrev = fff;
                         prevPlan = fp;
-                        prevMakeupPlan = fmp;
+                        prevMakeupPlans.clear();
+                        prevMakeupOwners.clear();
+                        if (fmp != null) prevMakeupPlans.addAll(fmp);
+                        if (fmkOwners != null) prevMakeupOwners.addAll(fmkOwners);
+                        faceGenders = fgGenders == null ? new int[0] : fgGenders;
+                        java.util.List<SlimFit.Geom> loadedG = geomsOf(fff);
+                        if (faceEditActive && (selFace < 0 || selFace >= loadedG.size())) {
+                            // 重新载入同一张图后人脸数量/顺序变了：回到统一编辑，避免套错脸
+                            exitFaceEdit(false);
+                        }
+                        if (faceOverlay != null) faceOverlay.invalidate();
                         prevBg = fbg;
                         if (fplanes != null) {
                             prevR = fplanes[0];
@@ -3447,37 +4780,21 @@ public final class BeautyPage {
                             prevR = prevG = prevB = null;
                         }
                         // v19.1：预览分辨率跑一次人物分割，供身体塑形预览用
-                        prevBodyGeo = null;
-                        prevSeg = null;
-                        prevBodyPose = null;
+                        prevBodyGeo = readyGeo;
+                        prevSeg = readyPerson;
+                        prevBodyPose = readyPose;
                         prevDepth = null;
                         prevDepthN = null;
-                        if (fplanes != null) {
-                            try {
-                                // v38：主链路 = 分割 + RTMPose-s 真实骨骼
-                                prevBodyPose = com.fish.lumixhdr.BodyPose.compute(a, fb, prevW, prevH);
-                                if (prevBodyPose != null) {
-                                    prevSeg = prevBodyPose.seg;
-                                    Log.d("LumixBeauty", "预览骨骼：" + prevBodyPose.info);
-                                } else {
-                                    // 兜底：姿态不可用退回纯分割几何
-                                    float[] seg = com.fish.lumixhdr.BodySeg.mask(a, fb, prevW, prevH);
-                                    if (seg != null) {
-                                        prevSeg = seg;
-                                        prevBodyGeo = com.fish.lumixhdr.BodySlim.buildGeo(seg, prevW, prevH);
-                                    }
-                                }
-                            } catch (Throwable bt) {
-                                Log.d("LumixBeauty", "预览分割失败：" + bt);
-                            }
-                        }
                         nameTxt.setText(fc.getName());
-                        // v64：开了「自动保存」就直接输出，不用点完成
-                        maybeAutoSave();
+                        // v64：开了「自动保存」就直接输出，不用点完成（选脸失败 / 无脸不自动保存）
+                        if (fff != null && fff.geom != null) maybeAutoSave();
                         if (fff == null || fff.geom == null) {
                             faceTrusted = false;
                             faceGate = "未检测到人脸";
-                            if (prevBodyGeo != null) {
+                            if (legacyOnly) {
+                                statusTxt.setText("未找到旧版配方选中的人脸 · 可点「恢复全部」切回自动识别");
+                                setControlsEnabled(false);
+                            } else if (prevBodyGeo != null) {
                                 statusTxt.setText("没有识别到可用的人脸（瘦脸跳过）· 身体塑形仍可用");
                                 setControlsEnabled(true);
                             } else {
@@ -3485,11 +4802,35 @@ public final class BeautyPage {
                                 setControlsEnabled(false);
                             }
                         } else {
-                            // 几何合理性闸门：不可信就跳过瘦脸，绝不硬套（用户实机反馈）
-                            faceGate = SlimFit.check(fff.geom, prevW, prevH);
-                            faceTrusted = (faceGate == null);
+                            // 几何合理性闸门逐脸判断：至少有一张可信就开放瘦脸滑杆；其余脸只做皮肤/肤色等不依赖位移场的效果
+                            boolean anyTrusted = false;
+                            boolean allTrusted = true;
+                            String firstGate = null;
+                            for (SlimFit.Geom fg : geomsOf(fff)) {
+                                String gch = SlimFit.check(fg, prevW, prevH);
+                                if (gch == null) anyTrusted = true;
+                                else {
+                                    allTrusted = false;
+                                    if (firstGate == null) firstGate = gch;
+                                }
+                            }
+                            faceTrusted = anyTrusted;
+                            faceGate = anyTrusted ? "" : (firstGate == null ? "人脸框不可信" : firstGate);
                             if (faceTrusted) {
-                                statusTxt.setText("拖动滑杆实时预览 · 双指放大");
+                                int total = Math.max(fff.detected, fff.faces);
+                                StringBuilder st = new StringBuilder();
+                                if (total > 1 || fff.faces > 1) {
+                                    if (st.length() > 0) st.append(" · ");
+                                    st.append("识别 ").append(total).append(" 张");
+                                    if (fff.faces < total) st.append(" · 美化 ").append(fff.faces).append(" 张");
+                                    else st.append(" · 全部美化");
+                                }
+                                if (!allTrusted) {
+                                    if (st.length() > 0) st.append(" · ");
+                                    st.append("部分人脸跳过瘦脸");
+                                }
+                                if (st.length() == 0) st.append("拖动滑杆实时预览 · 双指放大");
+                                statusTxt.setText(st.toString());
                             } else {
                                 statusTxt.setText("这张照片的脸识别不够准，瘦脸先跳过（其他效果正常）");
                                 Log.d("LumixBeauty", "几何闸门拒绝：reason=" + faceGate
@@ -3562,7 +4903,9 @@ public final class BeautyPage {
     // ================= 预览 =================
 
     private void schedulePreview(int delayMs) {
-        userEdited = true;   // 走到这里都是用户 / 预设动作：此后才允许写 KEY_*
+        userEdited = true;   // 走到这里都是用户 / 预设动作
+        // 注意：这里不自动置 globalDirty —— 精修笔迹 / 撤回 / 取消等照片局部操作也会调这里，
+        // 它们不能把批量美颜偏好写成当前页面的值；各全局参数回调自己标脏。
         persistCurrent();
         ui.removeCallbacks(debounce);
         ui.postDelayed(debounce, Math.max(0, delayMs));
@@ -3573,20 +4916,23 @@ public final class BeautyPage {
      *（当前选中的预设 或 用户手动调整后的当前滑杆值，皮肤 + 塑形 + 肤色 + 闪光全套）。
      */
     private void persistCurrent() {
-        if (!userEdited) return;   // 页面刚打开、用户还没动过：不写盘
+        if (projectResult != null) return;
+        if (!userEdited || !globalDirty) return;           // 只有真正改过全局参数才写，打开页面/只调单脸都不写
         try {
             android.content.SharedPreferences sp = a.getSharedPreferences(
                     BeautyAuto.PREF, Activity.MODE_PRIVATE);
             sp.edit()
-                    .putString(BeautyAuto.KEY_VALS, toJson(values).toString())
+                    .putString(BeautyAuto.KEY_VALS, toJson(globalVals()).toString())
                     .putString(BeautyAuto.KEY_FLASH, toJson(flashParams).toString())
-                    .putString(BeautyAuto.KEY_TONE, toJson(toneParams).toString())
-                    .putString(BeautyAuto.KEY_MAKEUP, toJson(makeupParams).toString())
+                    .putString(BeautyAuto.KEY_TONE, toJson(globalTone()).toString())
+                    .putString(BeautyAuto.KEY_MAKEUP, toJson(globalMakeup()).toString())
+                    .putString("studio_light",globalStudioJson(false).toString())
                     .putString("adj_vals", toJson(adjParams).toString())
                     .putString("relight_vals", toJson(relightParams).toString())
                     .putInt(BeautyAuto.KEY_PRESET, selectedPreset)
                     .putBoolean(BeautyAuto.KEY_AUTO, autoEnabled)
                     .apply();
+            globalDirty = false;
         } catch (Throwable ignored) { }
     }
 
@@ -3614,13 +4960,18 @@ public final class BeautyPage {
         }
         if (previewBusy) { previewPending = true; return; }
         previewBusy = true;
-        final int[] vals = values.clone();
+        syncSelectedFace();   // 单脸改动先写进 FaceSet，再按全局参数 + 逐脸 FaceSet 渲染
+        final int ticket = photoGeneration;
+        final int[] vals = globalVals();
+        final int[] mkSnap = globalMakeup();
+        final int[] tnSnap = globalTone();
+        final PortraitStudio recipe = exportStudioSnapshot();
         new Thread(new Runnable() {
             @Override public void run() {
                 Bitmap bmp = null;
                 String err = null;
                 try {
-                    bmp = renderPreview(vals);
+                    bmp = renderPreview(vals, mkSnap, tnSnap, recipe);
                 } catch (Throwable t) {
                     err = String.valueOf(t);
                 }
@@ -3630,7 +4981,8 @@ public final class BeautyPage {
                     @Override public void run() {
                         previewBusy = false;
                         if (root == null) return;
-                        if (fb != null) setPreviewBitmap(fb);
+                        if (ticket != photoGeneration) { if (fb != null) fb.recycle(); }
+                        else if (fb != null) setPreviewBitmap(fb);
                         else if (fe != null) statusTxt.setText("预览失败：" + fe);
                         if (previewPending) {
                             previewPending = false;
@@ -3642,13 +4994,105 @@ public final class BeautyPage {
         }, "BeautyPreview").start();
     }
 
-    private Bitmap renderPreview(int[] vals) {
+    private Bitmap renderPreview(int[] vals, int[] makeupNow, int[] toneNow, PortraitStudio recipe) {
         final int w = prevW, h = prevH;
         final int n = w * h;
         byte[] r = prevR.clone(), g = prevG.clone(), b = prevB.clone();
-        boolean skin = vals[P_SMOOTH] > 0 || vals[P_WHITEN] > 0 || vals[P_EVEN] > 0
-                || vals[P_SPOT] > 0 || vals[P_EYES] > 0 || vals[P_CONTOUR] > 0;
-        if (skin && prevPlan != null) {
+        final java.util.List<SlimFit.Geom> geoms = geomsOf(facePrev);
+        final int nf = geoms.size();
+        final PortraitStudio.FaceSet[] sets = recipe == null ? new PortraitStudio.FaceSet[0]
+                : recipe.resolve(geoms, w, h);
+        boolean perFace = false;
+        for (int fi = 0; fi < sets.length; fi++) if (sets[fi] != null && sets[fi].overrides) { perFace = true; break; }
+        final int[][] fVals = new int[nf][], fMk = new int[nf][], fTn = new int[nf][];
+        final int[] fTex = new int[nf], fFlow = new int[nf];
+        for (int fi = 0; fi < nf; fi++) {
+            PortraitStudio.FaceSet fs = fi < sets.length ? sets[fi] : null;
+            if (fs != null && !fs.overrides) fs = null;   // 仅性别纠正：参数仍跟随全局
+            int[] fv = vals.clone();
+            if (fs != null) {
+                System.arraycopy(fs.vals, 0, fv, 0, Math.min(fs.vals.length, PortraitStudio.FACE_VALS));
+                fMk[fi] = fs.makeup.clone();
+                fTn[fi] = fs.tone.clone();
+                fTex[fi] = fs.texture;
+                fFlow[fi] = fs.flow;
+            } else {
+                fMk[fi] = makeupNow == null ? Makeup.defaults() : makeupNow.clone();
+                fTn[fi] = toneNow == null ? new int[SkinTone.COUNT] : toneNow.clone();
+                fTex[fi] = recipe == null ? 0 : recipe.settings[PortraitStudio.TEXTURE];
+                fFlow[fi] = recipe == null ? 0 : recipe.settings[PortraitStudio.FLOW];
+            }
+            fVals[fi] = fv;
+        }
+        boolean skin = false;
+        for (int fi = 0; fi < nf; fi++) {
+            int[] fv = fVals[fi];
+            if (fv[P_SMOOTH] > 0 || fv[P_WHITEN] > 0 || fv[P_EVEN] > 0
+                    || fv[P_SPOT] > 0 || fv[P_EYES] > 0 || fv[P_CONTOUR] > 0) { skin = true; break; }
+        }
+        if (perFace && prevPlan != null) {
+            // 逐脸独立设置：按每张脸自己的参数与 ROI 区域处理（与导出引擎同一套算法）
+            for (int fi = 0; fi < nf; fi++) {
+                int[] fv = fVals[fi];
+                boolean fskin = fv[P_SMOOTH] > 0 || fv[P_WHITEN] > 0 || fv[P_EVEN] > 0
+                        || fv[P_SPOT] > 0 || fv[P_EYES] > 0 || fv[P_CONTOUR] > 0;
+                if (!fskin) continue;
+                SlimFit.Geom fg = geoms.get(fi);
+                int ed = Math.round(fg.ed);
+                int ccx = Math.round(fg.cx), ccy = Math.round(fg.cy + 0.22f * ed);
+                int rx = Math.round(ed * 1.12f * 1.45f) + 6, ry = Math.round(ed * 1.42f * 1.45f) + 6;
+                int rx0 = clamp(ccx - rx, 0, w), rx1 = clamp(ccx + rx, 0, w);
+                int ry0 = clamp(ccy - ry, 0, h), ry1 = clamp(ccy + ry, 0, h);
+                int rw = rx1 - rx0, rh = ry1 - ry0;
+                if (rw <= 8 || rh <= 8) continue;
+                byte[] mask = cropMask(prevPlan.mask, w, h, rx0, ry0, rw, rh);
+                if (mask == null) continue;
+                BeautyEngine.restrictToFaceOwner(mask, rw, rh, rx0, ry0, w, h, w, h, geoms, fi);
+                byte[] prot = cropMask(prevPlan.protect, w, h, rx0, ry0, rw, rh);
+                if (prot != null) BeautyEngine.restrictToFaceOwner(prot, rw, rh, rx0, ry0, w, h, w, h, geoms, fi);
+                byte[] eye = null, core = null, coreR = null, bridge = null, cheek = null;
+                if (fv[P_EYES] > 0 && prevPlan.eye != null) {
+                    eye = cropMask(prevPlan.eye, w, h, rx0, ry0, rw, rh);
+                    if (eye != null) BeautyEngine.restrictToFaceOwner(eye, rw, rh, rx0, ry0, w, h, w, h, geoms, fi);
+                }
+                if (fv[P_CONTOUR] > 0 && prevPlan.core != null) {
+                    core = cropMask(prevPlan.core, w, h, rx0, ry0, rw, rh);
+                    coreR = cropMask(prevPlan.coreR, w, h, rx0, ry0, rw, rh);
+                    if (core != null) BeautyEngine.restrictToFaceOwner(core, rw, rh, rx0, ry0, w, h, w, h, geoms, fi);
+                    if (coreR != null) BeautyEngine.restrictToFaceOwner(coreR, rw, rh, rx0, ry0, w, h, w, h, geoms, fi);
+                    if (prevPlan.bridge != null) {
+                        bridge = cropMask(prevPlan.bridge, w, h, rx0, ry0, rw, rh);
+                        cheek = cropMask(prevPlan.cheek, w, h, rx0, ry0, rw, rh);
+                        if (bridge != null) BeautyEngine.restrictToFaceOwner(bridge, rw, rh, rx0, ry0, w, h, w, h, geoms, fi);
+                        if (cheek != null) BeautyEngine.restrictToFaceOwner(cheek, rw, rh, rx0, ry0, w, h, w, h, geoms, fi);
+                    }
+                }
+                Portrait.Plan rplan = new Portrait.Plan();
+                rplan.w = rw; rplan.h = rh; rplan.faceW = fg.fw;
+                Portrait.Params pp = BeautyEngine.portraitParams(fv);
+                pp.beautyOn = true; pp.total = 100;
+                rplan.p = pp;
+                rplan.mask = mask; rplan.protect = prot; rplan.eye = eye;
+                rplan.core = core; rplan.coreR = coreR; rplan.bridge = bridge; rplan.cheek = cheek;
+                rplan.textureKeep = fTex[fi];
+                rplan.beautyActive = true;
+                rplan.radMul = BeautyEngine.radMulFor(fv, Math.max(w, h));
+                byte[] rr = new byte[rw * rh], gg = new byte[rw * rh], bb = new byte[rw * rh];
+                for (int y = 0; y < rh; y++) {
+                    int srcOff = (ry0 + y) * w + rx0, dstOff = y * rw;
+                    System.arraycopy(r, srcOff, rr, dstOff, rw);
+                    System.arraycopy(g, srcOff, gg, dstOff, rw);
+                    System.arraycopy(b, srcOff, bb, dstOff, rw);
+                }
+                rplan.applyBeauty(rr, gg, bb, rw, rh);
+                for (int y = 0; y < rh; y++) {
+                    int dstOff = (ry0 + y) * w + rx0, srcOff = y * rw;
+                    System.arraycopy(rr, srcOff, r, dstOff, rw);
+                    System.arraycopy(gg, srcOff, g, dstOff, rw);
+                    System.arraycopy(bb, srcOff, b, dstOff, rw);
+                }
+            }
+        } else if (skin && prevPlan != null) {
             Portrait.Params pp = prevPlan.p;
             pp.beautyOn = true;
             pp.total = 100;
@@ -3659,6 +5103,7 @@ public final class BeautyPage {
             pp.v[Portrait.PARAM_EYES] = vals[P_EYES];
             pp.v[Portrait.PARAM_CONTOUR] = vals[P_CONTOUR];
             prevPlan.radMul = BeautyEngine.radMulFor(vals, Math.max(w, h));
+            prevPlan.textureKeep=recipe.settings[PortraitStudio.TEXTURE];
             prevPlan.applyBeauty(r, g, b, w, h);
         }
         // v84：AI 祛痘预览 —— 与导出同一条 SpotInpaint 链路（皮肤之后、化妆之前）。
@@ -3696,19 +5141,51 @@ public final class BeautyPage {
             }
         }
         // v13.3 化妆：LAB 色度合成（放在皮肤之后、肤色/闪光之前，避免被磨平）
-        if (prevMakeupPlan != null && Makeup.isOn(makeupParams)) {
-            try {
-                Makeup.apply(r, g, b, w, h, prevMakeupPlan, makeupParams.clone());
-            } catch (Throwable ignored) { }
+        if (!prevMakeupPlans.isEmpty()) {
+            for (int mi = 0; mi < prevMakeupPlans.size(); mi++) {
+                Makeup.Plan mp = prevMakeupPlans.get(mi);
+                int fi = mi < prevMakeupOwners.size() ? prevMakeupOwners.get(mi) : 0;
+                int[] mk = perFace && fi < nf ? fMk[fi] : makeupNow;
+                if (mk == null || !Makeup.isOn(mk)) continue;
+                try {
+                    Makeup.apply(r, g, b, w, h, mp, mk.clone());
+                } catch (Throwable ignored) { }
+            }
         }
         int[] px = new int[n];
         for (int i = 0; i < n; i++) {
             px[i] = 0xFF000000 | ((r[i] & 0xFF) << 16) | ((g[i] & 0xFF) << 8) | (b[i] & 0xFF);
         }
-        // 肤色（色彩空间变换）
-        if (!com.fish.lumixhdr.SkinTone.isOff(toneParams)) {
+        // 肤色（色彩空间变换）：有独立脸设置时按脸/参数分组，无则整图一趟（与原逻辑一致）
+        if (perFace && prevPlan != null && prevPlan.mask != null && !geoms.isEmpty()) {
+            java.util.LinkedHashMap<String, java.util.List<Integer>> toneGroups = new java.util.LinkedHashMap<>();
+            for (int fi = 0; fi < nf; fi++) {
+                int[] tp = fTn[fi];
+                if (tp == null || com.fish.lumixhdr.SkinTone.isOff(tp)) continue;
+                String key = java.util.Arrays.toString(tp);
+                java.util.List<Integer> ids = toneGroups.get(key);
+                if (ids == null) { ids = new java.util.ArrayList<Integer>(); toneGroups.put(key, ids); }
+                ids.add(fi);
+            }
+            for (java.util.Map.Entry<String, java.util.List<Integer>> en : toneGroups.entrySet()) {
+                java.util.List<Integer> ids = en.getValue();
+                int[] tp = fTn[ids.get(0)].clone();
+                byte[][] masks = new byte[ids.size()][];
+                int[] mx = new int[ids.size()], my = new int[ids.size()];
+                int[] mws = new int[ids.size()], mhs = new int[ids.size()];
+                for (int q = 0; q < ids.size(); q++) {
+                    int fi = ids.get(q);
+                    byte[] fm = prevPlan.mask.clone();
+                    BeautyEngine.restrictToFaceOwner(fm, w, h, 0, 0, w, h, w, h, geoms, fi);
+                    masks[q] = fm; mx[q] = 0; my[q] = 0; mws[q] = w; mhs[q] = h;
+                }
+                int[] tmp = new int[n];
+                com.fish.lumixhdr.SkinTone.applyMaskedMulti(px, tmp, w, h, 0, tp, masks, mx, my, mws, mhs);
+                px = tmp;
+            }
+        } else if (!com.fish.lumixhdr.SkinTone.isOff(toneNow) && prevPlan != null && prevPlan.mask != null) {
             int[] tp = new int[n];
-            com.fish.lumixhdr.SkinTone.apply(px, tp, w, h, toneParams.clone());
+            com.fish.lumixhdr.SkinTone.applyMasked(px, tp, w, h, 0, toneNow.clone(), prevPlan.mask, 0, 0, w, h);
             px = tp;
         }
         // 闪光（线性域，整图）：v12 用 exp(-(d/r)^2) + 大半径高斯的平滑增益场
@@ -3804,10 +5281,28 @@ public final class BeautyPage {
                 Log.d("LumixBeauty", "预览光影失败：" + rt);
             }
         }
-        SlimFit.Field field = faceTrusted ? SlimFit.build(facePrev.geom, w, h,
-                vals[P_CHEEK], vals[P_JAW], vals[P_CHIN], vals[P_EYEBIG],
-                vals[P_NOSETHIN], vals[P_SMILE]) : null;
-        if (field != null) {
+        final java.util.ArrayList<SlimFit.Field> shapeFields = new java.util.ArrayList<>();
+        for (int fi = 0; fi < nf; fi++) {
+            SlimFit.Geom fg = geoms.get(fi);
+            if (SlimFit.check(fg, w, h) != null) continue;
+            int[] fv = fVals[fi];
+            int flowStrength = fFlow[fi];
+            SlimFit.Field field = SlimFit.build(fg, w, h,
+                    fv[P_CHEEK], fv[P_JAW], fv[P_CHIN], fv[P_EYEBIG],
+                    fv[P_NOSETHIN], fv[P_SMILE]);
+            if (field != null) shapeFields.add(field);
+            if (flowStrength > 0 && fg.lm != null && fg.lm.length >= 956) {
+                SlimFit.Field flowField = SlimFit.buildFlow(fg, w, h, flowStrength);
+                if (flowField != null) shapeFields.add(flowField);
+            }
+        }
+        overlayFields = shapeFields;
+        if (faceOverlay != null) {
+            ui.post(new Runnable() { @Override public void run() {
+                if (faceOverlay != null) faceOverlay.invalidate();
+            }});
+        }
+        for (SlimFit.Field field : shapeFields) {
             int[] out = new int[n];
             SlimFit.warpArray(px, w, h, field, out);
             px = out;
@@ -3844,6 +5339,7 @@ public final class BeautyPage {
         }
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         bmp.setPixels(px, 0, w, 0, 0, w, h);
+        recipe.apply(a,bmp,prevOrigBmp,prevSeg,w,h,facePrev==null?null:facePrev.geom,recipe.needsHeal() && (spotAiOn || SpotInpaint.available(a)));
         return bmp;
     }
 
@@ -3856,6 +5352,10 @@ public final class BeautyPage {
             try { previewHistogram.updateFrom(bmp); } catch (Throwable ignored) { }
         }
         if (splitOn) applySplitLayout();
+        if (studioWin != null && studioIv != null && bmp != null && !bmp.isRecycled()) {
+            studioIv.setImageBitmap(bmp);
+            applyStudioTransform();
+        }
         if (shownBmp != null && shownBmp != bmp && shownBmp != prevOrigBmp && !shownBmp.isRecycled()) {
             try { shownBmp.recycle(); } catch (Throwable ignored) { }
         }
@@ -3883,7 +5383,15 @@ public final class BeautyPage {
         }
     }
 
+    private boolean hasFace478() {
+        for (SlimFit.Geom g : geomsOf(facePrev)) {
+            if (g.lm != null && g.lm.length >= 956) return true;
+        }
+        return false;
+    }
+
     private void setControlsEnabled(boolean on) {
+        controlsOn = on;
         try {
             for (int i = 0; i < P_COUNT; i++) {
                 if (bars[i] != null) {
@@ -3899,6 +5407,29 @@ public final class BeautyPage {
                 bars[i].setMuted(!en);
             }
             }
+            // 纹理保留 / 精修笔 / 布光预设 / 人物与环境滑杆：都依赖人脸遮罩
+            boolean faceOk = on && prevPlan != null;
+            for (int i = 0; i < faceSliders.size(); i++) {
+                Ui.Slider sl = faceSliders.get(i);
+                if (sl != null) sl.setMuted(!faceOk);
+            }
+            for (int i = 0; i < faceViews.size(); i++) {
+                View fv = faceViews.get(i);
+                if (fv != null) {
+                    setViewEnabledDeep(fv, faceOk);
+                    fv.setAlpha(faceOk ? 1f : 0.45f);
+                }
+            }
+            if (flowSlider != null) {
+                boolean canFlow = faceOk && hasFace478();
+                flowSlider.setMuted(!canFlow);
+            }
+            if (restoreAllChip != null) {
+                boolean canRestore = !loading && !saving && srcFile != null
+                        && (on || faceEditActive || !studio.faceSets.isEmpty() || studio.legacyOnly());
+                restoreAllChip.setEnabled(canRestore);
+                restoreAllChip.setAlpha(canRestore ? 1f : 0.45f);
+            }
             if (doneBtn != null) {
                 doneBtn.setEnabled(on);
                 doneBtn.setAlpha(on ? 1f : 0.45f);
@@ -3911,10 +5442,21 @@ public final class BeautyPage {
         } catch (Throwable ignored) { }
     }
 
+    /** 控件组整组启用/禁用：分段按钮、光位板等容器必须把子控件一起关掉。 */
+    private static void setViewEnabledDeep(View v, boolean enabled) {
+        if (v == null) return;
+        v.setEnabled(enabled);
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) setViewEnabledDeep(g.getChildAt(i), enabled);
+        }
+    }
+
     // ================= 完成：全分辨率应用 + 另存 =================
 
     private void doSave() {
         if (saving || loading) return;
+        if(projectResult!=null){commitProject();return;}
         final boolean wasAuto = autoSaving;
         autoSaving = false;
         if (srcFile == null || !srcFile.isFile()) {
@@ -3930,33 +5472,35 @@ public final class BeautyPage {
                 return;
             }
         }
+        syncSelectedFace();
         saving = true;
         setControlsEnabled(false);
         if (doneBtn != null) doneBtn.setText("处理中…");
         statusTxt.setText("正在全分辨率应用并另存…");
-        final int[] vals = values.clone();
+        final int[] vals = globalVals();
         final int[] fl = flashParams.clone();
-        final int[] toneNow = toneParams.clone();
+        final int[] toneNow = globalTone();
+        final int[] makeupNow = globalMakeup();
         final int[] adjNow = adjParams.clone();
         final int[] rlNow = relightParams.clone();   // v83：光影参数走引擎的 pending 通道
         // v84：AI 祛痘走引擎自己的 pending 通道；开关关 / 强度 0 时传 null，引擎完全不走 AI
         final int[] spotNow = (spotAiOn && spotStrength > 0)
                 ? new int[]{1, spotStrength, 0} : null;
         final File src = srcFile;
+        final PortraitStudio session = exportStudioSnapshot();
+        // 自动/批量路径才按男女程度缩放；手动保存保持用户看到的效果
+        final int[] genderPctNow = wasAuto ? BeautyAuto.getGenderPct(a) : null;
         new Thread(new Runnable() {
             @Override public void run() {
-                BeautyEngine.pendingAdjust = adjNow;
-                BeautyEngine.pendingRelight = rlNow;
-                BeautyEngine.pendingSpot = spotNow;
-                final BeautyEngine.Result rr = BeautyEngine.applyFull(a, src, vals, fl, toneNow, "-美化");
-                BeautyEngine.pendingAdjust = null;
-                BeautyEngine.pendingRelight = null;
-                BeautyEngine.pendingSpot = null;
+                BeautyEngine.Extras ex = new BeautyEngine.Extras(adjNow, rlNow, spotNow, session);
+                ex.genderPct = genderPctNow;
+                final BeautyEngine.Result rr = BeautyEngine.applyFull(a, src, vals, fl, toneNow, makeupNow,
+                        "-美化", ex);
                 ui.post(new Runnable() {
                     @Override public void run() {
                         saving = false;
                         setControlsEnabled(true);
-                        if (doneBtn != null) doneBtn.setText("保存");
+                        if (doneBtn != null) doneBtn.setText(projectResult==null?"保存":"应用到图层");
                         if (statusTxt != null) statusTxt.setText(rr.message);
                         snack(rr.message.replace('\n', ' '));
                         // 只有真正产出了 -美化.jpg 才提供「删原图」入口（用户要求：前提是触发了美颜）
@@ -3971,7 +5515,7 @@ public final class BeautyPage {
                                                 + ":" + src.length(), "1").apply();
                             } catch (Throwable ignored) { }
                         }
-                        if (!wasAuto) askDeleteOriginal(src);
+                        if (!wasAuto && rr.completeEffects && (!rr.spotRequested || rr.spotApplied)) askDeleteOriginal(src);
                         }
                     }
                 });
@@ -4368,6 +5912,33 @@ public final class BeautyPage {
 
     private static Portrait.Params beautyParams(int[] vals) {
         return BeautyEngine.portraitParams(vals);
+    }
+
+    /** 从整图遮罩（w×h）裁出一块 ROI 蒙版；源为空返回 null。 */
+    private static byte[] cropMask(byte[] src, int sw, int sh, int x0, int y0, int cw, int ch) {
+        if (src == null || cw <= 0 || ch <= 0 || x0 < 0 || y0 < 0 || x0 + cw > sw || y0 + ch > sh) return null;
+        if (src.length < sw * sh) return null;
+        byte[] out = new byte[cw * ch];
+        for (int y = 0; y < ch; y++) {
+            System.arraycopy(src, (y0 + y) * sw + x0, out, y * cw, cw);
+        }
+        return out;
+    }
+
+    private static java.util.List<SlimFit.Geom> geomsOf(FaceFind.Found ff) {
+        java.util.ArrayList<SlimFit.Geom> out = new java.util.ArrayList<>();
+        if (ff == null) return out;
+        if (ff.geoms != null) for (SlimFit.Geom g : ff.geoms) if (g != null) out.add(g);
+        if (out.isEmpty() && ff.geom != null) out.add(ff.geom);
+        return out;
+    }
+
+    private static Portrait.Face[] toFaces(FaceFind.Found ff) {
+        java.util.List<SlimFit.Geom> gs = geomsOf(ff);
+        if (gs.isEmpty()) return new Portrait.Face[0];
+        Portrait.Face[] out = new Portrait.Face[gs.size()];
+        for (int i = 0; i < out.length; i++) out[i] = toFace(gs.get(i));
+        return out;
     }
 
     private static Portrait.Face toFace(SlimFit.Geom g) {

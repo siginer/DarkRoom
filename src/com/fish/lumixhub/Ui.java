@@ -41,6 +41,8 @@ public final class Ui {
     public static final int S1 = 4, S2 = 8, S3 = 12, S4 = 16, S5 = 20, S6 = 24, S7 = 32;
     /** 圆角刻度（dp）。 */
     public static final int R_S = 8, R_M = 12, R_L = 16, R_XL = 24;
+    /** 按钮 / 标签统一小圆角（专业工作台不再用胶囊圆角）。 */
+    public static final int R_BTN = 4, R_CHIP = 4;
     /** 最小可点击尺寸（dp）。 */
     public static final int TOUCH = 44;
 
@@ -373,9 +375,10 @@ public final class Ui {
                     new LinearLayout.LayoutParams(dp(view.getContext(), 44), dp(view.getContext(), 44)));
         }
         /** 右侧加一个文字动作。 */
-        public void addText(String s, View.OnClickListener l) {
-            actions.addView(textAction(view.getContext(), s, l),
-                    new LinearLayout.LayoutParams(-2, dp(view.getContext(), 44)));
+        public TextView addText(String s, View.OnClickListener l) {
+            TextView t = textAction(view.getContext(), s, l);
+            actions.addView(t, new LinearLayout.LayoutParams(-2, dp(view.getContext(), 44)));
+            return t;
         }
     }
 
@@ -385,7 +388,7 @@ public final class Ui {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(M3.BG);
         int inset = M3.statusBarInset(a);
-        bar.setPadding(dp(a, 4), inset, dp(a, 8), 0);
+        bar.setPadding(dp(a, 4), inset, dp(a, 12), 0);
         bar.setMinimumHeight(inset + dp(a, 56));
 
         if (back != null) {
@@ -402,6 +405,7 @@ public final class Ui {
         bar.addView(t, tlp);
 
         LinearLayout actions = hbox(a);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
         bar.addView(actions, new LinearLayout.LayoutParams(-2, dp(a, 48)));
         return new AppBar(bar, actions, t);
     }
@@ -678,7 +682,7 @@ public final class Ui {
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(c, S3), 0, dp(c, S3), 0);
         t.setBackground(new RippleDrawable(ColorStateList.valueOf(M3.stateLayer(M3.ON_SURFACE)),
-                null, fill(c, 0xFFFFFFFF, 12, 0)));
+                null, fill(c, 0xFFFFFFFF, R_BTN, 0)));
         t.setClickable(true);
         t.setFocusable(true);
         if (l != null) t.setOnClickListener(l);
@@ -794,7 +798,7 @@ public final class Ui {
         }
         t.setTextColor(textColor);
         t.setBackground(new RippleDrawable(ColorStateList.valueOf(ripple),
-                fill(c, fillColor, R_M, stroke), fill(c, 0xFFFFFFFF, R_M, 0)));
+                fill(c, fillColor, R_BTN, stroke), fill(c, 0xFFFFFFFF, R_BTN, 0)));
         t.setClickable(true);
         t.setFocusable(true);
         if (l != null) t.setOnClickListener(l);
@@ -837,7 +841,7 @@ public final class Ui {
         public void setOn(boolean on) {
             setTextColor(on ? M3.ON_SURFACE : M3.ON_SURFACE_VARIANT);
             setTypeface(Typeface.create("sans-serif", on ? Typeface.BOLD : Typeface.NORMAL));
-            setBackground(fill(getContext(), on ? M3.PRIMARY_CONTAINER : 0x00000000, 20, M3.OUTLINE));
+            setBackground(fill(getContext(), on ? M3.PRIMARY_CONTAINER : 0x00000000, R_CHIP, M3.OUTLINE));
         }
         public boolean isOn() { return getCurrentTextColor() == M3.ON_SURFACE; }
     }
@@ -916,8 +920,8 @@ public final class Ui {
             this.sel = Math.max(0, Math.min(labels.length - 1, selected));
             view = new LinearLayout(c);
             view.setOrientation(LinearLayout.HORIZONTAL);
-            view.setBackground(fill(c, M3.SURFACE_CONTAINER, R_M, M3.OUTLINE_VARIANT));
-            int p = dp(c, 3);
+            view.setBackground(fill(c, M3.SURFACE_CONTAINER, R_BTN, M3.OUTLINE_VARIANT));
+            int p = dp(c, 2);
             view.setPadding(p, p, p, p);
             items = new TextView[labels.length];
             for (int i = 0; i < labels.length; i++) {
@@ -948,7 +952,7 @@ public final class Ui {
                 items[i].setTextColor(on ? M3.ON_SURFACE : M3.ON_SURFACE_VARIANT);
                 items[i].setTypeface(Typeface.create("sans-serif", on ? Typeface.BOLD : Typeface.NORMAL));
                 items[i].setBackground(on
-                        ? fill(view.getContext(), M3.SURFACE_CONTAINER_HIGHEST, R_S, 0)
+                        ? fill(view.getContext(), M3.SURFACE_CONTAINER_HIGHEST, R_BTN, 0)
                         : null);
             }
         }
@@ -978,6 +982,14 @@ public final class Ui {
         private boolean signed;
         private int value;
         private OnSlider cb;
+        private Runnable settled;
+        private boolean tracking;
+        private final Runnable finish = () -> { if (settled != null) settled.run(); };
+        public void onSettled(Runnable action) { settled = action; }
+        private void settleSoon() {
+            if (settled == null || tracking) return;
+            view.removeCallbacks(finish); view.postDelayed(finish, 180);
+        }
         /** 长按步进：stepDir 为 0 时停。 */
         private final Runnable stepper;
         private int stepDir;
@@ -1023,10 +1035,10 @@ public final class Ui {
                     if (v == Slider.this.value) return;
                     Slider.this.value = v;
                     val.setText(show(v));
-                    if (fromUser && Slider.this.cb != null) Slider.this.cb.onChanged(v, true);
+                    if (fromUser && Slider.this.cb != null) { Slider.this.cb.onChanged(v, true); settleSoon(); }
                 }
-                @Override public void onStartTrackingTouch(SeekBar s) { }
-                @Override public void onStopTrackingTouch(SeekBar s) { }
+                @Override public void onStartTrackingTouch(SeekBar s) { tracking = true; view.removeCallbacks(finish); }
+                @Override public void onStopTrackingTouch(SeekBar s) { tracking = false; finish.run(); }
             });
             // 手势挂在 OnTouchListener 上但返回 false：SeekBar 自己的拖动照常工作。
             final android.view.GestureDetector gd = new android.view.GestureDetector(c,
@@ -1073,6 +1085,7 @@ public final class Ui {
             bar.setProgress(pos(nv));
             val.setText(show(nv));
             if (cb != null) cb.onChanged(nv, true);
+            settleSoon();
         }
 
         /** 双击滑杆：回到出厂默认档（0 在量程内就回 0）。 */
@@ -1082,6 +1095,7 @@ public final class Ui {
             bar.setProgress(pos(def));
             val.setText(show(def));
             if (cb != null) cb.onChanged(def, true);
+            settleSoon();
         }
 
         private int clamp(int v) { return v < min ? min : (v > max ? max : v); }

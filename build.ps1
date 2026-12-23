@@ -32,8 +32,8 @@ $HERE = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $HERE
 
 $APP_NAME = 'darkroom'
-$VER_CODE = '64'
-$VER_NAME = '0.5.64'
+$VER_CODE = '65'
+$VER_NAME = '0.5.65'
 
 function Fail($msg) { Write-Host ('[!] ' + $msg) -ForegroundColor Red; exit 1 }
 function Say($msg)  { Write-Host ''; Write-Host ('== ' + $msg + ' ==') -ForegroundColor Cyan }
@@ -46,6 +46,11 @@ $jdkCandidates = @()
 if ($env:JAVA_HOME) { $jdkCandidates += $env:JAVA_HOME }
 $jdkCandidates += 'C:\Program Files\Android\Android Studio\jbr'
 $jdkCandidates += (Get-ChildItem 'C:\Program Files\Java' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+$localTools = Join-Path (Split-Path -Parent (Split-Path -Parent $HERE)) '_toolchain'
+if (Test-Path $localTools) {
+  $portable = Get-ChildItem -LiteralPath $localTools -Directory -Filter 'jdk-17*' -Recurse -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'bin\javac.exe') } | Select-Object -First 1
+  if ($portable) { $jdkCandidates += $portable.FullName }
+}
 
 $JH = $null
 foreach ($d in $jdkCandidates) {
@@ -60,6 +65,7 @@ $sdkCandidates = @()
 if ($env:ANDROID_HOME) { $sdkCandidates += $env:ANDROID_HOME }
 if ($env:ANDROID_SDK_ROOT) { $sdkCandidates += $env:ANDROID_SDK_ROOT }
 $sdkCandidates += (Join-Path $env:LOCALAPPDATA 'Android\Sdk')
+$sdkCandidates += 'E:\android-sdk'
 
 $SDK = $null
 foreach ($d in $sdkCandidates) {
@@ -128,7 +134,7 @@ $ZXINGJAR = Join-Path $HERE 'libs\zxing-core.jar'
 $CP = @($AJAR)
 if (Test-Path $ZXINGJAR) { $CP += $ZXINGJAR }
 $CPSTR = $CP -join ';'
-& $JAVAC -nowarn -source 8 -target 8 -encoding UTF-8 -bootclasspath $AJAR -classpath $CPSTR -d build/classes @SRCS > build/javac.log 2>&1
+& $JAVAC -nowarn -source 8 -target 8 -encoding UTF-8 -classpath $CPSTR -d build/classes @SRCS > build/javac.log 2>&1
 if ($LASTEXITCODE -ne 0) { ShowLog build/javac.log 80; Fail 'javac failed' }
 $nclass = (Get-ChildItem -Recurse -Filter *.class build/classes | Measure-Object).Count
 if ($nclass -eq 0) { Fail 'javac produced no class' }

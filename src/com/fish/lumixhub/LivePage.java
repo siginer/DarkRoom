@@ -1134,7 +1134,8 @@ public final class LivePage {
         items[0] = "关闭本机 LUT";
         icons[0] = M3Icon.CLOSE;
         for (int i = 0; i < cubes.size(); i++) {
-            items[i + 1] = cubes.get(i).getName();
+            String tag = LutMeta.brief(a, cubes.get(i).getName());
+            items[i + 1] = cubes.get(i).getName() + (tag.isEmpty() ? "" : " · " + tag);
             icons[i + 1] = M3Icon.LAYERS;
         }
         UiDialog.sheet(a, "本机 LUT 还原", items, icons, new UiDialog.OnPick() {

@@ -237,6 +237,9 @@ public final class WifiPage {
     /** 当前 drain 是否由自动传输调度触发（只有自动链路才在传完后触发自动 HDR / 自动美颜）。 */
     private volatile boolean autoBatchOrigin;
     private static final long AUTO_COOLDOWN_MS = 30000L;
+    /** 相机忙/拒绝后的连续中止次数：退避 4s 起步，最多连续自动重试 3 次。 */
+    private int autoAbortStreak;
+    private static final int AUTO_ABORT_RETRY_MAX = 3;
     /** 自动传输开关行；null = 页面还没建好。 */
     private Ui.SwitchRow autoSwitchRow;
     /** 程序改自动传输开关时别再回调监听器，否则会自己触发自己。 */
@@ -247,7 +250,6 @@ public final class WifiPage {
     private WifiPage(Activity act) {
         this.a = act;
         auto = AppSettings.autoTransfer();
-        applyAutoPostDefaultsOnce();
         this.root = new FrameLayout(act);
         this.root.setBackgroundColor(M3.BG);
         // 页面根必须自己接住触摸，否则点在空白处会穿透到下层页面
@@ -458,7 +460,7 @@ public final class WifiPage {
         // 原先进度条只长在本页 root 里，一离开这一页就整块消失 ——「看不到进度条」就是这么来的。
 
         cm = (ConnectivityManager) a.getSystemService(Context.CONNECTIVITY_SERVICE);
-        log(M3.BRAND + " 0.5.64 · 拍摄与手动传输 · 页面实例 #" + inst);
+        log(M3.BRAND + " 0.5.65 · 拍摄与手动传输 · 页面实例 #" + inst);
         log("目标 " + LumixCam.DEFAULT_IP + " · 相机握手");
         if (!hasAllFiles()) log("[注意] 未授予「所有文件访问」，下载可能写不进 Pictures/LumixHub");
 
@@ -2629,9 +2631,9 @@ public final class WifiPage {
                 //   把相机越打越死的（20 项 × 3 次连轰 6 分钟）。直接放弃这一轮，
                 //   等下一次快门事件或用户手动同步再试。
                 autoRoundAborted = true;
-                log("放弃本轮传输：相机没能进入回放态，继续请求只会把它打得更死");
-                autoStatus("相机没能切到回放态 · 本轮跳过（冷却 30 秒后再自动重试）");
-                finishTransfer("跳过：相机未进入回放态");
+                log("本轮暂缓传输：相机还没进入回放态，稍后自动重试");
+                autoStatus("相机还没准备好 · 稍后自动重试");
+                finishTransfer("暂缓：相机未进入回放态");
             } else {
             inBatch = true;
             batchTotal = pending.size();
@@ -2666,9 +2668,17 @@ public final class WifiPage {
                     //   相机从 err_busy 被钉死在 err_critical，直到断电重启才恢复。
                     //   一旦看到这两个码就立刻停掉整轮，一张都别再试。
                     if (msg.contains("err_critical") || msg.contains("err_busy")) {
-                        cameraRejected = true;
                         rejectedThis = true;
                         autoRoundAborted = true;
+                        if (!cameraRejected) {
+                            cameraRejected = true;
+                            // 整体拒绝后先尝试把操作权交还机身（清掉「远程控制残留」），
+                            // 下一轮退避重试通常能自己恢复，不必让用户重启相机。
+                            try {
+                                boolean rel = cam.releaseRemote();
+                                log("相机拒绝服务 → 已尝试交还机身优先=" + rel + "（稍后自动重试）");
+                            } catch (Throwable ignored) { }
+                        }
                     }
                 }
                 // ★ 关键：只有成功才进 seen。旧代码无论成败都 add，导致失败的照片被永久
@@ -2680,7 +2690,7 @@ public final class WifiPage {
                     //    否则相机被锁死期间来 3 次快门事件，这张照片就被判「反复失败」拉进 seen，
                     //    之后即便把相机重启救活，它也永远传不下来了 —— 照片凭空消失。
                     //    这不是这张照片的问题，账不能记在它头上。
-                    log("相机整体拒绝，不计入 " + f.name + " 的失败次数（重启相机后仍会重试）");
+                    log("相机整体拒绝，不计入 " + f.name + " 的失败次数（稍后仍会重试）");
                 } else {
                     int fails = transferLedger.recordFailure(f.id);
                     autoBatchFailed = true;
@@ -2691,15 +2701,15 @@ public final class WifiPage {
                 if (cameraRejected) {
                     log("相机已进入整体拒绝（err_critical/err_busy）→ 中止本轮，剩余 "
                             + (pending.size() - batchIndex) + " 张留到下次");
-                    autoStatus("相机拒绝服务 · 本轮中止，剩 " + (pending.size() - batchIndex)
-                            + " 张留到下次（建议重启相机）");
+                    autoStatus("相机忙 · 剩 " + (pending.size() - batchIndex)
+                            + " 张稍后自动重试");
                     break;
                 }
             }
             batchIndex = batchTotal;
             // 中止和正常完成要分开说，否则「中止」也显示"完成 0/N 张"会让人以为流程跑完了
             if (cameraRejected) {
-                finishTransfer("本轮中止：相机拒绝服务，已传 " + n + " 张");
+                finishTransfer("本轮暂停：相机忙，已传 " + n + " 张");
             } else {
                 finishTransfer("自动传输完成：" + n + " / " + pending.size() + " 张");
             }
@@ -2852,22 +2862,6 @@ public final class WifiPage {
         }
     }
 
-    /**
-     * 本版本首次启动：把「自动 HDR 合成」「自动美颜」默认打开一次
-     * （它们分别与 HDR 页「自动合成」、人像页「批量自动美颜」共用同一个开关；
-     *  之后用户在那两页或本页把开关关掉，都不会被再次强行打开）。
-     */
-    private void applyAutoPostDefaultsOnce() {
-        try {
-            android.content.SharedPreferences flag =
-                    a.getSharedPreferences("darkroom_auto_post", Activity.MODE_PRIVATE);
-            if (flag.getBoolean("defaults_v1", false)) return;
-            flag.edit().putBoolean("defaults_v1", true).apply();
-            com.fish.lumixhdr.HdrBoot.setAutoMerge(a, true);
-            com.fish.lumixhdr.BeautyAuto.setEnabled(a, true);
-        } catch (Throwable ignored) { }
-    }
-
     /** 供取景页/外部拍照触发：App 内 HTTP 拍照不会产生 BLE 快门通知，需要主动通知自动传输。 */
     public static void onExternalShot() {
         final WifiPage p = I;
@@ -2993,14 +2987,27 @@ public final class WifiPage {
                             boolean batchFailed = autoBatchFailed;
                             autoBatchFailed = false;
                             if (autoRoundAborted) {
-                                // 相机整体拒绝 / 进不了回放态：本轮立刻停，进入冷却，不再补查（尾巴也不排）
+                                // 相机整体拒绝 / 进不了回放态：本轮立刻停，按 4s / 8s / 12s（上限 30s）
+                                // 退避后自动重试；连续 3 次仍没恢复就等下一次事件或手动同步。
                                 tailStreak = 0;
                                 autoChannel2Pending = false;
-                                autoCooldownUntil = SystemClock.uptimeMillis() + AUTO_COOLDOWN_MS;
-                                log("自动传输：本轮中止，冷却 " + (AUTO_COOLDOWN_MS / 1000) + "s 后再响应");
-                                autoStatus("本轮中止 · " + (AUTO_COOLDOWN_MS / 1000) + " 秒后再试 · " + now());
+                                autoAbortStreak++;
+                                long waitMs = Math.min(AUTO_COOLDOWN_MS, 4000L * autoAbortStreak);
+                                autoCooldownUntil = SystemClock.uptimeMillis() + waitMs;
+                                log("自动传输：本轮中止，退避 " + (waitMs / 1000) + "s（连续第 "
+                                        + autoAbortStreak + " 次）");
+                                if (!quiet && autoAbortStreak <= AUTO_ABORT_RETRY_MAX) {
+                                    autoStatus("相机忙 · " + (waitMs / 1000) + " 秒后自动重试 · " + now());
+                                    scheduleAutoCheck(waitMs + 100, 0, false);
+                                } else {
+                                    autoStatus("相机忙 · 稍后手动同步或重拍再试 · " + now());
+                                    if (autoAbortStreak > AUTO_ABORT_RETRY_MAX) {
+                                        log("自动传输：连续中止已到上限，等待下一次事件或手动同步");
+                                    }
+                                }
                                 return;
                             }
+                            autoAbortStreak = 0;
                             if (handled) {
                                 // ★ 一批传完后相机往往还要过一两秒才把下一张放进待传队列，补一次「尾巴检查」，
                                 //   最多连补两次，避免变成常驻轮询。仅 Lab 线需要（老机型一次 listAll 就是全量），
@@ -3714,8 +3721,8 @@ public final class WifiPage {
         String r = readable(s);
         if (!isCamRefused(s)) return r;
         return "相机拒绝了连接请求。\n"
-             + "这通常是相机还停在「远程控制」状态（上次连接没有干净退出）。\n"
-             + "请在相机上退出远程控制 —— 最省事的是把相机重启一次，然后回到本页重新扫描连接。\n"
+             + "通常是相机还停在「远程控制」状态（上次连接没有干净退出）。\n"
+             + "请在相机上退出远程控制（切到拍摄/回放再切回），回到本页重试，不用关机。\n"
              + "（原始错误已写进「诊断日志」）";
     }
 

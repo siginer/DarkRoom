@@ -28,7 +28,7 @@ import java.util.TimeZone;
 public final class RunLog {
 
     /** 注入版版本号：v0.9 = 人像美化独立页（四组滑杆/肤色预设/模拟闪光/自定义预设）+ YuNet 检测 + 自动美化 */
-    public static final String APP_VERSION = "0.5.64";
+    public static final String APP_VERSION = "0.5.65";
     public static final int APP_VERSION_CODE = 64;
     public static final String APP_TAG = "LumixHDR";
     public static final String FILE_NAME = "run-log.jsonl";

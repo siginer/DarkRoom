@@ -126,16 +126,7 @@ public class MainActivity extends Activity {
         Diag.init(this);
         applySystemBars();
         try { HdrBoot.start(this); } catch (Throwable ignored) { }
-        // 本版本首次启动：自动传输后的「自动 HDR 合成」「自动美颜」默认打开一次（之后尊重两页各自的开关）
-        try {
-            android.content.SharedPreferences ap = getSharedPreferences("darkroom_auto_post", MODE_PRIVATE);
-            if (!ap.getBoolean("defaults_v1", false)) {
-                ap.edit().putBoolean("defaults_v1", true).apply();
-                HdrBoot.setAutoMerge(this, true);
-                com.fish.lumixhdr.BeautyAuto.setEnabled(this, true);
-            }
-        } catch (Throwable ignored) { }
-
+        // 不向偏好写入自动处理默认值：新装保持关闭，升级保留用户选择。
         live = this;
         counter = Executors.newSingleThreadExecutor();
 
@@ -206,6 +197,7 @@ public class MainActivity extends Activity {
         super.onPause();
         polling = false;
         ui.removeCallbacks(pollTick);
+        try { VideoEditPage.onHostPause(); } catch (Throwable ignored) { }
         try { VideoPlayerPage.onHostPause(); } catch (Throwable ignored) { }
     }
 
@@ -482,7 +474,7 @@ public class MainActivity extends Activity {
             FrameLayout box = new FrameLayout(MainActivity.this);
             indicator = new View(MainActivity.this);
             // 选中态用安全灯红的容器色：导航是品牌时刻，全应用只有这里和 logo 用红色
-            indicator.setBackground(Ui.bg(MainActivity.this, M3.SAFELIGHT_CONTAINER, 14));
+            indicator.setBackground(Ui.bg(MainActivity.this, M3.SAFELIGHT_CONTAINER, Ui.R_BTN));
             indicator.setAlpha(0f);
             box.addView(indicator, new FrameLayout.LayoutParams(
                     Ui.dp(MainActivity.this, 48), Ui.dp(MainActivity.this, 28), Gravity.CENTER));
@@ -547,20 +539,30 @@ public class MainActivity extends Activity {
     /** 标题区压成一行：品牌标 + 工作台 + 副标题（横屏原来三行太散太高）。 */
     private View buildHeaderRow() {
         LinearLayout head = Ui.hbox(this);
+        final boolean wide = Ui.wide(this);
+
+        // 左侧这一串装进一个吃满剩余宽度的容器：窄屏（手机竖屏）右端还要留给设置按钮。
+        // 全部平铺在 head 里时总宽约 420dp，超过手机竖屏约 328dp 的可用宽度，
+        // 排在最后的设置按钮会被挤出可视区——0.5.64 手机竖屏看不到设置入口就是这个原因。
+        LinearLayout left = Ui.hbox(this);
         BrandMark mark = new BrandMark(this);
         mark.ringScale(0.34f);
-        head.addView(mark, Ui.lpMargin(this, Ui.dp(this, 22), Ui.dp(this, 22), 0, 0, Ui.S2, 0));
+        left.addView(mark, Ui.lpMargin(this, Ui.dp(this, 22), Ui.dp(this, 22), 0, 0, Ui.S2, 0));
         // 字标与开屏共用同一套几何（D / R 用安全灯红）
         Wordmark word = new Wordmark(this).size(15f).tracking(0.06f).light(false);
-        head.addView(word, new LinearLayout.LayoutParams(-2, -2));
-        head.addView(Ui.label(this, M3.BRAND_CN), Ui.lpMargin(this, -2, -2, Ui.S2, 0, 0, 0));
-        head.addView(Ui.vline(this, 14), Ui.lpMargin(this, Math.max(1, Ui.dp(this, 1)),
+        left.addView(word, new LinearLayout.LayoutParams(-2, -2));
+        left.addView(Ui.label(this, M3.BRAND_CN), Ui.lpMargin(this, -2, -2, Ui.S2, 0, 0, 0));
+        left.addView(Ui.vline(this, 14), Ui.lpMargin(this, Math.max(1, Ui.dp(this, 1)),
                 Ui.dp(this, 14), Ui.S3, 0, Ui.S3, 0));
-        head.addView(Ui.text(this, "工作台", 17, M3.ON_SURFACE, true), Ui.lp(-2, -2));
-        head.addView(Ui.caption(this, "松下相机 · 拍摄、传输与精修"),
-                Ui.lpMargin(this, -2, -2, Ui.S2, 0, 0, 0));
-        head.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        if (!Ui.wide(this)) {
+        left.addView(Ui.text(this, "工作台", 17, M3.ON_SURFACE, true), Ui.lp(-2, -2));
+        // 副标题是装饰信息，只有宽屏（≥600dp，Ui.wide）放得下；窄屏硬放会把设置按钮顶出屏幕，竖屏直接省略
+        if (wide) {
+            left.addView(Ui.caption(this, "松下相机 · 拍摄、传输与精修"),
+                    Ui.lpMargin(this, -2, -2, Ui.S2, 0, 0, 0));
+        }
+        head.addView(left, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        if (!wide) {
             head.addView(Ui.iconButton(this, M3Icon.SETTINGS, M3.ON_SURFACE_VARIANT,
                     new View.OnClickListener() {
                         @Override public void onClick(View v) { SettingsPage.open(MainActivity.this); }
@@ -1008,13 +1010,13 @@ public class MainActivity extends Activity {
     private View buildModuleGrid(boolean landscape, int cardH) {
         moduleCompact = landscape;
         List<View> cards = new ArrayList<View>();
-        cards.add(moduleCard(M3Icon.FACE, "人像精修", "磨皮 · 塑形 · 闪光 · 化妆",
+        cards.add(moduleCard(M3Icon.FACE, "人像精修", "磨皮 · 塑形 · 妆容",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { traceOpen("人像精修", new Runnable() {
                         @Override public void run() { BeautyPage.openFree(MainActivity.this); }
                     }); }
                 }));
-        cards.add(moduleCard(M3Icon.STACK, "HDR 多帧合成", "包围曝光自动识别与融合",
+        cards.add(moduleCard(M3Icon.STACK, "HDR 多帧合成", "包围曝光 · 自动融合",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { traceOpen("HDR 合成", new Runnable() {
                         @Override public void run() { HdrPage.openFree(MainActivity.this); }
@@ -1027,7 +1029,7 @@ public class MainActivity extends Activity {
                     }); }
                 }));
         // 调色 / 快门遥控 / 实时取景：相机控制里的能力直接并列到专业创作，不再藏在二级入口后面
-        cards.add(moduleCard(M3Icon.SLIDERS, "专业调色", "光影 · 曲线 · 蒙版 · 裁切",
+        cards.add(moduleCard(M3Icon.SLIDERS, "专业调色", "光影 · 曲线 · 蒙版",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { traceOpen("专业调色", new Runnable() {
                         @Override public void run() { openEditorPicker(); }
@@ -1039,7 +1041,7 @@ public class MainActivity extends Activity {
                         @Override public void run() { ShutterPage.open(MainActivity.this); }
                     }); }
                 }));
-        cards.add(moduleCard(M3Icon.EYE, "实时取景", "相机画面 · 构图与对焦",
+        cards.add(moduleCard(M3Icon.EYE, "实时取景", "画面 · 构图 · 对焦",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { traceOpen("实时取景", new Runnable() {
                         @Override public void run() { openLiveView(); }
@@ -1650,6 +1652,7 @@ public class MainActivity extends Activity {
         com.fish.PhotoPicker.onActivityResult(requestCode, resultCode, data);
         EditorPage.onActivityResult(requestCode, resultCode, data);
         LutStudioPage.onActivityResult(requestCode, resultCode, data);
+        VideoEditPage.onActivityResult(requestCode, resultCode, data);   // 剪辑页 V2 叠加片段的系统文件选择
         // 人像精修的「删原图」走系统 MediaStore 删除授权框，返回后同步相册
         if (requestCode == 0x5EED) {
             try { GalleryPage.refreshIfOpen(); } catch (Throwable ignored) { }
@@ -1662,6 +1665,7 @@ public class MainActivity extends Activity {
         // LUT 选择器可能叠在 LUT 中心之上（「套到照片」），所以它排最前面
         // 应用内全屏视频播放器在最上层，先关它
         if (VideoPlayerPage.isOpen()) { VideoPlayerPage.closePage(); return; }
+        if (VideoEditPage.isOpen()) { VideoEditPage.closePage(); return; }
         if (LutPicker.isOpen()) { LutPicker.closePage(); return; }
         // 选图页会叠在首页 / 人像精修之上，必须排在它们前面先吃掉这一下返回，
         // 否则系统返回会直接把 Activity 退掉（表现为「从专业调色进去，返回就退到桌面」）。

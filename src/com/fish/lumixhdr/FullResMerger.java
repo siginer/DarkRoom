@@ -172,8 +172,23 @@ public final class FullResMerger {
                                int refIndex, boolean doAlign,
                                Portrait.Params portrait, double[] evs,
                                Progress cb, Stats stats) {
+        return merge(files,orientation,longSide,sCurveStrength,unsharpAmount,anchorLow,detailStrength,
+                refIndex,doAlign,portrait,evs,cb,stats,new Options());
+    }
+
+    public static final class Options {
+        public int quality=0, ghost=2;
+        public boolean rotation, preview, showMotion;
+    }
+
+    public static Bitmap merge(String[] files, int orientation, int longSide,
+             double sCurveStrength, double unsharpAmount, double anchorLow, double detailStrength,
+             int refIndex, boolean doAlign, Portrait.Params portrait, double[] evs,
+             Progress cb, Stats stats, Options options) {
         int n = files.length;
         if (n == 0) return null;
+        final int work = options.preview ? 640 : options.quality==0 ? WORK_SIDE : 1920;
+        if(options.quality>0 && !options.preview) longSide=0;
         if (refIndex < 0 || refIndex >= n) refIndex = 0;
         if (anchorLow < 0) anchorLow = 0;
         if (anchorLow > 1) anchorLow = 1;
@@ -202,11 +217,14 @@ public final class FullResMerger {
                 if (full == null) throw new RuntimeException("读取失败 " + files[i]);
                 if (i == 0) { ow = full.getWidth(); oh = full.getHeight(); }
 
-                float k = (float) WORK_SIDE / Math.max(full.getWidth(), full.getHeight());
+                if (full.getWidth()!=ow || full.getHeight()!=oh) {
+                    full.recycle(); throw new IllegalArgumentException("包围组画幅或方向不一致");
+                }
+                float k = Math.min(1f,(float) work / Math.max(full.getWidth(), full.getHeight()));
                 int sw = Math.max(8, Math.round(full.getWidth() * k));
                 int sh = Math.max(8, Math.round(full.getHeight() * k));
                 small[i] = Bitmap.createScaledBitmap(full, sw, sh, true);
-                full.recycle();
+                if (full != small[i]) full.recycle();
                 if (cb != null) cb.onStep("    载入 " + (i + 1) + "/" + n + "\n");
             }
 
@@ -302,6 +320,10 @@ public final class FullResMerger {
             HdrMertens.Params mp = new HdrMertens.Params();   // 默认参数 = 在 621~625 上调好的 s50 档
             // UI 上的三个滑块现在真的接进内核（默认值与内核一致，成片默认不变）：
             //   S 曲线 / 锐化 USM 一一对应；暗部锚定 → 参考帧权重 refBias。
+            mp.setGhost(options.ghost);
+            mp.rotation=options.rotation;
+            mp.needDetailWeights=options.quality>0;
+            if(options.preview && options.showMotion) mp.motion=new byte[ww*hh];
             mp.sCurve = (float) sCurveStrength;
             mp.sharpen = (float) unsharpAmount;
             mp.refBias = HdrMertens.refBiasFor(anchorLow);
@@ -313,10 +335,11 @@ public final class FullResMerger {
                             if (outer != null) outer.onStep(msg);
                         }
                     }, gain);
+            int[] reference = options.quality>0 ? frames[REF] : null;
             frames = null;
             tUp = System.currentTimeMillis();
             if (stats != null) stats.fuseMs = tUp - tFuse;
-            for (Bitmap b : small) if (b != null) b.recycle();
+            for (Bitmap b : small) if (b != null && !b.isRecycled()) b.recycle();
             small = null;
             if (fused == null) throw new RuntimeException("融合失败");
 
@@ -347,7 +370,13 @@ public final class FullResMerger {
                 base = t;
             }
 
-            addDetail(up, base, fused, cb, detailStrength, gain, plan);
+            if (base == null) {
+                up.recycle();
+                if (plan != null) plan.release();
+                throw new IllegalStateException("参考帧无法重新读取，请检查源文件后重试");
+            }
+            try { addDetail(up, base, fused, cb, detailStrength, gain, plan); }
+            finally { if(base!=up && !base.isRecycled())base.recycle(); }
             if (stats != null) stats.detailMs = System.currentTimeMillis() - tDetail;
 
             // ---- ⑤ 瘦脸（v0.7）：全分辨率条带反向采样 ----
@@ -367,7 +396,11 @@ public final class FullResMerger {
                 if (plan != null) stats.slimLog = plan.slimLog == null ? "" : plan.slimLog;
             }
 
-            if (base != up) base.recycle();
+            if(options.quality>0 && detailStrength>0 && n>1) {
+                if(cb!=null) cb.onStep("多帧细节 · 全尺寸分带合成");
+                BracketDetail.recover(up,files,orientation,longSide,REF,reference,fused,(float)detailStrength,options.quality);
+            }
+            if(options.preview && options.showMotion && mp.motion!=null) BracketDetail.markMotion(up,mp.motion,ww,hh);
             if (plan != null) plan.release();
             return up;
 

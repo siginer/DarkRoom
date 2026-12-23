@@ -839,6 +839,20 @@ public final class SpotInpaint {
      * @param maskChw 长度 mw*mh，255 = 保留，0 = 要修复
      * @return 长度 3*mw*mh 的 CHW 结果
      */
+    /** 已有模型才使用；不会因为一次手动涂抹自动下载。 */
+    public static boolean repairPatch(Context ctx, int[] crop, int w, int h, byte[] repair) {
+        if(w<16 || h<16 || crop.length!=w*h || repair.length!=w*h || !ensure(ctx))return false;
+        try {
+            int[] size=scaledSize(w,h,SIDE);int mw=size[0],mh=size[1];
+            int[] down=resizeArgb(crop,w,h,mw,mh);
+            byte[] alpha=resizeMask(repair,w,h,mw,mh);
+            for(int i=0;i<alpha.length;i++)alpha[i]=(alpha[i]&255)>=128?(byte)0:(byte)255;
+            byte[] restored=infer(toChw(down,mw,mh),alpha,mw,mh);
+            int[] patch=resizeArgb(fromChw(restored,mw,mh),mw,mh,w,h);
+            System.arraycopy(patch,0,crop,0,crop.length);return true;
+        }catch(Exception e){return false;}
+    }
+
     private static byte[] infer(byte[] imgChw, byte[] maskChw, int mw, int mh) throws Exception {
         Object sess;
         synchronized (LOCK) {

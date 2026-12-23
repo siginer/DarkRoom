@@ -648,6 +648,16 @@ public final class LumixCam {
 
     public static volatile boolean manualGalleryOpen;
 
+    /** 让正在进行的 Lab 图库分页读取尽快停止（页面关闭 / 开始下载时调用）。 */
+    public void cancelList() {
+        if (lab && labClient != null) labClient.cancelGallery();
+    }
+
+    /** 最近一次 Lab 图库读取是否只拿到部分列表（超时 / 中途停止）。 */
+    public boolean lastListPartial() {
+        return lab && labClient != null && labClient.lastGalleryPartial;
+    }
+
     public List<CamFile> listAll(int max) throws Exception {
         if (lab && labClient != null && !manualGalleryOpen) {
             log.line("已阻止非手动相册的完整图库读取");
@@ -747,6 +757,7 @@ public final class LumixCam {
                         ? it.name : stripExt(it.name) + defExt;
                 f.date = it.date;
                 f.size = it.size;
+                f.orientation = it.orientation;
                 f.thumbUrl = labThumbUrl(it, reqType);
                 f.previewUrl = labThumbUrl(it, reqType);
                 f.originalUrl = "labfull:" + it.id + ":" + reqType + ":" + it.size;
@@ -758,6 +769,7 @@ public final class LumixCam {
                 f.name = it.name.toLowerCase(Locale.US).endsWith(".rw2") ? it.name : stripExt(it.name) + ".RW2";
                 f.date = it.date;
                 f.size = it.rawSize > 0 ? it.rawSize : it.size;
+                f.orientation = it.orientation;
                 f.thumbUrl = labThumbUrl(it, 1);
                 f.previewUrl = labThumbUrl(it, 1);
                 f.originalUrl = "labfull:" + it.id + ":1:" + f.size;
@@ -834,6 +846,7 @@ public final class LumixCam {
                 f.name = low.endsWith(".mp4") || low.endsWith(".mov") ? it.name : (stripExt(it.name) + ".MP4");
                 f.date = it.date;
                 f.size = it.size;
+                f.orientation = it.orientation;
                 f.video = true;
                 f.thumbUrl = labThumbUrl(it, 4);
                 f.previewUrl = labThumbUrl(it, 4);
@@ -851,6 +864,7 @@ public final class LumixCam {
                 f.name = low.endsWith(".jpg") ? it.name : stripExt(it.name) + ".JPG";
                 f.date = it.date;
                 f.size = it.size;
+                f.orientation = it.orientation;
                 f.thumbUrl = labThumbUrl(it, 2);
                 f.previewUrl = labThumbUrl(it, 2);
                 f.originalUrl = "labfull:" + it.id + ":2:" + it.size;
@@ -862,6 +876,7 @@ public final class LumixCam {
                 f.name = stripExt(it.name) + ".RW2";
                 f.date = it.date;
                 f.size = it.rawSize;
+                f.orientation = it.orientation;
                 f.thumbUrl = labThumbUrl(it, 1);
                 f.previewUrl = labThumbUrl(it, 1);
                 f.rawUrl = "labfull:" + it.id + ":1:" + it.rawSize;
@@ -1260,6 +1275,7 @@ public final class LumixCam {
     public boolean ensurePlayMode() {
         synchronized (labSessionLock) {
             if (!lab || labClient == null) return true;
+            waitAfterStreamStop();
             String m = labClient.camMode();
             // ★★ 绝不能因为 cammode 报 play 就直接返回 true。
             //    真机实测（S9，12-02 13:27）：相机在「远程控制残留」状态下 get-state 照样报
@@ -1267,14 +1283,20 @@ public final class LumixCam {
             //    {"ResponseCode":400,"Messages":"err_critical"}。之前的版本信了这个假 play，
             //    跳过 playmode，于是取图永远失败、还以为是别的原因。
             //    playmode 本身是幂等的：相机已经在回放态时直接回 ok，代价只有一次 400ms 轮询。
-            log.line("准备取图：cammode=" + m + " → 强制下发 playmode 确认（不信任 get-state 的 play）");
-            for (int i = 0; i < 3; i++) {
+            log.line("准备取图：cammode=" + m + " → 下发 playmode 确认（不信任 get-state 的 play）");
+            // 最多两轮：第一轮没切成先把操作权交还机身、等相机缓一下再补一次。
+            // 刚拍完 / 底座还在写卡时连发 3 轮 playmode 最容易把 err_busy 打成 err_critical。
+            for (int i = 0; i < 2; i++) {
                 if (labClient.camCmd("playmode") && pollPlay(2500)) {
                     log.line("已确认回放态 play（取原图必需）· 第 " + (i + 1) + " 轮");
                     return true;
                 }
-                log.line("第 " + (i + 1) + " 轮 playmode 未生效，cammode=" + labClient.camMode());
-                sleep(300);
+                log.line("第 " + (i + 1) + " 轮 playmode 未生效，cammode=" + labClient.camMode()
+                        + "，lastError=" + labClient.lastError);
+                if (i == 0) {
+                    labClient.bodyPriority();
+                    sleep(900);
+                }
             }
             return false;
         }
@@ -1579,6 +1601,9 @@ public final class LumixCam {
                 try {
                     long got = labClient.downloadToFile(imgId, reqType, expected, part, p);
                     if (expected > 0 && got != expected) {
+                        if (got > expected) {
+                            try { part.delete(); } catch (Throwable ignored) { }
+                        }
                         throw new Exception("长度不符：" + got + "/" + expected);
                     }
                     if (dest.exists()) dest.delete();
@@ -1591,10 +1616,17 @@ public final class LumixCam {
                     log.line("Lab 下载完成：" + dest.getName() + " " + dest.length() + "B");
                     return dest;
                 } catch (Exception e) {
+                    String em = e.getMessage() == null ? "" : e.getMessage();
                     lastErr = e;
-                    log.line("Lab 下载重试 " + (attempt + 1) + "/3：" + e.getMessage()
+                    log.line("Lab 下载重试 " + (attempt + 1) + "/3：" + em
                             + "（已收 " + (part.exists() ? part.length() : 0) + "B）");
-                    if (attempt < 2) sleep(900);
+                    // 相机整体拒绝（err_critical / err_busy）时不要连着重试同一张：
+                    // 越打越死；先交还机身优先，把错误交给上层按退避节奏重试。
+                    if (em.contains("err_critical") || em.contains("err_busy")) {
+                        try { labClient.bodyPriority(); } catch (Throwable ignored) { }
+                        break;
+                    }
+                    if (attempt < 2) sleep(1200);
                 }
             }
             transferInProgress = false;

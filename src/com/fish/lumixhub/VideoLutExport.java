@@ -139,6 +139,7 @@ final class VideoLutExport {
         if (src == null || !src.isFile()) throw new Exception("视频文件不存在");
         if (lut == null || lut.data == null || lut.size < 2) throw new Exception("LUT 数据不可用");
         if (dst == null) throw new Exception("输出路径不可用");
+        cancelled = false;      // 复用同一实例时，上一轮的取消标志不能带到这一轮
         float str = strength;
         if (Float.isNaN(str)) str = 0f;
         if (str < 0f) str = 0f;
@@ -382,6 +383,13 @@ final class VideoLutExport {
             long lastPtsUs = 0L;
             long lastPtsNs = -1L;
             int frames = 0;
+            // 已读出但还没送进解码器的样点（只可能是视频样点；音频样点当场搬走，不占输入槽）
+            boolean sampleLoaded = false;
+            boolean eosReady = false;
+            int sampleSize = 0;
+            int sampleFlags = 0;
+            int sampleTrack = -1;
+            long samplePts = 0L;
 
             report(stage, "导出中…", 0);
 
@@ -389,11 +397,10 @@ final class VideoLutExport {
                 if (cancelled) throw new Exception("已取消");
 
                 // 1) 喂解码器输入；音频样点顺手搬进封装
+                //    ★ 先读样点、再按轨道分流：音频 / 其它轨道的样点绝不占用视频解码器输入槽
+                //      （旧写法先 dequeueInputBuffer，非视频分支不归还，输入槽会被吞掉导致解码器饿死）。
                 if (!inputDone) {
-                    int in = decoder.dequeueInputBuffer(0);
-                    if (in >= 0) {
-                        ByteBuffer ib = decoder.getInputBuffer(in);
-                        if (ib == null) throw new Exception("解码器没有给输入缓冲");
+                    if (!sampleLoaded && !eosReady) {
                         scratch.clear();
                         int size = ex.readSampleData(scratch, 0);
                         // readSampleData 返回 -1 有两种可能：真没样点了，或者缓冲放不下当前样点。
@@ -416,43 +423,62 @@ final class VideoLutExport {
                             size = ex.readSampleData(scratch, 0);
                         }
                         if (size < 0) {
-                            decoder.queueInputBuffer(in, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                            inputDone = true;
+                            eosReady = true;
                         } else {
-                            long pts = Math.max(0L, ex.getSampleTime());
-                            int track = ex.getSampleTrackIndex();
-                            int flags = ex.getSampleFlags();
-                            if (track == vTrack) {
+                            sampleLoaded = true;
+                            sampleSize = size;
+                            samplePts = Math.max(0L, ex.getSampleTime());
+                            sampleFlags = ex.getSampleFlags();
+                            sampleTrack = ex.getSampleTrackIndex();
+                            ex.advance();
+                        }
+                    }
+                    if (sampleLoaded) {
+                        if (sampleTrack == vTrack) {
+                            int in = decoder.dequeueInputBuffer(0);
+                            if (in >= 0) {
+                                ByteBuffer ib = decoder.getInputBuffer(in);
+                                if (ib == null) throw new Exception("解码器没有给输入缓冲");
                                 ib.clear();
-                                if (ib.remaining() < size) {
+                                if (ib.remaining() < sampleSize) {
                                     throw new Exception("解码器输入缓冲太小（" + ib.remaining()
-                                            + " < " + size + "）");
+                                            + " < " + sampleSize + "）");
                                 }
                                 scratch.position(0);
-                                scratch.limit(size);
+                                scratch.limit(sampleSize);
                                 ib.put(scratch);
                                 // 关键帧标志照抄给解码器：个别硬解要靠它认出首帧
-                                int decFlags = (flags & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                                int decFlags = (sampleFlags & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
                                         ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-                                decoder.queueInputBuffer(in, 0, size, pts, decFlags);
-                            } else if (track == aTrack && audioMuxTrack >= 0) {
-                                int kf = (flags & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                                decoder.queueInputBuffer(in, 0, sampleSize, samplePts, decFlags);
+                                sampleLoaded = false;
+                            }
+                            // 拿不到输入槽就把样点留到下一轮；样点已 advance 过，不会重复也不会丢
+                        } else {
+                            if (sampleTrack == aTrack && audioMuxTrack >= 0) {
+                                int kf = (sampleFlags & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
                                         ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                                 if (muxerStarted) {
                                     scratch.position(0);
-                                    scratch.limit(size);
-                                    ainfo.set(0, size, pts, kf);
+                                    scratch.limit(sampleSize);
+                                    ainfo.set(0, sampleSize, samplePts, kf);
                                     muxer.writeSampleData(audioMuxTrack, scratch, ainfo);
                                 } else {
-                                    byte[] copy = new byte[size];
+                                    byte[] copy = new byte[sampleSize];
                                     scratch.position(0);
-                                    scratch.limit(size);
+                                    scratch.limit(sampleSize);
                                     scratch.get(copy);
                                     pendingAudio.add(copy);
-                                    pendingAudioMeta.add(new long[]{pts, kf});
+                                    pendingAudioMeta.add(new long[]{samplePts, kf});
                                 }
                             }
-                            ex.advance();
+                            sampleLoaded = false;
+                        }
+                    } else if (eosReady) {
+                        int in = decoder.dequeueInputBuffer(0);
+                        if (in >= 0) {
+                            decoder.queueInputBuffer(in, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
                         }
                     }
                 }

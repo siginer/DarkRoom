@@ -126,8 +126,8 @@ public final class FaceLand {
     }
 
     /**
-     * 对 YuNet 检出的主脸跑 478 点。
-     * @return null = 不可用/失败（调用方回落 YuNet 框+5点）
+     * 对 YuNet 检出的人脸跑 478 点。
+     * @return null = 不可用/失败；presence<=0 时返回非 null 但 pts==null（模型判非人脸）
      */
     public static Res detect(Context ctx, Bitmap bmp, YuNet.Det det) {
         if (ctx == null || bmp == null || det == null || det.w < 8 || det.h < 8) return null;
@@ -198,8 +198,9 @@ public final class FaceLand {
             out.ms = t1 - t0;
             if (!(out.presence > PRESENCE_MIN)) {
                 Log.d("LumixFaceLand", "关键点来源=ONNX478 但人脸存在性低（presence=" + fmt(out.presence)
-                        + "），回落 YuNet 框+5点");
-                return null;
+                        + "），判为非人脸");
+                // 返回非 null 但 pts==null：调用方据此区分「模型明确判非人脸」和「模型不可用」
+                return out;
             }
             // ---- 4) 256 像素空间 -> 位图坐标（逆变换）----
             final float invS = out.side / SIZE;

@@ -43,14 +43,14 @@ import java.util.concurrent.TimeUnit;
 /**
  * 部署向导：从 0 把「LUMIX S9 蓝牙直连闪光灯套件」装到相机。
  *
- * <p>入口隐藏在灯光控制页底部（默认收起），四个编号步骤 + 最下方独立的「还原原厂 State 0」卡片，
- * 全部默认收起，点标题才展开。</p>
+ * <p>入口隐藏在灯光控制页底部（默认收起）。页内是「一步一步」向导：顶部芯片可直接跳到任意节点
+ * （①检查 / ②刷入 / ③冷启动 / ④SD 卡 / 还原），底部「上一步 / 下一步」顺序推进，一次只显示当前步骤。</p>
  * <ol>
  *   <li>只读检查机型 / 固件 / Flash State；</li>
  *   <li>刷入 State 8（写前备份七扇区）；</li>
  *   <li>冷启动（拔线 → 保持开机直接拆电池 30 秒 → 装回正常开机）：服务模式与 0x9340 都在 RAM，断电即复原；不要先用电源开关关机（会把 0x9340=1 写回存档），本步不需要点按钮；</li>
  *   <li>写入 S9AUTO.BIN / S9CORE.BIN / S9FLASH.CFG 到 SD 卡（连灯为可选项，并入本步），写完后重新开关机生效；</li>
- *   <li>（独立、无编号）还原原厂 State 0。</li>
+ *   <li>（独立节点）还原原厂 State 0，并可只删除 SD 卡根目录的部署文件（S9AUTO.BIN / S9CORE.BIN / S9FLASH.CFG）。</li>
  * </ol>
  */
 public final class DeployPage {
@@ -59,6 +59,17 @@ public final class DeployPage {
     private static final String ACTION_USB = "com.fish.lumixhub.s9.USB_PERMISSION";
     private static final int REQ_TREE = 0x59A1;
     private static final int SELECTOR = 0x9340;
+    private static final int USB_NONE = 0, USB_NORMAL = 1, USB_SERVICE_BOOT = 2, USB_SERVICE_CONSOLE = 3;
+    private static final int TREE_WRITE = 0, TREE_UPDATE = 1, TREE_DELETE = 2;
+    private static final int STEP_COUNT = 5;
+    private static final String[] STEP_CHIPS = { "① 检查", "② 刷入", "③ 冷启动", "④ SD 卡", "还原" };
+    private static final String[] STEP_NAMES = {
+            "① 只读检查机型 / 固件 / 当前 State",
+            "② 刷入 State 8（写 Flash）",
+            "③ 冷启动（直接拆电池 30 秒）",
+            "④ 写入 SD 卡 / 退出服务模式",
+            "还原原厂 State 0 / 清理 SD 卡"
+    };
 
     private final Activity a;
     private final FrameLayout root;
@@ -77,15 +88,25 @@ public final class DeployPage {
     private String curModel = "";
     private String curFw = "";
     private volatile List<S9Kit.Item> itemsCache;
+    private int treeMode = TREE_WRITE;
     private Runnable lampWatch;
 
     private LinearLayout pageBody;
+    private ScrollView pageScroll;
+    private LinearLayout stepHost;
+    private final StepCard[] stepCards = new StepCard[STEP_COUNT];
+    private final Ui.Chip[] stepChips = new Ui.Chip[STEP_COUNT];
+    private TextView btnPrevStep, btnNextStep, tvStepPos;
+    private int curStep;
     private TextView tvHeadState;
     private TextView tv1Status, tv2Status, tv3Status, tv4Status, tv5Status, tv3Files, tv3Lamp, tvLog;
     private EditText etMac;
     private String lastAutoMac;
     private TextView btnProbe, btnInstall, btnUninstall, btnProbeState;
-    private TextView btnExport, btnTree, btnLamp, btnReadMac;
+    private TextView btnExport, btnTree, btnUpdate, btnLamp, btnReadMac;
+    private TextView btnExitService, tvServiceStatus;
+    private volatile String exitGuide;
+    private TextView btnDeleteSd, tvSdDelStatus;
     private ScrollView logScroll;
     private final StringBuilder logBuf = new StringBuilder();
 
@@ -144,7 +165,7 @@ public final class DeployPage {
         final DeployPage p = I;
         if (p == null) return true;
         if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
-            UiDialog.snack(p.a, "未选择目录，已取消写入");
+            UiDialog.snack(p.a, "未选择目录，已取消");
             return true;
         }
         final Uri uri = data.getData();
@@ -152,7 +173,7 @@ public final class DeployPage {
             p.a.getContentResolver().takePersistableUriPermission(uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         } catch (Throwable ignored) { }
-        p.writeTree(uri);
+        p.onTreePicked(uri);
         return true;
     }
 
@@ -199,8 +220,12 @@ public final class DeployPage {
 
     private void onUsbAttached() {
         updateButtons();
+        setHeadState();
         if (usbStale && !busy && link == null) {
-            setText(tv1Status, "USB 已重新接入：可直接点第②/第③步或还原自动重连，或点第①步重新检查");
+            UsbManager um = (UsbManager) a.getSystemService(Context.USB_SERVICE);
+            if (um != null && S9Console.find(um, S9Console.PID_CDC) != null) {
+                setText(tv1Status, "USB 已重新接入：可直接点第②/第③步或还原自动重连，或点第①步重新检查");
+            }
         }
     }
 
@@ -278,6 +303,9 @@ public final class DeployPage {
         head.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
         final TextView arrow = Ui.text(act, "展开 ▾", 12, M3.ON_ERROR_CONTAINER, false);
         head.addView(arrow);
+        head.setClickable(true);
+        head.setFocusable(true);
+        head.setPadding(0, Ui.dp(act, Ui.S2), 0, Ui.dp(act, Ui.S2));
         card.addView(head, new LinearLayout.LayoutParams(-1, -2));
         final LinearLayout more = Ui.vbox(act);
         more.setVisibility(View.GONE);
@@ -288,20 +316,26 @@ public final class DeployPage {
         intro.setLineSpacing(Ui.dp(act, 2), 1f);
         more.addView(intro, new LinearLayout.LayoutParams(-1, -2));
         TextView go = Ui.button(act, "进入部署向导", Ui.BTN_DANGER, new View.OnClickListener() {
-            @Override public void onClick(View v) { showRiskDialog(act); }
+            @Override public void onClick(View v) {
+                try { android.util.Log.i("S9Deploy", "entry: click 进入部署向导"); } catch (Throwable ignored) { }
+                showRiskDialog(act);
+            }
         });
         more.addView(go, Ui.lpMargin(act, -1, Ui.dp(act, Ui.TOUCH), 0, Ui.S3, 0, 0));
         card.addView(more, new LinearLayout.LayoutParams(-1, -2));
+        // 展开/收起只挂在标题行（head）上，不再给整张卡挂监听：
+        // 之前 card 也挂 toggle，点「进入部署向导」或简介文字会被卡片吞掉，表现为按钮点不动、卡片反而收起。
         View.OnClickListener toggle = new View.OnClickListener() {
             @Override public void onClick(View v) {
                 boolean show = more.getVisibility() != View.VISIBLE;
                 more.setVisibility(show ? View.VISIBLE : View.GONE);
                 more.requestLayout();
+                card.requestLayout();
                 arrow.setText(show ? "收起 ▴" : "展开 ▾");
+                try { android.util.Log.i("S9Deploy", "entry toggle -> " + (show ? "展开" : "收起")); } catch (Throwable ignored) { }
             }
         };
         head.setOnClickListener(toggle);
-        card.setOnClickListener(toggle);
         return card;
     }
 
@@ -324,17 +358,43 @@ public final class DeployPage {
             @Override public void run() { closePage(); }
         });
         pageBody = sc.body;
+        pageScroll = sc.scroll;
 
         tvHeadState = Ui.text(a, "相机：未连接", 13, M3.ON_SURFACE_VARIANT, false);
         pageBody.addView(tvHeadState, Ui.lpMargin(a, -1, -2, 0, 0, 0, Ui.S2));
         pageBody.addView(Ui.caption(a, "高风险操作：会改写相机 Flash（仅支持 DC-S9 FW 0210）；写入前自动备份，期间勿拔线/断电。"),
                 Ui.lpMargin(a, -1, -2, 0, 0, 0, Ui.S3));
 
+        // 一步一步：顶部芯片可直接跳到任意节点；下方只显示当前步骤，「上一步 / 下一步」顺序推进
+        View[] chips = new View[STEP_COUNT];
+        for (int i = 0; i < STEP_COUNT; i++) {
+            final int idx = i;
+            stepChips[i] = Ui.chip(a, STEP_CHIPS[i], false);
+            stepChips[i].setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { showStep(idx); }
+            });
+            chips[i] = stepChips[i];
+        }
+        pageBody.addView(Ui.chipScroll(a, chips));
+        tvStepPos = Ui.text(a, "", 13, M3.ON_SURFACE, true);
+        pageBody.addView(tvStepPos, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, Ui.S2));
+        stepHost = Ui.vbox(a);
+        pageBody.addView(stepHost, new LinearLayout.LayoutParams(-1, -2));
+
         buildStep1();
         buildStep2();
         buildStep3();
         buildStep4();
         buildRestore();
+
+        btnPrevStep = Ui.button(a, "‹ 上一步", Ui.BTN_SECONDARY, new View.OnClickListener() {
+            @Override public void onClick(View v) { showStep(curStep - 1); }
+        });
+        btnNextStep = Ui.button(a, "下一步 ›", Ui.BTN_PRIMARY, new View.OnClickListener() {
+            @Override public void onClick(View v) { showStep(curStep + 1); }
+        });
+        pageBody.addView(Ui.buttonRow(a, btnPrevStep, btnNextStep), Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
+        showStep(0);
 
         pageBody.addView(Ui.sectionTitle(a, "执行日志"));
         logScroll = new ScrollView(a);
@@ -360,16 +420,26 @@ public final class DeployPage {
                 }
                 UsbDevice dev = in.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                 if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(act)) {
-                    if (dev != null && dev.getVendorId() == S9Console.VID
-                            && (dev.getProductId() == S9Console.PID_CDC || dev.getProductId() == S9Console.PID_SERVICE)) {
-                        log("相机 USB 接入（" + (dev.getProductId() == S9Console.PID_CDC ? "04DA:FFFE" : "04DA:2370") + "）");
+                    if (dev != null && dev.getVendorId() == S9Console.VID) {
+                        int pid = dev.getProductId();
+                        String tag = pid == S9Console.PID_CDC ? "04DA:FFFE 服务模式控制台"
+                                : pid == S9Console.PID_SERVICE ? "04DA:2370 服务模式"
+                                : pid == S9Console.PID_NORMAL ? "04DA:2372 正常模式 · USB 大容量存储"
+                                : String.format(Locale.US, "04DA:%04X 正常模式/其他", pid);
+                        log("相机 USB 接入（" + tag + "）");
                         onUsbAttached();
                     }
                 } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(act)) {
-                    if (dev != null && dev.getVendorId() == S9Console.VID
-                            && dev.getProductId() == S9Console.PID_CDC) {
-                        log("相机串口 USB 断开（04DA:FFFE）");
-                        onUsbDetached();
+                    if (dev != null && dev.getVendorId() == S9Console.VID) {
+                        int pid = dev.getProductId();
+                        if (pid == S9Console.PID_CDC) {
+                            log("相机串口 USB 断开（04DA:FFFE）");
+                            onUsbDetached();
+                        } else {
+                            log(String.format(Locale.US, "相机 USB 断开（04DA:%04X）", pid));
+                            updateButtons();
+                            setHeadState();
+                        }
                     }
                 }
             }
@@ -391,40 +461,49 @@ public final class DeployPage {
         updateButtons();
     }
 
-    private StepCard addStep(String title, String statusText) {
+    private StepCard addStep(int idx, String title, String statusText) {
         final LinearLayout card = Ui.card(a);
+        LinearLayout header = Ui.vbox(a);
         LinearLayout head = new LinearLayout(a);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(android.view.Gravity.CENTER_VERTICAL);
         TextView t = Ui.text(a, title, 15, M3.ON_SURFACE, true);
         head.addView(t, new LinearLayout.LayoutParams(0, -2, 1f));
-        final TextView arrow = Ui.caption(a, "展开 ▾");
-        head.addView(arrow);
-        card.addView(head, new LinearLayout.LayoutParams(-1, -2));
+        header.addView(head, new LinearLayout.LayoutParams(-1, -2));
         final TextView st = Ui.text(a, statusText, 12, M3.ON_SURFACE_VARIANT, false);
         st.setLineSpacing(Ui.dp(a, 2), 1f);
-        card.addView(st, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        header.addView(st, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+        card.addView(header, new LinearLayout.LayoutParams(-1, -2));
         final LinearLayout body = Ui.vbox(a);
-        body.setVisibility(View.GONE);
         body.setPadding(0, Ui.dp(a, Ui.S3), 0, 0);
         card.addView(body, new LinearLayout.LayoutParams(-1, -2));
-        View.OnClickListener toggle = new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                boolean show = body.getVisibility() != View.VISIBLE;
-                body.setVisibility(show ? View.VISIBLE : View.GONE);
-                // GONE→VISIBLE 在 ScrollView 里不一定触发重新测量，显式 requestLayout 才能立刻撑开
-                body.requestLayout();
-                arrow.setText(show ? "收起 ▴" : "展开 ▾");
-            }
-        };
-        head.setOnClickListener(toggle);
-        card.setOnClickListener(toggle);
-        pageBody.addView(card, Ui.lpMargin(a, -1, -2, 0, 0, 0, Ui.S3));
-        return new StepCard(card, body, st, arrow);
+        card.setVisibility(View.GONE);
+        stepHost.addView(card, Ui.lpMargin(a, -1, -2, 0, 0, 0, 0));
+        StepCard sc = new StepCard(card, body, st, null);
+        if (idx >= 0 && idx < STEP_COUNT) stepCards[idx] = sc;
+        return sc;
+    }
+
+    /** 只显示某一步：更新芯片选中态、进度标题、上一步/下一步可用态，并滚回顶部。 */
+    private void showStep(int idx) {
+        if (idx < 0 || idx >= STEP_COUNT) return;
+        try { android.util.Log.i("S9Deploy", "showStep " + idx + " (" + STEP_CHIPS[idx] + ")"); } catch (Throwable ignored) { }
+        curStep = idx;
+        for (int i = 0; i < STEP_COUNT; i++) {
+            StepCard sc = stepCards[i];
+            if (sc != null && sc.card != null) sc.card.setVisibility(i == idx ? View.VISIBLE : View.GONE);
+            if (stepChips[i] != null) stepChips[i].setOn(i == idx);
+        }
+        if (tvStepPos != null) tvStepPos.setText("第 " + (idx + 1) + " / " + STEP_COUNT + " 步 · " + STEP_NAMES[idx]);
+        setEnabled(btnPrevStep, idx > 0);
+        setEnabled(btnNextStep, idx < STEP_COUNT - 1);
+        if (stepHost != null) stepHost.requestLayout();
+        if (pageBody != null) pageBody.requestLayout();
+        if (pageScroll != null) pageScroll.scrollTo(0, 0);
     }
 
     private void buildStep1() {
-        StepCard s = addStep("① 只读检查机型 / 固件 / 当前 State", "未连接相机（展开本步操作）");
+        StepCard s = addStep(0, "① 只读检查机型 / 固件 / 当前 State", "未连接相机（连好后显示机型 / 固件 / State）");
         tv1Status = s.status;
         TextView tip = Ui.body(a, "1) 相机关机，按住 回放键 + AF-ON + 下方向键，拨电源 ON 保持 2~3 秒进服务模式。\n"
                 + "2) 用 OTG 线把相机接到手机。\n"
@@ -445,7 +524,7 @@ public final class DeployPage {
     }
 
     private void buildStep2() {
-        StepCard s = addStep("② 刷入 State 8（写 Flash）", "需先完成第①步");
+        StepCard s = addStep(1, "② 刷入 State 8（写 Flash）", "需先完成第①步");
         tv2Status = s.status;
         TextView tip = Ui.body(a, "• 写入前自动备份七条白名单扇区到手机。\n"
                 + "• 中间态会自动断点续刷；已是 State 8 则安全退出。\n"
@@ -459,7 +538,7 @@ public final class DeployPage {
     }
 
     private void buildRestore() {
-        StepCard s = addStep("还原原厂 State 0（独立操作 · 写 Flash）", "独立操作；需先完成第①步");
+        StepCard s = addStep(4, "还原原厂 State 0（独立操作 · 写 Flash）", "独立操作；需先完成第①步");
         tv5Status = s.status;
         TextView tip = Ui.body(a, "• 还原回原厂 State 0；中间态会自动续卸，已是 State 0 则安全退出。\n"
                 + "• 每步写入后回读校验，失败立即停止。\n"
@@ -470,21 +549,43 @@ public final class DeployPage {
             @Override public void onClick(View v) { confirmUninstall(); }
         });
         s.body.addView(btnUninstall, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S3, 0, 0));
+
+        s.body.addView(Ui.sectionTitle(a, "清理 SD 卡部署文件（不写相机）"));
+        s.body.addView(Ui.body(a, "建议先完成上面的「还原回原厂 State 0」。相机正常开机、USB 大容量存储连手机后点下面按钮并选 SD 卡根目录：只删除 S9AUTO.BIN / S9CORE.BIN / S9FLASH.CFG 三个现役部署文件，以及旧版自启包遗留的 S9PRMR.DAT（有才删）；按文件名精确匹配，不会删除照片或其它文件。"));
+        btnDeleteSd = Ui.button(a, "删除 SD 卡里的部署文件", Ui.BTN_SECONDARY, new View.OnClickListener() {
+            @Override public void onClick(View v) { confirmDeleteSd(); }
+        });
+        s.body.addView(btnDeleteSd, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S3, 0, 0));
+        tvSdDelStatus = Ui.caption(a, "尚未删除 SD 卡部署文件");
+        tvSdDelStatus.setLineSpacing(Ui.dp(a, 2), 1f);
+        s.body.addView(tvSdDelStatus, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
     }
 
     private void buildStep4() {
-        StepCard s = addStep("④ 写入 SD 卡（S9AUTO.BIN / S9CORE.BIN / S9FLASH.CFG，含连灯）", "需先正常开机；连灯可选");
+        StepCard s = addStep(3, "④ 写入 SD 卡（S9AUTO.BIN / S9CORE.BIN / S9FLASH.CFG，含连灯）", "需先正常开机；连灯可选");
         tv4Status = s.status;
         TextView guide = Ui.body(a, "写入方式（推荐：相机 USB 大容量存储模式）\n"
                 + "1) 先按第③步完成冷启动，让相机正常开机（不进服务模式）。\n"
                 + "2) 相机菜单把 USB 模式设为「USB 大容量存储」，再用数据线连手机。\n"
-                + "3) 点「选择 SD 卡目录并写入」，在文件选择器里选卡根目录。\n"
+                + "3) 首次写入点「选择 SD 卡目录并写入」；卡上已有旧文件要替换时点「更新 SD 卡文件（删旧换新）」，再在文件选择器里选卡根目录。\n"
                 + "4) 写入后逐文件回读校验。\n"
                 + "5) 先在系统里「安全弹出」再拔线，然后关机再开机一次。\n"
                 + "\n"
+                + "看不到 U 盘时先看下方「服务模式检测」：显示 04DA:2370 / 04DA:FFFE 说明相机还在服务模式，点「退出服务模式」再按提示断电重启；显示 04DA:2372 才是正常模式。\n"
                 + "选不到 U 盘时改用「导出到手机存储」，再把三个文件复制到卡根。\n"
                 + "连灯可选：回灯光页连一次可自动填 MAC，也可手填或留空。");
         s.body.addView(guide, new LinearLayout.LayoutParams(-1, -2));
+
+        s.body.addView(Ui.sectionTitle(a, "服务模式检测 / 退出（卡在服务模式时用）"));
+        tvServiceStatus = Ui.text(a, "服务模式检测：…", 12, M3.ON_SURFACE_VARIANT, false);
+        tvServiceStatus.setLineSpacing(Ui.dp(a, 2), 1f);
+        s.body.addView(tvServiceStatus, new LinearLayout.LayoutParams(-1, -2));
+        btnExitService = Ui.button(a, "退出服务模式（清除 0x9340）", Ui.BTN_SECONDARY, new View.OnClickListener() {
+            @Override public void onClick(View v) { doExitServiceMode(); }
+        });
+        s.body.addView(btnExitService, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S2, 0, 0));
+        s.body.addView(Ui.caption(a, "卡在服务模式（枚举为 04DA:2370 / 04DA:FFFE，手机看不到 U 盘）时用：App 自动检测当前 USB 模式，清除 RAM 选择子 0x9340=0 并回读确认，随后按提示拔线 → 直接拆电池 30 秒 → 装回正常开机。已是正常模式 04DA:2372 无需操作。"),
+                Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
         s.body.addView(Ui.caption(a, "灯 MAC（可选，用于生成 S9FLASH.CFG）"),
                 Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
@@ -535,9 +636,15 @@ public final class DeployPage {
         s.body.addView(tv3Files, Ui.lpMargin(a, -1, -2, 0, Ui.S3, 0, 0));
 
         btnTree = Ui.button(a, "选择 SD 卡目录并写入", Ui.BTN_PRIMARY, new View.OnClickListener() {
-            @Override public void onClick(View v) { openTreePicker(); }
+            @Override public void onClick(View v) { openTreePicker(TREE_WRITE); }
         });
         s.body.addView(btnTree, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S3, 0, 0));
+        btnUpdate = Ui.button(a, "更新 SD 卡文件（删旧换新）", Ui.BTN_SECONDARY, new View.OnClickListener() {
+            @Override public void onClick(View v) { openTreePicker(TREE_UPDATE); }
+        });
+        s.body.addView(btnUpdate, Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S2, 0, 0));
+        s.body.addView(Ui.caption(a, "卡根已有旧版 S9AUTO.BIN / S9CORE.BIN / S9FLASH.CFG 时用「更新」：先删掉旧文件再写新版，逐文件回读校验；不改其他文件。"),
+                Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         btnExport = Ui.button(a, "导出到手机存储（手动拷卡用）", Ui.BTN_SECONDARY, new View.OnClickListener() {
             @Override public void onClick(View v) { doExport(); }
         });
@@ -547,7 +654,7 @@ public final class DeployPage {
     }
 
     private void buildStep3() {
-        StepCard s = addStep("③ 冷启动（拔线 → 直接拆电池 30 秒 → 装回正常开机）", "刷入/还原完成后必做；本步不需要在 App 里点按钮");
+        StepCard s = addStep(2, "③ 冷启动（拔线 → 直接拆电池 30 秒 → 装回正常开机）", "刷入/还原完成后必做；本步不需要在 App 里点按钮");
         tv3Status = s.status;
         TextView tip = Ui.body(a, "刷入或还原完成后，按以下顺序操作：\n"
                 + "1) 拔掉 USB / OTG 线，相机保持开机；\n"
@@ -592,8 +699,24 @@ public final class DeployPage {
             @Override public void run() {
                 if (tvHeadState == null) return;
                 if (flash == null || curState < 0) {
-                    tvHeadState.setText("相机：未连接（到第①步连接并只读检查）");
-                    tvHeadState.setTextColor(M3.ON_SURFACE_VARIANT);
+                    UsbManager umHead = (UsbManager) a.getSystemService(Context.USB_SERVICE);
+                    int m = usbMode(umHead);
+                    if (m == USB_NORMAL) {
+                        int pid = usbNormalPid(umHead);
+                        tvHeadState.setText(pid == S9Console.PID_NORMAL
+                                ? "相机：正常模式（04DA:2372 · USB 大容量存储）✓ 不在服务模式"
+                                : String.format(Locale.US, "相机：正常模式（04DA:%04X）✓ 不在服务模式", pid));
+                        tvHeadState.setTextColor(M3.OK);
+                    } else if (m == USB_SERVICE_CONSOLE) {
+                        tvHeadState.setText("相机：服务模式（04DA:FFFE 控制台）· 到第①步连接，或在第④步退出服务模式");
+                        tvHeadState.setTextColor(M3.WARN);
+                    } else if (m == USB_SERVICE_BOOT) {
+                        tvHeadState.setText("相机：服务模式（04DA:2370）· 到第①步连接，或在第④步退出服务模式");
+                        tvHeadState.setTextColor(M3.WARN);
+                    } else {
+                        tvHeadState.setText("相机：未连接（到第①步连接并只读检查）");
+                        tvHeadState.setTextColor(M3.ON_SURFACE_VARIANT);
+                    }
                 } else {
                     tvHeadState.setText("相机：" + curModel + " / FW " + curFw + " · Flash State "
                             + curState + "（" + stateMeaning(curState) + "）");
@@ -635,8 +758,12 @@ public final class DeployPage {
                 setEnabled(btnProbeState, canAct);
                 setEnabled(btnExport, !busy);
                 setEnabled(btnTree, !busy);
+                setEnabled(btnUpdate, !busy);
                 setEnabled(btnLamp, !busy);
                 setEnabled(btnReadMac, !busy);
+                setEnabled(btnExitService, !busy);
+                setEnabled(btnDeleteSd, !busy);
+                refreshServiceUiOnUi();
             }
         });
     }
@@ -645,6 +772,63 @@ public final class DeployPage {
         if (b == null) return;
         b.setEnabled(en);
         b.setAlpha(en ? 1f : 0.4f);
+    }
+
+    /** 只读 UsbManager 设备列表判断当前相机 USB 模式（不打开设备、不写任何东西）。 */
+    private static int usbMode(UsbManager um) {
+        if (um == null) return USB_NONE;
+        if (S9Console.find(um, S9Console.PID_CDC) != null) return USB_SERVICE_CONSOLE;
+        if (S9Console.find(um, S9Console.PID_SERVICE) != null) return USB_SERVICE_BOOT;
+        if (usbNormalPid(um) != 0) return USB_NORMAL;
+        return USB_NONE;
+    }
+
+    /** 非服务模式的松下（VID 04DA）USB 设备 PID：正常开机可能是 04DA:2372（大容量存储）或 04DA:2381（HID）等，无则 0。 */
+    private static int usbNormalPid(UsbManager um) {
+        if (um == null) return 0;
+        try {
+            for (UsbDevice d : um.getDeviceList().values()) {
+                if (d == null || d.getVendorId() != S9Console.VID) continue;
+                int pid = d.getProductId();
+                if (pid != S9Console.PID_CDC && pid != S9Console.PID_SERVICE) return pid;
+            }
+        } catch (Throwable ignored) { }
+        return 0;
+    }
+
+    /** 刷新第④步「服务模式检测」状态行：只根据 USB 枚举判断是否在服务模式，不写任何东西。 */
+    private void refreshServiceUiOnUi() {
+        if (tvServiceStatus == null) return;
+        int mode = usbMode((UsbManager) a.getSystemService(Context.USB_SERVICE));
+        String base;
+        int color;
+        if (mode == USB_NORMAL) {
+            int pid = usbNormalPid((UsbManager) a.getSystemService(Context.USB_SERVICE));
+            String tag = pid == S9Console.PID_NORMAL
+                    ? "正常模式（04DA:2372 · USB 大容量存储）"
+                    : String.format(Locale.US, "非服务模式（04DA:%04X）", pid);
+            boolean exited = exitGuide != null;
+            exitGuide = null;
+            base = "服务模式检测：" + tag + (exited ? " ✓ 已退出服务模式" : " ✓ 未处于服务模式");
+            color = M3.OK;
+            if (exited) log("检测到" + tag + "：已退出服务模式 ✓");
+        } else if (mode == USB_SERVICE_CONSOLE) {
+            base = "服务模式检测：检测到服务模式（04DA:FFFE 控制台）→ 可点下方「退出服务模式」";
+            color = M3.WARN;
+        } else if (mode == USB_SERVICE_BOOT) {
+            base = "服务模式检测：检测到服务模式（04DA:2370 · 串口未开）→ 可点下方「退出服务模式」";
+            color = M3.WARN;
+        } else {
+            base = "服务模式检测：未检测到相机（OTG 接好后自动显示；正常模式应为 04DA:2372）";
+            color = M3.ON_SURFACE_VARIANT;
+        }
+        if (exitGuide != null) {
+            tvServiceStatus.setText(base + "\n" + exitGuide);
+            tvServiceStatus.setTextColor(M3.WARN);
+        } else {
+            tvServiceStatus.setText(base);
+            tvServiceStatus.setTextColor(color);
+        }
     }
 
     private void refreshLampUi() {
@@ -957,6 +1141,114 @@ public final class DeployPage {
         });
     }
 
+    // ================= ④ 退出服务模式（清除 0x9340） =================
+
+    private void doExitServiceMode() {
+        runJob("退出服务模式", new Job() {
+            @Override public void run() throws Exception {
+                UsbManager um = (UsbManager) a.getSystemService(Context.USB_SERVICE);
+                if (um == null) throw new IOException("系统没有 USB 服务");
+                UsbDevice cdc = S9Console.find(um, S9Console.PID_CDC);
+                UsbDevice svc = S9Console.find(um, S9Console.PID_SERVICE);
+                if (cdc == null && svc == null) {
+                    if (S9Console.find(um, S9Console.PID_NORMAL) != null) {
+                        log("检测到正常模式 04DA:2372：不在服务模式，无需退出");
+                        snackLater("相机已是正常模式 04DA:2372，无需退出服务模式");
+                        return;
+                    }
+                    log("未检测到相机（04DA:2370 / 04DA:FFFE 都不在）");
+                    snackLater("未检测到相机：请确认 OTG 线与相机连接；正常模式应为 04DA:2372");
+                    return;
+                }
+                if (flash != null || link != null) {
+                    log("退出服务模式要先重开 USB 接口：已关闭向导当前会话；之后需要刷写请重新做第①步");
+                    dropSessionSilently();
+                    usbStale = true;
+                    setText(tv1Status, "退出服务模式：已关闭当前会话；需要刷写时请重新做第①步「连接并只读检查」");
+                }
+                int before, after;
+                if (cdc != null) {
+                    log("检测到服务模式 04DA:FFFE 控制台：申请 USB 权限并读取 0x9340…");
+                    requestPermissionBlocking(um, cdc);
+                    S9Console c = S9Console.open(um, cdc);
+                    try {
+                        try { c.command("version", 4000); }
+                        catch (IOException ve) { log("version 预热失败（继续尝试读取）：" + msgOf(ve)); }
+                        try {
+                            before = c.readOw(SELECTOR);
+                        } catch (IOException e1) {
+                            log("read_ow 首次失败，尝试恢复控制台：" + msgOf(e1));
+                            c.recover();
+                            before = c.readOw(SELECTOR);
+                        }
+                        log(String.format(Locale.US, "0x9340 当前 = 0x%04X", before));
+                        if (before != 0 && before != 1) {
+                            throw new IOException(String.format(Locale.US, "0x9340 读数异常：0x%04X，未写入", before));
+                        }
+                        if (before == 1) {
+                            c.writeOw(0, SELECTOR);
+                            Thread.sleep(300);
+                            after = c.readOw(SELECTOR);
+                            log(String.format(Locale.US, "已写入 0x9340=0000，回读 = 0x%04X", after));
+                            if (after != 0) {
+                                throw new IOException(String.format(Locale.US, "0x9340 未清零：回读 0x%04X", after));
+                            }
+                        } else {
+                            after = 0;
+                            log("0x9340 已是 0000，无需写入");
+                        }
+                    } finally {
+                        try { c.close(); } catch (Throwable ignored) { }
+                    }
+                } else {
+                    log("检测到服务模式 04DA:2370（串口未开）：申请 USB 权限并读取配置库 0x9340…");
+                    requestPermissionBlocking(um, svc);
+                    S9ServiceUsb su = S9ServiceUsb.open(um, svc);
+                    try {
+                        S9ServiceUsb.Probe p = su.probe();
+                        log("04DA:2370 应答：型号 " + p.modelId + String.format(Locale.US,
+                                "，0x9340 live=0x%04X saved=0x%04X/0x%04X", p.wLive, p.w10, p.w11));
+                        if (!"DSCD641".equals(p.modelId == null ? "" : p.modelId.trim())) {
+                            throw new IOException("机型不符（" + p.modelId + "，期望 DSCD641），已中止");
+                        }
+                        if (p.w10 != 0 || p.w11 != 0) {
+                            throw new IOException(String.format(Locale.US,
+                                    "存档里的 0x9340 非原厂值（0x%04X / 0x%04X），已中止写入；请勿用电源开关关机", p.w10, p.w11));
+                        }
+                        before = p.wLive;
+                        if (before == 0) {
+                            after = 0;
+                            log("RAM 选择子 0x9340 已是 0000，无需写入");
+                        } else if (before == 1) {
+                            su.disableConsole(p);
+                            after = 0;
+                            log("已写入 RAM 选择子 0x9340=0000（ACK 全零 + live 回读一致 + 存档 bank 0x10/0x11 未变）");
+                        } else {
+                            throw new IOException(String.format(Locale.US, "0x9340 live 读数异常：0x%04X，未写入", before));
+                        }
+                    } finally {
+                        try { su.close(); } catch (Throwable ignored) { }
+                    }
+                }
+                String head = before == 1
+                        ? String.format(Locale.US, "✓ 已清除 0x9340（0x0001 → 0x%04X，已回读确认）。", after)
+                        : "✓ 0x9340 已是 0000（无需再清）。";
+                String tail = "请按顺序：① 拔掉 OTG 线，相机保持开机；② 不要先用电源开关关机，直接拆电池静置 30 秒；"
+                        + "③ 装回电池只拨电源开关正常开机（不要按三键）。重新接 OTG 后这里显示 04DA:2372 即退出成功。";
+                exitGuide = head + "\n" + tail;
+                log(head + tail);
+                snackLater(before == 1 ? "已清除 0x9340；请拔线后保持开机直接拆电池 30 秒，再正常开机"
+                        : "0x9340 已是 0000；请拔线后保持开机直接拆电池 30 秒，再正常开机");
+                updateButtons();
+            }
+        });
+    }
+
+    private static String msgOf(Throwable t) {
+        if (t == null) return "";
+        String m = t.getMessage();
+        return m == null || m.length() == 0 ? t.toString() : m;
+    }
     // ================= ③ 文件导出 / 写卡 =================
 
     private String currentMacInput() {
@@ -997,8 +1289,19 @@ public final class DeployPage {
         }).start();
     }
 
-    private void openTreePicker() {
+    private void confirmDeleteSd() {
         if (busy) { UiDialog.snack(a, "上一个操作还在执行，请稍等…"); return; }
+        UiDialog.confirm(a, "删除 SD 卡部署文件",
+                "只删除所选目录（请选 SD 卡根目录）里的部署文件：S9AUTO.BIN / S9CORE.BIN / S9FLASH.CFG，以及旧版自启包遗留的 S9PRMR.DAT（有才删）；照片和其他文件一律不动。",
+                "选择目录并删除", new Runnable() {
+                    @Override public void run() { openTreePicker(TREE_DELETE); }
+                },
+                "取消", null);
+    }
+
+    private void openTreePicker(int mode) {
+        if (busy) { UiDialog.snack(a, "上一个操作还在执行，请稍等…"); return; }
+        treeMode = mode;
         try {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -1009,16 +1312,56 @@ public final class DeployPage {
         }
     }
 
+    /** SAF 选目录返回：按当前模式走写入 / 更新 / 删除部署文件。 */
+    private void onTreePicked(final Uri uri) {
+        if (treeMode == TREE_DELETE) deleteTree(uri);
+        else writeTree(uri);
+    }
+
+    private void deleteTree(final Uri uri) {
+        runJob("删除 SD 卡部署文件", new Job() {
+            @Override public void run() throws Exception {
+                String res = S9Kit.deleteFromTree(a, uri, S9Kit.SD_DELETE_NAMES);
+                log("删除所选目录部署文件：\n" + res);
+                int deleted = 0, missing = 0, failed = 0;
+                if (res != null) {
+                    for (String line : res.split("\n")) {
+                        if (line.startsWith("已删除 ")) deleted++;
+                        else if (line.startsWith("未发现 ")) missing++;
+                        else if (line.startsWith("删除失败 ")) failed++;
+                    }
+                }
+                String msg = "已删除部署文件 " + deleted + " 个"
+                        + (missing > 0 ? "，未发现 " + missing + " 个" : "")
+                        + (failed > 0 ? "，失败 " + failed + " 个（见日志）" : "")
+                        + "；未触碰照片和其它文件。请先在系统里「安全移除 / 弹出」再拔线。";
+                setText(tvSdDelStatus, msg);
+                if (failed > 0) throw new IOException("有 " + failed + " 个部署文件删除失败（见日志），可到文件管理里手动删除");
+                snackLater("已删除 SD 卡部署文件 " + deleted + " 个" + (missing > 0 ? "（另 " + missing + " 个未发现）" : ""));
+            }
+        });
+    }
+
     private void writeTree(final Uri uri) {
-        runJob("写入 SD 卡目录", new Job() {
+        final boolean update = (treeMode == TREE_UPDATE);
+        runJob(update ? "更新 SD 卡目录（删旧换新）" : "写入 SD 卡目录", new Job() {
             @Override public void run() throws Exception {
                 List<S9Kit.Item> items = S9Kit.buildItems(a, currentMacInput());
                 itemsCache = items;
-                String res = S9Kit.writeToTree(a, uri, items);
-                log("写入所选目录成功：\n" + res);
+                String res = update ? S9Kit.updateTree(a, uri, items) : S9Kit.writeToTree(a, uri, items);
+                log((update ? "更新所选目录成功：\n" : "写入所选目录成功：\n") + res);
+                int deleted = 0;
+                if (update && res != null) {
+                    for (String line : res.split("\n")) {
+                        if (line.startsWith("已删除旧")) deleted++;
+                    }
+                }
                 boolean fsyncOk = res != null && !res.contains("fsync 未生效");
-                setText(tv4Status, (fsyncOk ? "已写入所选目录并逐文件回读校验 ✓（" : "已写入，但 fsync 未生效，数据可能未落盘 ⚠（")
-                        + items.size() + " 个文件，已对文件 fd 执行 fsync）。请先在系统通知栏/文件管理里「安全移除 / 弹出」该存储，再拔线取下 SD 卡。");
+                String head = update
+                        ? ("已更新所选目录（先删除旧文件 " + deleted + " 个，再写入并回读校验 " + items.size() + " 个文件")
+                        : ("已写入所选目录并逐文件回读校验 " + items.size() + " 个文件");
+                setText(tv4Status, (fsyncOk ? head + " ✓" : head + "，但 fsync 未生效，数据可能未落盘 ⚠")
+                        + "。请先在系统通知栏/文件管理里「安全移除 / 弹出」该存储，再拔线取下 SD 卡。");
             }
         });
     }

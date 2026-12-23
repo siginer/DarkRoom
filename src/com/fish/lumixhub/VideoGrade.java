@@ -28,10 +28,18 @@ public final class VideoGrade {
         public int saturation;
         public int temperature;
         public int tint;
+        int[][] curves;
+        float[][] points;
+        int[][] wheels=new int[3][2],hsl=new int[8][3];
+        public boolean advanced(){
+            if(GradeZones.active(wheels) || GradeZones.active(hsl))return true;
+            if(curves!=null)for(int[] c:curves)if(c!=null && !CurveLut.isIdentity(c))return true;
+            return false;
+        }
 
         public boolean isNeutral() {
             return exposure == 0 && contrast == 0 && highlights == 0 && shadows == 0
-                    && saturation == 0 && temperature == 0 && tint == 0;
+                    && saturation == 0 && temperature == 0 && tint == 0 && !advanced();
         }
 
         public void reset() {
@@ -41,7 +49,7 @@ public final class VideoGrade {
             shadows = 0;
             saturation = 0;
             temperature = 0;
-            tint = 0;
+            tint = 0; curves=null;points=null;wheels=new int[3][2];hsl=new int[8][3];
         }
 
         public Params copy() {
@@ -53,6 +61,10 @@ public final class VideoGrade {
             p.saturation = saturation;
             p.temperature = temperature;
             p.tint = tint;
+            if(curves!=null){p.curves=new int[curves.length][];for(int i=0;i<curves.length;i++)if(curves[i]!=null)p.curves[i]=curves[i].clone();}
+            if(points!=null){p.points=new float[points.length][];for(int i=0;i<points.length;i++)if(points[i]!=null)p.points[i]=points[i].clone();}
+            for(int i=0;i<3;i++)p.wheels[i]=wheels[i].clone();
+            for(int i=0;i<8;i++)p.hsl[i]=hsl[i].clone();
             return p;
         }
     }
@@ -128,6 +140,14 @@ public final class VideoGrade {
         rgb[0] = clamp01(r);
         rgb[1] = clamp01(g);
         rgb[2] = clamp01(b);
+        if(p.advanced()) {
+            GradeZones.wheels(rgb,p.wheels); GradeZones.hsl(rgb,p.hsl);
+            for(int ch=0;ch<3;ch++){
+                float k=clamp01(rgb[ch]);
+                if(p.curves!=null) { k=curve(p.curves[0],k); k=curve(p.curves[ch+1],k); }
+                rgb[ch]=k;
+            }
+        }
     }
 
     /** 整图调色（原地改 px，alpha 原样保留）；参数全 0 时直接返回。 */
@@ -158,6 +178,10 @@ public final class VideoGrade {
         }
     }
 
+    private static float curve(int[] lut,float input){
+        if(lut==null)return input;float x=input*255f;int a=(int)x,b=Math.min(255,a+1);
+        return (lut[a]+(lut[b]-lut[a])*(x-a))/255f;
+    }
     private static float clamp01(float v) {
         if (Float.isNaN(v)) return 0f;
         return v < 0f ? 0f : (v > 1f ? 1f : v);

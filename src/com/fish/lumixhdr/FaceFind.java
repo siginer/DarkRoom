@@ -27,9 +27,16 @@ public final class FaceFind {
     /** 依次尝试的旋转角（度）：0 先试，歪头再转正 */
     private static final float[] ANGLES = {0f, -18f, 18f, -36f, 36f};
 
-    /** 检测结果（geom 为 null = 没检出） */
+    /** 单人最多处理的人脸数（避免多人合照时内存/耗时失控） */
+    public static final int MAX_FACES = 4;
+
+    /** 检测结果（geom 为主脸；geoms 含全部可用人脸，按面积降序） */
     public static final class Found {
         public SlimFit.Geom geom;
+        public final java.util.ArrayList<SlimFit.Geom> geoms = new java.util.ArrayList<>();
+        /** 共检出多少张可用人脸（处理前，含因上限/手动选脸没有处理的） */
+        public int detected;
+        /** 实际参与处理的人脸数 */
         public int faces;
         /** 实际用的检测器：yunet / facedetector */
         public String kind = "";
@@ -42,77 +49,107 @@ public final class FaceFind {
      * 检测人脸：优先 Lab 自带的 ONNX Runtime + YuNet（检出率稳定），
      * 加载失败/异常时回落到 android.media.FaceDetector，并在日志里区分来源。
      */
-    public static Found find(Bitmap src, Context ctx) {
+    public static Found find(Bitmap src, Context ctx) {return find(src,ctx,-1,-1);}
+
+    public static Found find(Bitmap src, Context ctx, float anchorX, float anchorY) {
         if (src == null) {
             Found out = new Found();
             out.log = "没有可检测的图像";
             return out;
         }
+        final int sw = src.getWidth(), sh = src.getHeight();
         if (ctx != null) {
             try {
-                java.util.List<YuNet.Det> all = YuNet.detectAll(ctx, src);
+                java.util.List<YuNet.Det> all = detectYuNetAll(ctx, src);
                 if (all != null && !all.isEmpty()) {
-                    // 只美化主角：按面积降序取第一张，同面积取更靠画面中心的
-                    final float imgCx = src.getWidth() * 0.5f, imgCy = src.getHeight() * 0.5f;
-                    YuNet.Det main = all.get(0);
+                    final float imgCx = sw * 0.5f, imgCy = sh * 0.5f;
+                    // 先筛掉明显不成立的候选，再从「所有可用候选」里排序；
+                    // 旧逻辑先取最大框再判可用，最大框不合格就直接无脸，会漏掉画面里其他有效人脸。
+                    java.util.List<YuNet.Det> valid = new java.util.ArrayList<>();
+                    YuNet.Det rejected = null;
                     for (YuNet.Det d : all) {
-                        float am = main.w * main.h, ad = d.w * d.h;
-                        if (ad > am * 1.02f) { main = d; continue; }
-                        if (Math.abs(ad - am) <= am * 0.02f) {
-                            float dm = (main.x + main.w * 0.5f - imgCx) * (main.x + main.w * 0.5f - imgCx)
-                                    + (main.y + main.h * 0.5f - imgCy) * (main.y + main.h * 0.5f - imgCy);
-                            float dd = (d.x + d.w * 0.5f - imgCx) * (d.x + d.w * 0.5f - imgCx)
-                                    + (d.y + d.h * 0.5f - imgCy) * (d.y + d.h * 0.5f - imgCy);
-                            if (dd < dm) main = d;
+                        if (d == null || d.w <= 1f || d.h <= 1f) continue;
+                        float ap = (d.w * d.h) / (sw * (float) sh);
+                        float ar = d.w / Math.max(1f, d.h);
+                        if (usableFace(d.score, ap, ar, false)) valid.add(d);
+                        else if (rejected == null || d.w * d.h > rejected.w * rejected.h) rejected = d;
+                    }
+                    final int validTotal = valid.size();
+                    // 选脸（anchorX/anchorY）现在只决定「编辑哪张脸 / 这张脸的独立设置」……
+                    // 检测本身始终返回全部可用人脸，不再因为选了某张脸就把其他人排除掉。
+                    if (!valid.isEmpty()) {
+                        java.util.Collections.sort(valid, new java.util.Comparator<YuNet.Det>() {
+                            @Override public int compare(YuNet.Det a, YuNet.Det b) {
+                                float aa = a.w * a.h, ab = b.w * b.h;
+                                if (Math.abs(aa - ab) > Math.max(aa, ab) * 0.02f) return Float.compare(ab, aa);
+                                float da = (a.x + a.w * 0.5f - imgCx) * (a.x + a.w * 0.5f - imgCx)
+                                        + (a.y + a.h * 0.5f - imgCy) * (a.y + a.h * 0.5f - imgCy);
+                                float db = (b.x + b.w * 0.5f - imgCx) * (b.x + b.w * 0.5f - imgCx)
+                                        + (b.y + b.h * 0.5f - imgCy) * (b.y + b.h * 0.5f - imgCy);
+                                return Float.compare(da, db);
+                            }
+                        });
+                        Found out = new Found();
+                        out.kind = "yunet";
+                        int accepted = 0;
+                        YuNet.Det mainDet = null;
+                        for (YuNet.Det d : valid) {
+                            if (out.geoms.size() >= MAX_FACES) {
+                                // 名额已满：仍要过一遍筛除，才能正确统计「共检出多少张」；但不参与处理
+                                boolean[] chk = new boolean[1];
+                                SlimFit.Geom probe = geomFromLandmarks(ctx, src, d, chk);
+                                if (probe == null && chk[0] && skinFraction(src, d) < 0.22f) continue;
+                                accepted++;
+                                continue;
+                            }
+                            boolean[] rej = new boolean[1];
+                            SlimFit.Geom gl = geomFromLandmarks(ctx, src, d, rej);
+                            if (gl == null && rej[0]) {
+                                // 478 模型明确判「非人脸」：再用肤色证据复核，避免红花 / 纹理被当成脸
+                                float sk = skinFraction(src, d);
+                                if (sk < 0.22f) {
+                                    Log.d("LumixFaceLand", "丢弃非人脸候选 " + fmt(d.score)
+                                            + " @" + Math.round(d.x) + "," + Math.round(d.y)
+                                            + " " + Math.round(d.w) + "x" + Math.round(d.h)
+                                            + " 肤色占比=" + Math.round(sk * 100) + "%");
+                                    continue;
+                                }
+                            }
+                            if (gl == null) gl = geomFromYuNet(d);
+                            if (gl != null) {
+                                accepted++;
+                                out.geoms.add(gl);
+                                if (mainDet == null) mainDet = d;
+                            }
                         }
-                    }
-                    // 主角闸门：面积 ≥ 全图 0.5%、宽高比 0.6~1.1
-                    float areaPct = (main.w * main.h) / ((float) src.getWidth() * src.getHeight());
-                    float ar = main.w / Math.max(1f, main.h);
-                    int others = 0;
-                    for (YuNet.Det d : all) {
-                        if (d == main) continue;
-                        if (d.w * d.h >= main.w * main.h * 0.35f) others++;   // ≥35% 主脸才算是「另一张脸」
-                    }
-                    Found out = new Found();
-                    out.faces = all.size();
-                    out.kind = "yunet";
-                    // v18.1：按用户要求 —— 【不做面积过滤】。
-                    // 全身照的脸只占画面 0.2%~0.5%，但那就是这张照片唯一的主角，必须处理。
-                    // 这里只挡「明显不是脸」的误检（<0.02% 面积、极度畸形比例），
-                    // 主体选择已经由上面的「面积降序 + 同面积取靠中心」保证了。
-                    // v64：统一「够不够做人像美化」的判定（之前这里放得太松，
-                    // 风景照/纹理也会被当成脸 → 自动美化会去美化风景，
-                    // 而手动保存时引擎又判没有脸，前后矛盾）。
-                    if (!usableFace(main.score, areaPct, ar, true)) {
-                        out.geom = null;
-                        out.log = "没有识别到可用的人脸（面积 " + Math.round(areaPct * 1000) / 10f
-                                + "%、宽高比 " + Math.round(ar * 100) / 100f
-                                + "、置信 " + fmt(main.score) + "）";
-                        return out;
-                    }
-                    // 优先：ONNX 478 点（真实下颌线/脸颊/眼轮廓）；失败自动回落 YuNet 框+5点
-                    SlimFit.Geom gl = geomFromLandmarks(ctx, src, main);
-                    if (gl != null) {
-                        out.geom = gl;
-                        out.log = "关键点来源=ONNX478 · 478 点 · 置信 " + fmt(main.score)
+                        if (out.geoms.isEmpty()) {
+                            out.log = "没有识别到可用的人脸";
+                            return out;
+                        }
+                        out.geom = out.geoms.get(0);
+                        final int total = accepted;
+                        out.detected = total;
+                        out.faces = out.geoms.size();
+                        if (mainDet == null) mainDet = valid.get(0);
+                        float areaPct = (mainDet.w * mainDet.h) / (sw * (float) sh);
+                        String srcName = "onnx478".equals(out.geom.source) ? "ONNX478" : "YuNet5";
+                        out.log = "关键点来源=" + srcName
+                                + " · 共检出 " + total + " 张脸，处理 " + out.geoms.size() + " 张"
+                                + " · 主脸置信 " + fmt(mainDet.score)
                                 + " · 面积 " + Math.round(areaPct * 1000) / 10f + "%"
-                                + " · 脸宽 " + Math.round(gl.fw) + "px 眼距 " + Math.round(gl.ed) + "px"
-                                + (others > 0 ? " · 忽略其他 " + others + " 张脸" : "");
+                                + " · 脸宽 " + Math.round(out.geom.fw) + "px 眼距 " + Math.round(out.geom.ed) + "px"
+                                + (total > MAX_FACES ? " · 超过上限，仅处理最大的 " + MAX_FACES + " 张" : "");
                         return out;
                     }
-                    out.geom = geomFromYuNet(main);
-                    out.kind = "yunet5";
-                    out.log = "关键点来源=YuNet5（ONNX478 不可用/失败）· 置信 " + fmt(main.score)
-                            + " · 面积 " + Math.round(areaPct * 1000) / 10f + "%"
-                            + (others > 0 ? " · 忽略其他 " + others + " 张脸" : "");
-                    return out;
                 }
             } catch (Throwable ignored) { }
         }
         Found f = findFaceDetector(src);
         f.kind = "facedetector";
         if (f.geom != null) {
+            f.geoms.add(f.geom);
+            f.detected = 1;
+            f.faces = f.geoms.size();
             f.log = "FaceDetector 人脸 · 眼距 " + Math.round(f.geom.ed) + "px";
             f.geom.source = "facedetector";
         } else {
@@ -120,6 +157,103 @@ public final class FaceFind {
                     + " · FaceDetector 亦未检出）";
         }
         return f;
+    }
+
+    /**
+     * YuNet 多次检测：整图一次 + 四角重叠分块各一次，再按框重合 / 中心距离做 NMS 合并。
+     * 分块让合照、全身照里的小脸在 640 输入中占比更大；整图保证大脸和中间人物不丢。
+     */
+    private static java.util.List<YuNet.Det> detectYuNetAll(Context ctx, Bitmap src) {
+        final int w = src.getWidth(), h = src.getHeight();
+        java.util.List<YuNet.Det> out = new java.util.ArrayList<>();
+        // 整图检测优先：整图框完整，合并重复时不会被分块里的高分残框替换
+        java.util.List<YuNet.Det> full = YuNet.detectAll(ctx, src);
+        if (full != null) {
+            java.util.Collections.sort(full, new java.util.Comparator<YuNet.Det>() {
+                @Override public int compare(YuNet.Det a, YuNet.Det b) { return Float.compare(b.score, a.score); }
+            });
+            for (YuNet.Det d : full) {
+                if (d == null || d.score < 0.35f) continue;
+                float ap = (d.w * d.h) / (w * (float) h);
+                float ar = d.w / Math.max(1f, d.h);
+                if (!usableFace(d.score, ap, ar, false)) continue;
+                boolean dup = false;
+                for (YuNet.Det o : out) if (similarDet(d, o)) { dup = true; break; }
+                if (!dup) out.add(d);
+            }
+        }
+        if (Math.max(w, h) >= 720) {
+            int tw = Math.max(64, Math.round(w * 0.62f));
+            int th = Math.max(64, Math.round(h * 0.62f));
+            int[][] origins = {{0, 0}, {w - tw, 0}, {0, h - th}, {w - tw, h - th}};
+            java.util.List<YuNet.Det> tileDets = new java.util.ArrayList<>();
+            for (int[] o : origins) {
+                if (o[0] < 0 || o[1] < 0 || o[0] + tw > w || o[1] + th > h) continue;
+                // 该分块边界落在原图内部时，贴边的检测框是被裁掉的残脸，直接丢弃
+                final boolean interiorLeft = o[0] > 0;
+                final boolean interiorRight = o[0] + tw < w;
+                final boolean interiorTop = o[1] > 0;
+                final boolean interiorBottom = o[1] + th < h;
+                Bitmap tile = null;
+                try {
+                    tile = Bitmap.createBitmap(src, o[0], o[1], tw, th);
+                    java.util.List<YuNet.Det> ds = YuNet.detectAll(ctx, tile);
+                    if (ds != null) {
+                        for (YuNet.Det d : ds) {
+                            if (d == null) continue;
+                            final float edge = 3f;
+                            if (interiorLeft && d.x <= edge) continue;
+                            if (interiorTop && d.y <= edge) continue;
+                            if (interiorRight && d.x + d.w >= tw - edge) continue;
+                            if (interiorBottom && d.y + d.h >= th - edge) continue;
+                            YuNet.Det m = new YuNet.Det();
+                            m.score = d.score;
+                            m.x = d.x + o[0];
+                            m.y = d.y + o[1];
+                            m.w = d.w;
+                            m.h = d.h;
+                            m.kps = new float[d.kps.length];
+                            for (int k = 0; k + 1 < m.kps.length; k += 2) {
+                                m.kps[k] = d.kps[k] + o[0];
+                                m.kps[k + 1] = d.kps[k + 1] + o[1];
+                            }
+                            float ap = (m.w * m.h) / (w * (float) h);
+                            float ar = m.w / Math.max(1f, m.h);
+                            if (!usableFace(m.score, ap, ar, false)) continue;
+                            tileDets.add(m);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (tile != null && !tile.isRecycled() && tile != src) {
+                        try { tile.recycle(); } catch (Throwable ignored) { }
+                    }
+                }
+            }
+            java.util.Collections.sort(tileDets, new java.util.Comparator<YuNet.Det>() {
+                @Override public int compare(YuNet.Det a, YuNet.Det b) { return Float.compare(b.score, a.score); }
+            });
+            for (YuNet.Det d : tileDets) {
+                boolean dup = false;
+                for (YuNet.Det o : out) if (similarDet(d, o)) { dup = true; break; }
+                if (!dup) out.add(d);
+            }
+        }
+        return out;
+    }
+
+    private static boolean similarDet(YuNet.Det a, YuNet.Det b) {
+        float ix0 = Math.max(a.x, b.x), iy0 = Math.max(a.y, b.y);
+        float ix1 = Math.min(a.x + a.w, b.x + b.w), iy1 = Math.min(a.y + a.h, b.y + b.h);
+        float iw = Math.max(0f, ix1 - ix0), ih = Math.max(0f, iy1 - iy0);
+        float inter = iw * ih;
+        float uni = a.w * a.h + b.w * b.h - inter;
+        if (uni > 0f && inter / uni > 0.25f) return true;
+        float ax = a.x + a.w * 0.5f, ay = a.y + a.h * 0.5f;
+        float bx = b.x + b.w * 0.5f, by = b.y + b.h * 0.5f;
+        float md = Math.min(Math.min(a.w, a.h), Math.min(b.w, b.h));
+        float dx = ax - bx, dy = ay - by;
+        return dx * dx + dy * dy < md * md * 0.16f;
     }
 
     /** 只走系统 FaceDetector（老路径，留作回落/对照） */
@@ -262,10 +396,11 @@ public final class FaceFind {
      * ONNX 478 点 → 统一人脸几何（框沿用 YuNet，五官/轮廓全部来自 478 点）。
      * 失败返回 null，调用方回落 geomFromYuNet。
      */
-    private static SlimFit.Geom geomFromLandmarks(Context ctx, Bitmap src, YuNet.Det d) {
+    private static SlimFit.Geom geomFromLandmarks(Context ctx, Bitmap src, YuNet.Det d, boolean[] rejected) {
         long t0 = System.currentTimeMillis();
         FaceLand.Res r = FaceLand.detect(ctx, src, d);
-        if (r == null || r.pts == null || r.pts.length < 956) return null;
+        if (r == null) return null;                        // 模型不可用/异常 → 调用方回落 YuNet 框+5点
+        if (r.pts == null || r.pts.length < 956) { rejected[0] = true; return null; }   // 模型判非人脸
         final float[] lm = r.pts;
         float lx = 0, ly = 0, rx = 0, ry = 0;
         int[] el = SlimFit.LM_EYE_L, er = SlimFit.LM_EYE_R;
@@ -304,25 +439,74 @@ public final class FaceFind {
         return g;
     }
 
+    /** 候选框中心区域里肤色像素占比：用来否决「478 模型判非人脸 + 颜色不像皮肤」的误检（如红花、纹理）。 */
+    private static float skinFraction(Bitmap src, YuNet.Det d) {
+        if (src == null || src.isRecycled()) return 1f;
+        Bitmap crop = null, small = null;
+        try {
+            final int sw = src.getWidth(), sh = src.getHeight();
+            int x0 = Math.round(d.x + d.w * 0.15f), y0 = Math.round(d.y + d.h * 0.15f);
+            int x1 = Math.round(d.x + d.w * 0.85f), y1 = Math.round(d.y + d.h * 0.85f);
+            x0 = Math.max(0, Math.min(sw - 2, x0)); y0 = Math.max(0, Math.min(sh - 2, y0));
+            x1 = Math.max(x0 + 2, Math.min(sw, x1)); y1 = Math.max(y0 + 2, Math.min(sh, y1));
+            int cw = x1 - x0, ch = y1 - y0;
+            if (cw < 4 || ch < 4) return 1f;
+            crop = Bitmap.createBitmap(src, x0, y0, cw, ch);
+            small = Bitmap.createScaledBitmap(crop, 24, 24, true);
+            int[] px = new int[24 * 24];
+            small.getPixels(px, 0, 24, 0, 0, 24, 24);
+            int skin = 0;
+            for (int c : px) {
+                int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+                int y = (77 * r + 150 * g + 29 * b) >> 8;
+                if (y < 45 || y > 245) continue;
+                int cb = 128 + ((-43 * r - 85 * g + 128 * b) >> 8);
+                int cr = 128 + ((128 * r - 107 * g - 21 * b) >> 8);
+                if (cb >= 74 && cb <= 130 && cr >= 131 && cr <= 178 && r >= g && r >= b - 6) skin++;
+            }
+            return skin / (float) px.length;
+        } catch (Throwable t) {
+            return 1f;
+        } finally {
+            try { if (small != null && small != crop && !small.isRecycled()) small.recycle(); } catch (Throwable ignored) { }
+            try { if (crop != null && crop != src && !crop.isRecycled()) crop.recycle(); } catch (Throwable ignored) { }
+        }
+    }
+
     /** YuNet 输出 → 统一的人脸几何（框 + 双眼 + 5 关键点） */
     private static SlimFit.Geom geomFromYuNet(YuNet.Det d) {
         SlimFit.Geom g = new SlimFit.Geom();
         float ex = d.kps[2] - d.kps[0];
         float ey = d.kps[3] - d.kps[1];
         float ed = (float) Math.sqrt(ex * ex + ey * ey);
-        if (ed < 4f) ed = Math.max(4f, d.w * 0.4f);
-        g.ed = ed;
-        g.ux = ex / ed;
-        g.uy = ey / ed;
-        g.cx = (d.kps[0] + d.kps[2]) * 0.5f;
-        g.cy = (d.kps[1] + d.kps[3]) * 0.5f;
-        g.vx = -g.uy;
-        g.vy = g.ux;
-        if (g.vy < 0f) { g.vx = -g.vx; g.vy = -g.vy; }   // v 永远朝下
-        g.ex1 = d.kps[0];
-        g.ey1 = d.kps[1];
-        g.ex2 = d.kps[2];
-        g.ey2 = d.kps[3];
+        final float boxW = Math.max(8f, d.w), boxH = Math.max(8f, d.h);
+        // 侧脸 / 大角度时 YuNet 的 5 点会收拢（实测脸宽 123px 眼距仅 11px）：
+        // 此时继续用眼距建椭圆/ROI 只会覆盖脸上一小块 —— 改用检测框推回完整脸部范围。
+        if (ed < boxW * 0.22f) {
+            ed = boxW * 0.32f;
+            g.kpsSynthetic = true;
+            g.ed = ed;
+            g.ux = 1f; g.uy = 0f;
+            g.vx = 0f; g.vy = 1f;
+            g.cx = d.x + d.w * 0.5f;
+            g.cy = d.y + d.h * 0.42f;
+            g.ex1 = g.cx - ed * 0.5f; g.ey1 = g.cy;
+            g.ex2 = g.cx + ed * 0.5f; g.ey2 = g.cy;
+        } else {
+            if (ed < 4f) ed = Math.max(4f, d.w * 0.4f);
+            g.ed = ed;
+            g.ux = ex / ed;
+            g.uy = ey / ed;
+            g.cx = (d.kps[0] + d.kps[2]) * 0.5f;
+            g.cy = (d.kps[1] + d.kps[3]) * 0.5f;
+            g.vx = -g.uy;
+            g.vy = g.ux;
+            if (g.vy < 0f) { g.vx = -g.vx; g.vy = -g.vy; }   // v 永远朝下
+            g.ex1 = d.kps[0];
+            g.ey1 = d.kps[1];
+            g.ex2 = d.kps[2];
+            g.ey2 = d.kps[3];
+        }
         // 脸宽用 YuNet 框宽（≈2.4×眼距）；fh = 0.62×框高 = 眼睛→下巴（PC 实测比例）
         g.fw = Math.max(24f, d.w);
         g.fh = Math.max(16f, d.h * 0.62f);
@@ -344,9 +528,11 @@ public final class FaceFind {
      *   · 有 478 点（说明五官结构成立）可以放宽置信度，只有 5 点时要求更高
      */
     public static boolean usableFace(float score, float areaPct, float ar, boolean has478) {
-        if (areaPct < 0.0015f || areaPct > 0.75f) return false;
-        if (ar < 0.60f || ar > 1.40f) return false;
-        return has478 ? score >= 0.60f : score >= 0.85f;
+        if (areaPct < 0.0006f || areaPct > 0.85f) return false;
+        if (ar < 0.42f || ar > 1.85f) return false;     // 允许 3/4 侧脸与轻微歪头
+        float min = has478 ? 0.50f : 0.56f;
+        if (areaPct < 0.0025f) min = Math.max(min, 0.68f);   // 很小的脸要求更高置信，压误检
+        return score >= min;
     }
 
     private static String fmt(float v) {

@@ -42,6 +42,27 @@ public final class HdrState {
         sp = c.getApplicationContext().getSharedPreferences(PREF, Context.MODE_PRIVATE);
     }
 
+    public int getQuality() { return Math.max(0,Math.min(2,sp.getInt("studio_quality",0))); }
+    public void setQuality(int value) { sp.edit().putInt("studio_quality",value).apply(); }
+    public int getGhost() { return Math.max(0,Math.min(3,sp.getInt("studio_ghost",2))); }
+    public void setGhost(int value) { sp.edit().putInt("studio_ghost",value).apply(); }
+    public void setRotation(boolean value) { sp.edit().putBoolean("studio_rotation",value).apply(); }
+    public boolean getRotation() { return sp.getBoolean("studio_rotation",false); }
+    public void setReference(List<Rw2Exif> g,int index) {
+        sp.edit().putInt("ref_"+fingerprint(g),index).apply();
+    }
+    public int reference(List<Rw2Exif> g) {
+        int i=sp.getInt("ref_"+fingerprint(g),-1);
+        if (i>=0 && i<g.size()) return i;
+        int best=0; for(int k=1;k<g.size();k++) if(Math.abs(g.get(k).ev)<Math.abs(g.get(best).ev)) best=k;
+        return best;
+    }
+    public FullResMerger.Options options(boolean preview,boolean motion) {
+        FullResMerger.Options o=new FullResMerger.Options();
+        o.quality=getQuality();o.ghost=getGhost();o.rotation=getRotation();o.preview=preview;o.showMotion=motion;
+        return o;
+    }
+
     public static String fingerprint(List<Rw2Exif> group) {
         StringBuilder sb = new StringBuilder();
         for (Rw2Exif e : group) {
@@ -76,12 +97,31 @@ public final class HdrState {
             if (sb.length() > 0) sb.append(',');
             sb.append(list.get(i));
         }
-        sp.edit().putString(KEY_DONE, sb.toString()).apply();
+        android.content.SharedPreferences.Editor edit = sp.edit().putString(KEY_DONE, sb.toString());
+        for (int i = 0; i < from; i++) edit.remove("output_" + list.get(i));
+        edit.apply();
+    }
+
+    /** 已验证的组输出按组、按目录索引，避免同名跨卡串图。 */
+    public void rememberOutput(String key, File file) {
+        if (file == null || !file.isFile()) return;
+        sp.edit().putString("output_" + key, file.getAbsolutePath()).apply();
+    }
+
+    public File outputFor(List<Rw2Exif> group) {
+        if (group == null || group.isEmpty()) return null;
+        String path = sp.getString("output_" + fingerprint(group), "");
+        if (path == null || path.isEmpty()) return null;
+        File output = new File(path), parent = new File(group.get(0).path).getParentFile();
+        if (parent == null || !parent.equals(output.getParentFile()) || isOutputIgnored(output)) return null;
+        return output.isFile() && output.length() > 0 ? output : null;
     }
 
     public void clear() {
         // 记录清除时间：旧成片继续留在相册里，但 HDR 页不再拿它当「已合成」。
-        sp.edit().remove(KEY_DONE).putLong(KEY_CLEAR_AT, System.currentTimeMillis()).apply();
+        android.content.SharedPreferences.Editor edit = sp.edit().remove(KEY_DONE);
+        for (String key : sp.getAll().keySet()) if (key.startsWith("output_")) edit.remove(key);
+        edit.putLong(KEY_CLEAR_AT, System.currentTimeMillis()).apply();
     }
 
     /**
