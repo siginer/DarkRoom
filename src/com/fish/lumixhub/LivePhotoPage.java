@@ -28,7 +28,7 @@ import java.util.Locale;
 
 /**
  * 视频转 Live（动态照片）页：在时间轴上拖出 1~10 秒的一段，再拖一个封面帧，
- * 导出成 Android Motion Photo（单个 .jpg，系统相册与 Google Photos 会识别成动态照片）。
+ * 导出成 Android Motion Photo（单个 .jpg，需相册支持）。
  *
  * <p>原视频不动，导出的是新文件。动态片段保留原声（与页面常量 {@link #WITH_AUDIO} 一致）。</p>
  *
@@ -51,8 +51,6 @@ public final class LivePhotoPage {
     private static final long DEFAULT_LEN_US = 3000000L;
     /** 动态片段是否带原声。 */
     private static final boolean WITH_AUDIO = true;
-    /** 是否额外输出 iPhone 实况配对（当前不做）。 */
-    private static final boolean IOS_PAIR = false;
     /** 时间轴缩略图张数。 */
     private static final int STRIP_FRAMES = 8;
 
@@ -91,6 +89,9 @@ public final class LivePhotoPage {
     private volatile String exportStage = "";
     private volatile long exportStartMs;
     private LivePhotoExport job;
+    private int liveFormat = LivePhotoExport.Options.FORMAT_APPLE;
+    private Ui.Chip fmtApple, fmtHuawei, fmtAndroid;
+    private TextView fmtHintTv;
 
     /** 预览渲染：同一时间只跑一个线程，连续拖动时合并请求。 */
     private int previewGen;
@@ -188,8 +189,7 @@ public final class LivePhotoPage {
         statusTv = Ui.body(a, "正在读取视频…");
         hrow.addView(statusTv, new LinearLayout.LayoutParams(0, -2, 1f));
         head.addView(hrow, new LinearLayout.LayoutParams(-1, -2));
-        head.addView(Ui.caption(a, "导出成 Android 动态照片（单个 .jpg），系统相册和 Google Photos 会识别；"
-                        + "原视频不动。"),
+        head.addView(Ui.caption(a, "按目标相册选择格式；不支持的相册只显示封面，传输时请发送原文件。"),
                 Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         col.addView(head, new LinearLayout.LayoutParams(-1, -2));
 
@@ -220,6 +220,28 @@ public final class LivePhotoPage {
         tlCard.addView(Ui.caption(a, "拖两端圆点改范围（1~10 秒），拖选区里的竖线换封面帧。"),
                 Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
         body.addView(tlCard, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
+
+        // ---- 相册格式 ----
+        LinearLayout fmtCard = Ui.card(a, M3.SURFACE_CONTAINER, Ui.R_M, Ui.S3);
+        fmtCard.addView(Ui.caption(a, "保存为哪种实况"), new LinearLayout.LayoutParams(-1, -2));
+        fmtApple = Ui.chip(a, "苹果实况（iPhone）", liveFormat == LivePhotoExport.Options.FORMAT_APPLE);
+        fmtHuawei = Ui.chip(a, "华为 / 荣耀", liveFormat == LivePhotoExport.Options.FORMAT_HUAWEI);
+        fmtAndroid = Ui.chip(a, "安卓通用", liveFormat == LivePhotoExport.Options.FORMAT_ANDROID);
+        fmtApple.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setLiveFormat(LivePhotoExport.Options.FORMAT_APPLE); }
+        });
+        fmtHuawei.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setLiveFormat(LivePhotoExport.Options.FORMAT_HUAWEI); }
+        });
+        fmtAndroid.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setLiveFormat(LivePhotoExport.Options.FORMAT_ANDROID); }
+        });
+        fmtCard.addView(Ui.chipScroll(a, fmtApple, fmtHuawei, fmtAndroid),
+                Ui.lpMargin(a, -1, Ui.dp(a, Ui.TOUCH), 0, Ui.S2, 0, 0));
+        fmtHintTv = Ui.caption(a, "");
+        fmtCard.addView(fmtHintTv, new LinearLayout.LayoutParams(-1, -2));
+        setLiveFormat(liveFormat);
+        body.addView(fmtCard, Ui.lpMargin(a, -1, -2, 0, Ui.S2, 0, 0));
 
         // 横屏不再把正文拉满整屏：超宽屏按 contentMaxWidth 限宽居中
         Ui.addScrollBody(a, sc, body);
@@ -270,6 +292,24 @@ public final class LivePhotoPage {
         col.addView(bottom, new LinearLayout.LayoutParams(-1, -2));
 
         root.addView(col, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void setLiveFormat(int format) {
+        if (exporting) return;
+        if (format != LivePhotoExport.Options.FORMAT_APPLE && format != LivePhotoExport.Options.FORMAT_HUAWEI
+                && format != LivePhotoExport.Options.FORMAT_ANDROID)
+            format = LivePhotoExport.Options.FORMAT_APPLE;
+        liveFormat = format;
+        if (fmtApple != null) fmtApple.setOn(liveFormat == LivePhotoExport.Options.FORMAT_APPLE);
+        if (fmtHuawei != null) fmtHuawei.setOn(liveFormat == LivePhotoExport.Options.FORMAT_HUAWEI);
+        if (fmtAndroid != null) fmtAndroid.setOn(liveFormat == LivePhotoExport.Options.FORMAT_ANDROID);
+        if (fmtHintTv != null) {
+            fmtHintTv.setText(liveFormat == LivePhotoExport.Options.FORMAT_APPLE
+                    ? "苹果实况：保存 JPG + MOV + pvt.zip；解压后两份一起存入 iPhone 照片。"
+                    : liveFormat == LivePhotoExport.Options.FORMAT_HUAWEI
+                    ? "华为 / 荣耀图库：保存为 LIVE.jpg 原生动态照片。"
+                    : "Google 相册等：保存为 MP.jpg 通用动态照片。");
+        }
     }
 
     /** 预览区固定高度 + FIT_CENTER：竖屏视频不会把整页顶下去。 */
@@ -450,8 +490,11 @@ public final class LivePhotoPage {
         opt.endUs = endUs;
         opt.coverUs = coverUs;
         opt.withAudio = WITH_AUDIO;
-        opt.iosPair = IOS_PAIR;
+        opt.format = liveFormat;
         opt.maxLongSide = 1920;
+        final int exportFormat = liveFormat;
+        final String kindName = exportFormat == LivePhotoExport.Options.FORMAT_APPLE
+                ? "Apple 实况" : "动态照片";
 
         exporting = true;
         job = new LivePhotoExport();
@@ -463,9 +506,9 @@ public final class LivePhotoPage {
         cancelBtn.setEnabled(true);
         cancelBtn.setVisibility(View.VISIBLE);
         setExportProgress("准备中…", -1, true);
-        setStatus(Ui.TONE_WARN, "正在生成动态照片…");
+        setStatus(Ui.TONE_WARN, "正在生成" + kindName + "…");
         Diag.log("live", "生成开始：" + video.getName() + " 片段=" + startUs + "~" + endUs
-                + " 封面=" + coverUs + " 带声=" + WITH_AUDIO);
+                + " 封面=" + coverUs + " 带声=" + WITH_AUDIO + " 格式=" + liveFormat);
 
         new Thread(new Runnable() {
             @Override public void run() {
@@ -487,8 +530,14 @@ public final class LivePhotoPage {
                             exporting = false;
                             if (closed) return;
                             setExportProgress("已保存", 100, false);
-                            setStatus(Ui.TONE_OK, "已保存：" + out.getName());
-                            toast("已保存 " + out.getName());
+                            if (exportFormat == LivePhotoExport.Options.FORMAT_APPLE) {
+                                String zip = out.getName().replaceAll("\\.JPG$", ".pvt.zip");
+                                setStatus(Ui.TONE_OK, "已保存 Apple 实况：" + out.getName() + " + MOV + " + zip);
+                                toast("已保存 Apple 实况：" + out.getName() + " + MOV");
+                            } else {
+                                setStatus(Ui.TONE_OK, "已保存：" + out.getName());
+                                toast("已保存 " + out.getName());
+                            }
                             try { GalleryPage.refreshIfOpen(); } catch (Throwable ignored) { }
                             try { MainActivity.refreshHome(); } catch (Throwable ignored) { }
                             if (onApplied != null) onApplied.run();

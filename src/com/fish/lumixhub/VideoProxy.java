@@ -20,7 +20,7 @@ import java.util.Locale;
  * 4K 10-bit HEVC 的 MOV）没法在本机生成代理，只能先在能解码的手机 / 电脑上转好。
  * 这条约束写在这里，调用方（{@link VideoEditPage}）负责把原因用中文告诉用户。</p>
  *
- * <p>存放：应用私有目录 {@code files/proxy/<键>.mp4}（不进用户相册，不占图库）。
+ * <p>存放：应用私有目录 {@code files/proxy/<键>.v2.mp4}（不进用户相册，不占图库）。
  * 键 = 原片 路径 + 大小 + 修改时间 的 SHA-1 前 16 位；原片被替换 / 重写后键就变，
  * 旧代理自然失效，不会把旧片的代理拿来剪新片。</p>
  *
@@ -62,14 +62,38 @@ public final class VideoProxy {
         }
     }
 
+    // v1 可能已将旋转烘进像素又写进 MP4；这种缓存必须从原片重建，不能再转一次补救。
+    private static final String SUFFIX = ".v2.mp4";
+
+    /** 旧代理中没有旋转的仍可直接使用。只探测旧代理的小文件头，不读取原片。 */
+    private static boolean legacyUnrotated(File proxy) {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(proxy.getAbsolutePath());
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                MediaFormat f = ex.getTrackFormat(i);
+                String mime = f.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("video/")) {
+                    return !f.containsKey(MediaFormat.KEY_ROTATION) || f.getInteger(MediaFormat.KEY_ROTATION) == 0;
+                }
+            }
+        } catch (Exception ignored) {
+            // 无法读出有效视频轨的旧代理也不应再被选中。
+        } finally { ex.release(); }
+        return false;
+    }
+
     /** 已有且非空的代理；没有返回 null。 */
     public static File existing(Context c, File src) {
         if (c == null || src == null || !src.isFile()) return null;
         if (isProxy(c, src)) return null;   // 代理本身不再生成代理
         String k = key(src);
         if (k == null) return null;
-        File f = new File(dir(c), k + ".mp4");
-        return (f.isFile() && f.length() > 0L) ? f : null;
+        File d = dir(c);
+        File f = new File(d, k + SUFFIX);
+        if (f.isFile() && f.length() > 0L) return f;
+        File old = new File(d, k + ".mp4");
+        return old.isFile() && old.length() > 0L && legacyUnrotated(old) ? old : null;
     }
 
     /** 这个文件是不是代理目录里的。 */
@@ -111,13 +135,15 @@ public final class VideoProxy {
         VideoEditExport ex = (job != null) ? job : new VideoEditExport();
         File dir = dir(c);
         File tmp = new File(dir, k + ".part");
-        File out = new File(dir, k + ".mp4");
+        File out = new File(dir, k + SUFFIX);
         try {
             if (tmp.exists()) { try { tmp.delete(); } catch (Throwable ignored) { } }
             ex.run(src, opt, tmp, stage);
             if (!tmp.isFile() || tmp.length() <= 0L) throw new Exception("代理文件没有生成出来");
             if (out.exists()) { try { out.delete(); } catch (Throwable ignored) { } }
             if (!tmp.renameTo(out)) throw new Exception("代理文件改名失败");
+            // 仅在新代理落盘后才替换同一原片的旧缓存；取消或失败时保留原文件。
+            try { new File(dir, k + ".mp4").delete(); } catch (SecurityException ignored) { }
             Diag.log(TAG, "代理生成：" + src.getName() + " → " + out.getName()
                     + "（" + out.length() + " B）");
             return out;
@@ -132,10 +158,11 @@ public final class VideoProxy {
         if (c == null || src == null) return;
         String k = key(src);
         if (k == null) return;
-        File out = new File(dir(c), k + ".mp4");
-        try {
-            if (out.isFile()) out.delete();
-        } catch (Throwable ignored) { }
+        File d = dir(c);
+        for (String suffix : new String[]{SUFFIX, ".mp4"}) {
+            File out = new File(d, k + suffix);
+            try { if (out.isFile()) out.delete(); } catch (SecurityException ignored) { }
+        }
     }
 
     /** 视频文件的时长（微秒）：MediaExtractor 优先，拿不到再用 MediaMetadataRetriever；读不出返回 0。 */

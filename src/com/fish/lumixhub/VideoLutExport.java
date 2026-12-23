@@ -325,9 +325,9 @@ final class VideoLutExport {
             try {
                 decoder = MediaCodec.createDecoderByType(mime);
                 try {
-                    decoder.configure(vf, decSurface, null, 0);
+                    decoder.configure(VideoExportOrientation.codedFrames(vf), decSurface, null, 0);
                 } catch (Throwable t) {
-                    // 原格式里带着旋转 / 色彩等附加键，个别解码器不认：换成精简格式再试
+                    // 个别解码器不认色彩等附加键：换精简格式再试
                     decoder.configure(plainVideoFormat(vf, mime, srcW, srcH), decSurface, null, 0);
                 }
                 decoder.start();
@@ -338,7 +338,7 @@ final class VideoLutExport {
 
             // ---------- 封装 ----------
             muxer = new MediaMuxer(dst.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-            try { muxer.setOrientationHint(rotation); } catch (Throwable ignored) { }
+            VideoExportOrientation.write(muxer, rotation);
             int audioMuxTrack = -1;
             if (aTrack >= 0) {
                 MediaFormat af = ex.getTrackFormat(aTrack);

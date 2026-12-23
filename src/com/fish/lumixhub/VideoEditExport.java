@@ -422,9 +422,9 @@ final class VideoEditExport {
                 surface = new Surface(st);
                 dec = MediaCodec.createDecoderByType(mime);
                 try {
-                    dec.configure(vf, surface, null, 0);
+                    dec.configure(VideoExportOrientation.codedFrames(vf), surface, null, 0);
                 } catch (Throwable t) {
-                    // 原格式带旋转 / 色彩等附加键，个别解码器不认：换精简格式再试
+                    // 个别解码器不认色彩等附加键：换精简格式再试
                     dec.configure(plainVideoFormat(vf, mime, sw, sh), surface, null, 0);
                 }
                 dec.start();
@@ -889,7 +889,7 @@ final class VideoEditExport {
                 ex.selectTrack(vTrack);
                 dec = MediaCodec.createDecoderByType(mime);
                 try {
-                    dec.configure(vf, surface, null, 0);
+                    dec.configure(VideoExportOrientation.codedFrames(vf), surface, null, 0);
                 } catch (Throwable t) {
                     dec.configure(plainVideoFormat(vf, mime, srcW, srcH), surface, null, 0);
                 }
@@ -1374,9 +1374,9 @@ final class VideoEditExport {
             try {
                 decoder = MediaCodec.createDecoderByType(mime);
                 try {
-                    decoder.configure(vf, decSurface, null, 0);
+                    decoder.configure(VideoExportOrientation.codedFrames(vf), decSurface, null, 0);
                 } catch (Throwable t) {
-                    // 原格式里带着旋转 / 色彩等附加键，个别解码器不认：换成精简格式再试
+                    // 个别解码器不认色彩等附加键：换精简格式再试
                     decoder.configure(plainVideoFormat(vf, mime, srcW, srcH), decSurface, null, 0);
                 }
                 decoder.start();
@@ -1390,7 +1390,7 @@ final class VideoEditExport {
             created=true;
             muxer = new MediaMuxer(dst.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             // 旋转只在这里处理一次：写进封装，GL 里不再转
-            try { muxer.setOrientationHint(rotation); } catch (Throwable ignored) { }
+            VideoExportOrientation.write(muxer, rotation);
 
             // 音频轨必须在封装启动前加好，所以这里先定方案（混音 / 透传 / 转码）
             if (hasClips) {

@@ -40,7 +40,7 @@ import java.util.Locale;
 /**
  * 视频转 Live（动态照片）导出：截取原视频的一段 → 硬解 → OpenGL ES 3.0 缩放 → 硬编 H.264 8bit →
  * MP4 封装，再取封面帧编码成 JPEG，把 MP4 的原始字节追加在 JPEG 后面，
- * 并在 JPEG 的第一个 APP1 段里写两套 Motion Photo 的 XMP（旧版 MicroVideo + 新版 MotionPhoto/Container）。
+ * 并在 JPEG 的 Exif APP1 之后写两套 Motion Photo 的 XMP（旧版 MicroVideo + 新版 MotionPhoto/Container）。
  *
  * <p>管线与 {@link VideoLutExport} 一致（解码到 {@link SurfaceTexture}、编码器直接吃 Surface），
  * 差别只在于：不套 LUT、只截取一段时间、时间戳从 0 开始、输出是 JPEG+MP4 的合成文件。</p>
@@ -64,8 +64,11 @@ final class LivePhotoExport {
         boolean withAudio;
         /** 片段与封面的长边上限（像素，<=0 表示不缩放）。 */
         int maxLongSide = 1920;
-        /** 是否额外输出 iPhone 实况配对（JPEG + MOV）。 */
-        boolean iosPair;
+        /** 导出容器：Android Motion Photo、华为/荣耀原生 LIVE_ 尾标或 Apple Live Photo 配对。 */
+        int format = FORMAT_ANDROID;
+        static final int FORMAT_ANDROID = 0;
+        static final int FORMAT_HUAWEI = 1;
+        static final int FORMAT_APPLE = 2;
     }
 
     /** 进度回调：{@code pct < 0} 表示这一阶段算不出百分比。 */
@@ -134,6 +137,8 @@ final class LivePhotoExport {
         /** 最后一帧在片段内的时间（微秒）。 */
         long lastRelUs;
         int frames;
+        /** 各显示帧在片段内的时间，用于写华为动态照片的封面帧号。 */
+        long[] frameTimesUs;
     }
 
     /** 预先读进内存的音频样点（片段范围内的）。 */
@@ -166,9 +171,13 @@ final class LivePhotoExport {
      * @throws Exception 失败原因（中文），失败时不得留下半成品
      */
     File run(Activity a, File video, Options opt, Stage stage) throws Exception {
+        return run(a, video, opt, stage, null);
+    }
+
+    /** 测试可指定临时目录，正式导出仍写 Pictures/LumixHub。 */
+    File run(Activity a, File video, Options opt, Stage stage, File outputDir) throws Exception {
         if (video == null || !video.isFile()) throw new Exception("视频文件不存在");
         if (opt == null) throw new Exception("导出选项不可用");
-        if (opt.iosPair) throw new Exception("暂不支持导出 iPhone 实况配对");
         if (opt.startUs < 0L) throw new Exception("片段起点无效");
         if (opt.endUs <= opt.startUs) throw new Exception("片段终点必须大于起点");
         if (opt.coverUs < opt.startUs || opt.coverUs > opt.endUs) throw new Exception("封面帧不在所选范围内");
@@ -208,13 +217,26 @@ final class LivePhotoExport {
         if (bitrate < MIN_BITRATE) bitrate = MIN_BITRATE;
         if (bitrate > MAX_BITRATE) bitrate = MAX_BITRATE;
 
-        File dir = new File(Environment.getExternalStorageDirectory(), "Pictures/LumixHub");
-        if (!dir.exists() && !dir.mkdirs()) throw new Exception("建不了输出目录 Pictures/LumixHub");
-        if (!dir.isDirectory()) throw new Exception("输出目录 Pictures/LumixHub 不可用");
+        File dir = outputDir != null ? outputDir : new File(Environment.getExternalStorageDirectory(), "Pictures/LumixHub");
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new Exception("建不了输出目录：" + dir.getPath());
+        if (!dir.isDirectory()) throw new Exception("输出目录不可用：" + dir.getPath());
 
-        File out = pickOutFile(dir, video.getName());
-        File tmpMp4 = new File(dir, "." + out.getName() + ".mp4.tmp");
+        if (opt.format != Options.FORMAT_ANDROID && opt.format != Options.FORMAT_HUAWEI
+                && opt.format != Options.FORMAT_APPLE)
+            throw new Exception("不支持的动态照片格式");
+        File out = pickOutFile(dir, video.getName(), opt.format);
+        String appleStem = null;
+        File appleMov = null, appleZip = null, tmpAppleMov = null, tmpAppleZip = null;
         File tmpOut = new File(dir, "." + out.getName() + ".tmp");
+        if (opt.format == Options.FORMAT_APPLE) {
+            appleStem = out.getName().substring(0, out.getName().length() - 4); // .JPG
+            appleMov = new File(dir, appleStem + ".MOV");
+            appleZip = new File(dir, appleStem + ".pvt.zip");
+            tmpOut = new File(dir, "." + appleStem + ".JPG.tmp");
+            tmpAppleMov = new File(dir, "." + appleStem + ".MOV.tmp");
+            tmpAppleZip = new File(dir, "." + appleStem + ".pvt.zip.tmp");
+        }
+        File tmpMp4 = new File(dir, "." + out.getName() + ".mp4.tmp");
         boolean done = false;
         try {
             // ---------- 音频：先把片段范围内的样点读进内存 ----------
@@ -237,41 +259,52 @@ final class LivePhotoExport {
 
             // ---------- 合成 ----------
             report(stage, "合成动态照片…", -1);
-            long mp4Len = tmpMp4.length();
-            if (mp4Len <= 0L) throw new Exception("片段文件是空的");
-            long clipLenUs = Math.max(0L, endUs - startUs);
-            long coverRelUs = coverUs - clip.baseUs;
-            if (coverRelUs < 0L) coverRelUs = 0L;
-            if (coverRelUs > clipLenUs) coverRelUs = clipLenUs;
-            // MP4 紧跟在 JPEG 后面、文件末尾没有别的东西：
-            // 从文件末尾往回数到 MP4 起始位置的字节数 = MP4 长度本身。
-            // 这里 MP4 长度已经确定，XMP 里的偏移量直接按它回填。
-            long offset = mp4Len;
-            byte[] xmp = buildXmp(offset, mp4Len, coverRelUs);
-            byte[] app1 = buildApp1(xmp);
-            long jpegLen = 2L + app1.length + (coverJpeg.length - 2L);
-            long mp4Start = jpegLen;
-            long totalLen = mp4Start + mp4Len;
-            Diag.log("live", "合成：jpeg=" + jpegLen + " mp4=" + mp4Len + " 偏移=" + offset
-                    + " 封面时间=" + coverRelUs + "us 片段时长=" + clipLenUs + "us");
-
-            // ---------- 写盘 ----------
-            report(stage, "写入文件…", 0);
-            writeMotionPhoto(tmpOut, coverJpeg, app1, tmpMp4, mp4Len, stage);
-            checkCancel();
-            verifyMotionPhoto(tmpOut, offset, mp4Len);
-            if (tmpOut.length() != totalLen) throw new Exception("合成文件长度与预期不符");
-            if (out.exists() && !out.delete()) throw new Exception("同名文件删不掉：" + out.getName());
-            if (!tmpOut.renameTo(out)) throw new Exception("写入 " + out.getName() + " 失败");
+            long coverRelUs = Math.max(0L, Math.min(coverUs - clip.baseUs, clip.lastRelUs));
+            if (opt.format == Options.FORMAT_APPLE) {
+                int[] coverDims = jpegDimensions(coverJpeg);
+                String uuid = AppleLivePhoto.newIdentifier();
+                Date when = new Date();
+                byte[] still = AppleLivePhoto.buildStillJpeg(coverJpeg, uuid, coverDims[0], coverDims[1], when);
+                byte[] movie = AppleLivePhoto.buildMovie(readAllBytes(tmpMp4), uuid, coverRelUs, outW, outH, when);
+                writeBytes(tmpOut, still);
+                writeBytes(tmpAppleMov, movie);
+                AppleLivePhoto.writePvtZip(tmpAppleZip, appleStem, still, movie);
+                checkCancel();
+                if (out.exists() || appleMov.exists() || appleZip.exists())
+                    throw new Exception("同名文件已存在，未覆盖：" + out.getName());
+                if (!tmpOut.renameTo(out)) throw new Exception("写入 " + out.getName() + " 失败");
+                if (!tmpAppleMov.renameTo(appleMov)) {
+                    try { out.delete(); } catch (Throwable ignored) { }
+                    throw new Exception("写入 " + appleMov.getName() + " 失败");
+                }
+                if (!tmpAppleZip.renameTo(appleZip)) {
+                    try { out.delete(); } catch (Throwable ignored) { }
+                    try { appleMov.delete(); } catch (Throwable ignored) { }
+                    throw new Exception("写入 " + appleZip.getName() + " 失败");
+                }
+            } else if (opt.format == Options.FORMAT_HUAWEI) {
+                writeHuaweiPhoto(tmpOut, coverJpeg, tmpMp4, coverRelUs, clip.frameTimesUs, clip.frames, stage);
+                checkCancel();
+                if (out.exists()) throw new Exception("同名文件已存在，未覆盖：" + out.getName());
+                if (!tmpOut.renameTo(out)) throw new Exception("写入 " + out.getName() + " 失败");
+            } else {
+                writeAndroidPhoto(tmpOut, coverJpeg, tmpMp4, coverRelUs, stage);
+                checkCancel();
+                if (out.exists()) throw new Exception("同名文件已存在，未覆盖：" + out.getName());
+                if (!tmpOut.renameTo(out)) throw new Exception("写入 " + out.getName() + " 失败");
+            }
             done = true;
             report(stage, "写入文件…", 100);
-            Diag.log("live", "导出完成：" + out.getName() + " 帧数=" + clip.frames
-                    + " 尺寸=" + outW + "x" + outH + " 码率=" + bitrate + " 体积=" + out.length() + "B");
+            long totalBytes = out.length() + (appleMov != null ? appleMov.length() : 0L) + (appleZip != null ? appleZip.length() : 0L);
+            Diag.log("live", "导出完成：" + out.getName() + " 格式=" + opt.format + " 帧数=" + clip.frames
+                    + " 尺寸=" + outW + "x" + outH + " 码率=" + bitrate + " 体积=" + totalBytes + "B");
             return out;
         } finally {
             try { if (tmpMp4.exists()) tmpMp4.delete(); } catch (Throwable ignored) { }
             if (!done) {
                 try { if (tmpOut.exists()) tmpOut.delete(); } catch (Throwable ignored) { }
+                try { if (tmpAppleMov != null && tmpAppleMov.exists()) tmpAppleMov.delete(); } catch (Throwable ignored) { }
+                try { if (tmpAppleZip != null && tmpAppleZip.exists()) tmpAppleZip.delete(); } catch (Throwable ignored) { }
             }
         }
     }
@@ -479,7 +512,7 @@ final class LivePhotoExport {
                 decoder.configure(plainVideoFormat(vf, src.mime, src.width, src.height), decSurface, null, 0);
             } catch (Throwable t) {
                 try {
-                    decoder.configure(vf, decSurface, null, 0);
+                    decoder.configure(VideoExportOrientation.codedFrames(vf), decSurface, null, 0);
                 } catch (Throwable t2) {
                     throw new Exception("这个视频解不了（" + src.mime + "，可能是 10bit / 4K 设备不支持）：" + t2);
                 }
@@ -492,9 +525,7 @@ final class LivePhotoExport {
 
             // ---------- 封装 ----------
             muxer = new MediaMuxer(dst.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-            if (src.rotation != 0) {
-                try { muxer.setOrientationHint(src.rotation); } catch (Throwable ignored) { }
-            }
+            VideoExportOrientation.write(muxer, src.rotation);
             int audioMuxTrack = -1;
             if (audio != null && audio.format != null && !audio.data.isEmpty()) {
                 try {
@@ -530,6 +561,7 @@ final class LivePhotoExport {
             long baseUs = -1L;
             long lastRelUs = 0L;
             int frames = 0;
+            ArrayList<Long> frameTimes = new ArrayList<Long>();
             long clipLenUs = Math.max(1L, endUs - startUs);
 
             while (!encoderDone) {
@@ -619,6 +651,7 @@ final class LivePhotoExport {
                                         + EGL14.eglGetError() + "）");
                             }
                             frames++;
+                            frameTimes.add(relUs);
                             lastRelUs = relUs;
                             int pct = (int) Math.min(99L, relUs * 100L / clipLenUs);
                             report(stage, "转码片段 · " + frames + " 帧", pct);
@@ -669,6 +702,8 @@ final class LivePhotoExport {
             clip.baseUs = baseUs < 0L ? startUs : baseUs;
             clip.lastRelUs = lastRelUs;
             clip.frames = frames;
+            clip.frameTimesUs = new long[frameTimes.size()];
+            for (int i = 0; i < frameTimes.size(); i++) clip.frameTimesUs[i] = frameTimes.get(i);
             ok = true;
             return clip;
         } catch (Exception e) {
@@ -1010,11 +1045,82 @@ final class LivePhotoExport {
 
     // ==================== Motion Photo 合成 ====================
 
+    /** 只接收本流程由 Bitmap 新编码的封面（没有原片的 Exif / XMP）。 */
+    void writeAndroidPhoto(File dst, byte[] jpeg, File mp4, long coverUs, Stage stage) throws Exception {
+        long length = mp4.length();
+        if (length <= 0L) throw new Exception("片段文件是空的");
+        // 旧版 ExoPlayer 先找 Exif，再找 XMP；新版 Media3 会扫描所有 APP1。
+        byte[] xmp = buildApp1(buildXmp(length, coverUs));
+        byte[] exif = orientationExif();
+        report(stage, "写入文件…", 0);
+        writeMotionPhoto(dst, jpeg, exif, xmp, null, mp4, length, stage);
+        checkCancel();
+        if (dst.length() != jpeg.length + exif.length + xmp.length + length)
+            throw new Exception("合成文件长度与预期不符");
+        verifyMotionPhoto(dst, length, coverUs);
+    }
+
+    /** 华为/荣耀原生动态照片：JPEG + MP4 + 60 字节尾标（版本/帧号、播放区间、LIVE_视频长度）。 */
+    void writeHuaweiPhoto(File dst, byte[] jpeg, File mp4, long coverUs, long[] frameTimesUs, int frames,
+                          Stage stage) throws Exception {
+        long length = mp4.length();
+        if (length <= 0L) throw new Exception("片段文件是空的");
+        byte[] exif = orientationExif();
+        byte[] trailer = buildHuaweiTrailer(length, coverUs, frameTimesUs, frames);
+        report(stage, "写入文件…", 0);
+        writeMotionPhoto(dst, jpeg, exif, null, trailer, mp4, length, stage);
+        checkCancel();
+        if (dst.length() != jpeg.length + exif.length + length + trailer.length)
+            throw new Exception("合成文件长度与预期不符");
+        verifyHuaweiPhoto(dst, length, coverUs);
+    }
+
+    /** 与 OpenHarmony MovingPhotoFileUtils::MergeFile / WriteExtraData 相同：3 个 20 字节 ASCII 尾部字段。 */
+    static byte[] buildHuaweiTrailer(long videoLen, long coverRelUs, long[] frameTimesUs, int frames) throws Exception {
+        if (frames <= 0) throw new Exception("动态片段没有画面");
+        int bestIndex = 0;
+        long bestDelta = Long.MAX_VALUE;
+        if (frameTimesUs != null && frameTimesUs.length > 0) {
+            for (int i = 0; i < frameTimesUs.length; i++) {
+                long delta = Math.abs(frameTimesUs[i] - coverRelUs);
+                if (delta < bestDelta) { bestDelta = delta; bestIndex = i; }
+            }
+            bestIndex = Math.max(0, Math.min(frames - 1, bestIndex));
+        }
+        long ms = Math.max(0L, coverRelUs / 1000L);
+        String play = ms < 600L ? "0:" + ms : (ms - 600L) + ":" + ms;
+        long liveSize = videoLen + 20L;
+        byte[] out = new byte[60];
+        putAsciiPadded(out, 0, "v3_f" + bestIndex);
+        putAsciiPadded(out, 20, play);
+        putAsciiPadded(out, 40, "LIVE_" + liveSize);
+        return out;
+    }
+
+    private static void putAsciiPadded(byte[] dst, int offset, String value) throws Exception {
+        if (value.length() > 20) throw new Exception("华为动态照片尾标字段过长：" + value);
+        for (int i = 0; i < 20; i++) {
+            dst[offset + i] = (byte) (i < value.length() ? value.charAt(i) : ' ');
+        }
+    }
+
+    /** JPEG 封面像素已经摆正。标准大端 TIFF，IFD0 只声明 Orientation=1，不伪造机型或拍摄信息。 */
+    private static byte[] orientationExif() {
+        ByteBuffer out = ByteBuffer.allocate(36).order(ByteOrder.BIG_ENDIAN);
+        out.putShort((short) 0xFFE1).putShort((short) 34);
+        out.putInt(0x45786966).putShort((short) 0); // Exif\0\0
+        out.putShort((short) 0x4D4D).putShort((short) 42).putInt(8);
+        out.putShort((short) 1); // IFD0: one entry
+        out.putShort((short) 0x0112).putShort((short) 3).putInt(1);
+        out.putShort((short) 1).putShort((short) 0).putInt(0);
+        return out.array();
+    }
+
     /**
      * 两套元数据一起写（旧版 MicroVideo + 新版 MotionPhoto / Container），
      * 数值都按实际文件算：偏移量 = 从文件末尾往回数到 MP4 起始位置的字节数。
      */
-    private static byte[] buildXmp(long offset, long mp4Len, long coverRelUs) {
+    private static byte[] buildXmp(long mp4Len, long coverRelUs) {
         String s = "<?xpacket begin=\"\uFEFF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n"
                 + "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n"
                 + " <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
@@ -1024,7 +1130,7 @@ final class LivePhotoExport {
                 + " xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\""
                 + " GCamera:MicroVideo=\"1\""
                 + " GCamera:MicroVideoVersion=\"1\""
-                + " GCamera:MicroVideoOffset=\"" + offset + "\""
+                + " GCamera:MicroVideoOffset=\"" + mp4Len + "\""
                 + " GCamera:MicroVideoPresentationTimestampUs=\"" + coverRelUs + "\""
                 + " GCamera:MotionPhoto=\"1\""
                 + " GCamera:MotionPhotoVersion=\"1\""
@@ -1075,20 +1181,27 @@ final class LivePhotoExport {
     }
 
     /**
-     * 写合成文件：SOI → 第一个 APP1（XMP）→ 封面 JPEG 剩余部分 → 片段 MP4 原始字节。
-     * XMP 插在 SOI 后面，保证它是第一个 APP1，不会被后面的 JPEG 段挤掉。
+     * 写合成文件：SOI → 可选 JFIF APP0 → Exif APP1 → XMP APP1 → JPEG 剩余部分 → MP4。
      */
-    private void writeMotionPhoto(File dst, byte[] coverJpeg, byte[] app1, File mp4, long mp4Len,
-                                  Stage stage) throws Exception {
-        if ((coverJpeg[0] & 0xFF) != 0xFF || (coverJpeg[1] & 0xFF) != 0xD8) {
+    private void writeMotionPhoto(File dst, byte[] coverJpeg, byte[] exif, byte[] app1, byte[] trailer,
+                                  File mp4, long mp4Len, Stage stage) throws Exception {
+        if (coverJpeg.length < 4 || (coverJpeg[0] & 0xFF) != 0xFF || (coverJpeg[1] & 0xFF) != 0xD8
+                || (coverJpeg[coverJpeg.length - 2] & 255) != 255 || (coverJpeg[coverJpeg.length - 1] & 255) != 217) {
             throw new Exception("封面 JPEG 数据不对");
+        }
+        int header = 2;
+        if (coverJpeg.length >= 6 && (coverJpeg[2] & 255) == 255 && (coverJpeg[3] & 255) == 224) {
+            int size = ((coverJpeg[4] & 255) << 8) | (coverJpeg[5] & 255);
+            if (size < 2 || size + 4 > coverJpeg.length - 2) throw new Exception("封面 APP0 长度异常");
+            header = size + 4;
         }
         FileOutputStream fos = new FileOutputStream(dst);
         FileInputStream fis = null;
         try {
-            fos.write(coverJpeg, 0, 2);
-            fos.write(app1);
-            fos.write(coverJpeg, 2, coverJpeg.length - 2);
+            fos.write(coverJpeg, 0, header);
+            fos.write(exif);
+            if (app1 != null) fos.write(app1);
+            fos.write(coverJpeg, header, coverJpeg.length - header);
             fis = new FileInputStream(mp4);
             byte[] buf = new byte[64 * 1024];
             long copied = 0L;
@@ -1104,6 +1217,7 @@ final class LivePhotoExport {
                 }
             }
             if (copied != mp4Len) throw new Exception("片段文件长度对不上（" + copied + " != " + mp4Len + "）");
+            if (trailer != null) fos.write(trailer);
             fos.flush();
         } finally {
             try { if (fis != null) fis.close(); } catch (Throwable ignored) { }
@@ -1111,49 +1225,127 @@ final class LivePhotoExport {
         }
     }
 
-    /**
-     * 回读校验：offset 是「从文件末尾往回数到 MP4 起始位置」的字节数（MicroVideoOffset 语义），
-     * 所以 total - offset 应落在 MP4 的 ftyp；MP4 本身长度应等于 offset（紧跟在 JPEG 后、末尾无其他数据）。
-     */
-    private static void verifyMotionPhoto(File f, long offset, long mp4Len) throws Exception {
+    /** 直接探测成品里的视频轨，拒绝只有 ftyp 或只有一帧的文件。 */
+    static void verifyMotionPhoto(File f, long length, long coverUs) throws Exception {
+        verifyVideoBlock(f, f.length() - length, length, coverUs);
+    }
+
+    /** 华为尾标用 open/read(-60, SEEK_END) 判定；之后校验 LIVE_ 长度、版本/播放标签与内嵌 MP4。 */
+    static void verifyHuaweiPhoto(File f, long expectedVideoLen, long coverUs) throws Exception {
         long total = f.length();
-        if (offset <= 0L || offset >= total) throw new Exception("动态照片偏移量超出文件长度");
-        if (mp4Len <= 0L || offset != mp4Len) throw new Exception("动态照片偏移量与片段长度对不上");
-        long mp4Start = total - offset;
-        if (mp4Start < 2L || total - mp4Start != mp4Len) throw new Exception("动态照片偏移量与片段长度对不上");
-        RandomAccessFile raf = new RandomAccessFile(f, "r");
-        try {
-            raf.seek(mp4Start);
-            byte[] head = new byte[8];
-            raf.readFully(head);
-            String box;
+        if (total <= 60L) throw new Exception("华为动态照片太短");
+        byte[] tail = new byte[60];
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            raf.seek(total - 60L);
+            raf.readFully(tail);
+        }
+        String version = new String(tail, 0, 20, "US-ASCII");
+        String play = new String(tail, 20, 20, "US-ASCII");
+        String live = new String(tail, 40, 20, "US-ASCII");
+        if (!live.startsWith("LIVE_")) throw new Exception("华为动态照片缺少 LIVE_ 尾标");
+        long liveSize;
+        try { liveSize = Long.parseLong(live.substring(5).trim()); }
+        catch (Throwable t) { throw new Exception("华为动态照片 LIVE_ 长度无效"); }
+        if (expectedVideoLen > 0L && liveSize != expectedVideoLen + 20L)
+            throw new Exception("华为动态照片 LIVE_ 长度与视频长度对不上");
+        if (!version.trim().matches("v[1-6]_f\\d+(_[cn])?"))
+            throw new Exception("华为动态照片版本标签无效：" + version.trim());
+        if (!play.trim().matches("\\d+:\\d+"))
+            throw new Exception("华为动态照片播放区间标签无效：" + play.trim());
+        long start = total - liveSize - 40L;
+        long videoLen = total - start - 60L;
+        verifyVideoBlock(f, start, videoLen, coverUs);
+    }
+
+    private static void verifyVideoBlock(File f, long start, long length, long coverUs) throws Exception {
+        if (length < 8 || start < 2L) throw new Exception("动态照片偏移量异常");
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            raf.seek(start - 2);
+            if (raf.readUnsignedShort() != 0xFFD9) throw new Exception("封面与视频边界异常");
+            raf.seek(start + 4);
+            if (raf.readInt() != 0x66747970) throw new Exception("动态照片偏移量没指到 MP4 起始位置");
+            MediaExtractor media = new MediaExtractor();
             try {
-                box = new String(head, 4, 4, "US-ASCII");
-            } catch (Throwable t) {
-                box = new String(head, 4, 4);
-            }
-            if (!"ftyp".equals(box)) throw new Exception("动态照片偏移量没指到 MP4 起始位置");
-        } finally {
-            try { raf.close(); } catch (Throwable ignored) { }
+                media.setDataSource(raf.getFD(), start, length);
+                for (int i = 0; i < media.getTrackCount(); i++) {
+                    MediaFormat fmt = media.getTrackFormat(i);
+                    if (!"video/avc".equals(fmt.getString(MediaFormat.KEY_MIME))) continue;
+                    media.selectTrack(i);
+                    long duration = longOf(fmt, MediaFormat.KEY_DURATION, 0L);
+                    if (coverUs < 0 || coverUs >= duration) throw new Exception("动态照片封面时间超出片段范围");
+                    if (media.getSampleTime() >= 0 && media.advance() && media.getSampleTime() >= 0) return;
+                    break;
+                }
+                throw new Exception("动态照片缺少可播放的视频片段");
+            } finally { media.release(); }
         }
     }
 
-    /** 输出到 Pictures/LumixHub，名字 = 原名_LIVE.jpg；重名补一个时间戳。 */
-    private static File pickOutFile(File dir, String srcName) {
+    /** Android 文件名以 MP.jpg 结尾；华为/荣耀用 LIVE.jpg；Apple 用 APPLE.JPG + APPLE.MOV + .pvt.zip。 */
+    static File pickOutFile(File dir, String srcName) {
+        return pickOutFile(dir, srcName, Options.FORMAT_ANDROID);
+    }
+
+    static File pickOutFile(File dir, String srcName, int format) {
         String base = srcName;
         int dot = base.lastIndexOf('.');
         if (dot > 0) base = base.substring(0, dot);
-        File f = new File(dir, base + "_LIVE.jpg");
-        if (f.exists()) {
+        if (base.trim().isEmpty() || Character.isWhitespace(base.charAt(0)) || base.startsWith(".")) base = "IMG_" + base;
+        boolean apple = format == Options.FORMAT_APPLE;
+        String tag = format == Options.FORMAT_APPLE ? "_APPLE" : (format == Options.FORMAT_HUAWEI ? "_LIVE" : "_MP");
+        String ext = apple ? ".JPG" : ".jpg";
+        File f = new File(dir, base + tag + ext);
+        if (outputExists(f, format)) {
             String stamp = new SimpleDateFormat("HHmmss", Locale.US).format(new Date());
-            f = new File(dir, base + "_LIVE_" + stamp + ".jpg");
+            f = new File(dir, base + "_" + stamp + tag + ext);
             int n = 1;
-            while (f.exists()) {
-                f = new File(dir, base + "_LIVE_" + stamp + "_" + n + ".jpg");
+            while (outputExists(f, format)) {
+                f = new File(dir, base + "_" + stamp + "_" + n + tag + ext);
                 n++;
             }
         }
         return f;
+    }
+
+    private static boolean outputExists(File main, int format) {
+        if (main.exists()) return true;
+        if (format != Options.FORMAT_APPLE) return false;
+        String n = main.getName();
+        String stem = n.substring(0, n.length() - 4);
+        File dir = main.getParentFile();
+        return new File(dir, stem + ".MOV").exists() || new File(dir, stem + ".pvt.zip").exists();
+    }
+
+    private static int[] jpegDimensions(byte[] jpeg) throws Exception {
+        int pos = 2;
+        while (pos + 4 <= jpeg.length && (jpeg[pos] & 255) == 0xFF) {
+            int m = jpeg[pos + 1] & 255;
+            if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) { pos += 2; continue; }
+            int len = ((jpeg[pos + 2] & 255) << 8) | (jpeg[pos + 3] & 255);
+            if (len < 2 || pos + 2 + len > jpeg.length) break;
+            if ((m >= 0xC0 && m <= 0xC3) || (m >= 0xC5 && m <= 0xC7) || (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF)) {
+                if (pos + 9 > jpeg.length) break;
+                int h = ((jpeg[pos + 5] & 255) << 8) | (jpeg[pos + 6] & 255);
+                int w = ((jpeg[pos + 7] & 255) << 8) | (jpeg[pos + 8] & 255);
+                if (w > 0 && h > 0) return new int[]{w, h};
+            }
+            if (m == 0xDA) break;
+            pos += 2 + len;
+        }
+        throw new Exception("读不到封面 JPEG 尺寸");
+    }
+
+    private static byte[] readAllBytes(File file) throws Exception {
+        try (FileInputStream in = new FileInputStream(file); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            return out.toByteArray();
+        }
+    }
+
+    private static void writeBytes(File file, byte[] data) throws Exception {
+        try (FileOutputStream out = new FileOutputStream(file)) { out.write(data); }
     }
 
     // ==================== GL 资源 ====================

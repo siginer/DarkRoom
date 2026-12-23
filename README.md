@@ -19,7 +19,7 @@
 - HDR 多帧合成：包围曝光自动识别与融合
 - LUT 套用，以及 REAL TIME LUT 写入机身
 - 本机相册统一管理，照片可做反挤压（1.33×–3.0× 预设 + 自定义，水平 / 垂直）
-- 视频：相机视频手动下载，本机剪辑调色、套 LUT、转 Live 动态照片，应用内直接播放
+- 视频：相机视频手动下载，本机剪辑调色、套 LUT、转 Live 动态照片（支持 Apple 实况 / 华为 / 安卓格式），应用内直接播放
 
 **闪光灯**
 
@@ -29,8 +29,8 @@
 ## 装
 
 - Android 10 及以上
-- 安装包：[Releases v0.5.64](https://github.com/siginer/DarkRoom/releases/tag/v0.5.64)
-  （`darkroom-0.5.64.apk`），下载后允许「安装未知应用」即可
+- 安装包：[Releases v0.5.66](https://github.com/siginer/DarkRoom/releases/tag/v0.5.66)
+  （`darkroom-0.5.66.apk`），下载后允许「安装未知应用」即可
 - 首次使用：相机开机进 Wi-Fi 远程拍摄模式 → 手机蓝牙配网 → 在 App 里连上
 
 ## 里面有什么
