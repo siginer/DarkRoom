@@ -460,7 +460,7 @@ public final class WifiPage {
         // 原先进度条只长在本页 root 里，一离开这一页就整块消失 ——「看不到进度条」就是这么来的。
 
         cm = (ConnectivityManager) a.getSystemService(Context.CONNECTIVITY_SERVICE);
-        log(M3.BRAND + " 0.5.66 · 拍摄与手动传输 · 页面实例 #" + inst);
+        log(M3.BRAND + " 0.5.65 · 拍摄与手动传输 · 页面实例 #" + inst);
         log("目标 " + LumixCam.DEFAULT_IP + " · 相机握手");
         if (!hasAllFiles()) log("[注意] 未授予「所有文件访问」，下载可能写不进 Pictures/LumixHub");
 

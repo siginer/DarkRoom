@@ -29,8 +29,8 @@
 ## 装
 
 - Android 10 及以上
-- 安装包：[Releases v0.5.66](https://github.com/siginer/DarkRoom/releases/tag/v0.5.66)
-  （`darkroom-0.5.66.apk`），下载后允许「安装未知应用」即可
+- 安装包：[Releases v0.5.65](https://github.com/siginer/DarkRoom/releases/tag/v0.5.65)
+  （`darkroom-0.5.65.apk`，修复版 versionCode 68），下载后允许「安装未知应用」即可
 - 首次使用：相机开机进 Wi-Fi 远程拍摄模式 → 手机蓝牙配网 → 在 App 里连上
 
 ## 里面有什么

@@ -33,7 +33,7 @@ Set-Location $HERE
 
 $APP_NAME = 'darkroom'
 $VER_CODE = '68'
-$VER_NAME = '0.5.66'
+$VER_NAME = '0.5.65'
 
 function Fail($msg) { Write-Host ('[!] ' + $msg) -ForegroundColor Red; exit 1 }
 function Say($msg)  { Write-Host ''; Write-Host ('== ' + $msg + ' ==') -ForegroundColor Cyan }
