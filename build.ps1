@@ -32,7 +32,7 @@ $HERE = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $HERE
 
 $APP_NAME = 'darkroom'
-$VER_CODE = '66'
+$VER_CODE = '68'
 $VER_NAME = '0.5.66'
 
 function Fail($msg) { Write-Host ('[!] ' + $msg) -ForegroundColor Red; exit 1 }
